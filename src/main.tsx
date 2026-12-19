@@ -34,6 +34,8 @@ import {
 import { Observer, SourceSwitcher, type Mode } from './office/Observer.tsx'
 import { Registry } from './registry/Registry.tsx'
 import { Runs } from './runs/Runs.tsx'
+import { Memory } from './memory/Memory.tsx'
+import { Inbox } from './inbox/Inbox.tsx'
 import {
   sample,
   stages,
@@ -137,7 +139,9 @@ function assignments(a: Agent, work: Work[]) {
   )
 }
 function App() {
-  const [panel, showPanel] = useState<'registry' | 'runs' | null>(null)
+  const [panel, showPanel] = useState<
+    'registry' | 'runs' | 'memory' | 'inbox' | null
+  >(null)
   const [mode, setMode] = useState<Mode>('simulation')
   const sourceInput = useRef<HTMLSelectElement>(null)
   const previousMode = useRef(mode)
@@ -192,6 +196,8 @@ function App() {
   }, [modal, p])
   if (panel === 'registry') return <Registry back={() => showPanel(null)} />
   if (panel === 'runs') return <Runs back={() => showPanel(null)} />
+  if (panel === 'memory') return <Memory back={() => showPanel(null)} />
+  if (panel === 'inbox') return <Inbox back={() => showPanel(null)} />
   const panelEntries = (
     <div className="panel-entries">
       <button
@@ -202,6 +208,12 @@ function App() {
       </button>
       <button className="btn" onClick={() => showPanel('runs')}>
         Runs
+      </button>
+      <button className="btn" onClick={() => showPanel('memory')}>
+        Memory
+      </button>
+      <button className="btn" onClick={() => showPanel('inbox')}>
+        Needs You
       </button>
     </div>
   )

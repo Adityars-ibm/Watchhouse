@@ -11,7 +11,26 @@ import {
 import { loadBindingsConfigFromFile } from './dam/bindings-loader.ts'
 import { createDamCliAdapter, type DamAdapterLogEvent } from './dam/cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
+import { createOwnerInboxService, type OwnerInboxService } from './inbox/service.ts'
+import {
+  InboxConflictError,
+  InboxForbiddenError,
+  InboxNotFoundError,
+  InboxPolicyError,
+  InboxRequestError,
+  validateReplyInboxRequest,
+} from './inbox/validation.ts'
 import { createMcpHandoffService, type McpHandoffService } from './mcp/handoff-service.ts'
+import { createMemoryService, type MemoryService } from './memory/service.ts'
+import {
+  MemoryConflictError,
+  MemoryForbiddenError,
+  MemoryNotFoundError,
+  MemoryPolicyError,
+  MemoryRequestError,
+  validateCreateHandoffRequest,
+  validatePromoteMemoryRequest,
+} from './memory/validation.ts'
 import {
   RegistryConflictError,
   RegistryNotFoundError,
@@ -43,6 +62,7 @@ import {
   validateProjectControlCommandRequest,
   validateRunCommandRequest,
 } from './runs/validation.ts'
+import { createMemoryInboxStore } from './store/memory-inbox-store.ts'
 import { createRunControlStore } from './store/run-control-store.ts'
 import { openRegistryStore } from './store/sqlite-store.ts'
 
@@ -52,6 +72,8 @@ export type OfficeServerOptions = {
   registry?: RegistryService
   runSupervisor?: RunSupervisor
   mcpHandoff?: McpHandoffService
+  memoryService?: MemoryService
+  inboxService?: OwnerInboxService
   host?: string
   port?: number
   allowedOrigins?: ReadonlySet<string>
@@ -92,6 +114,13 @@ const PROMOTE_ROUTE_RE = /^\/api\/v1\/registry\/bindings\/([^/]+)\/promote-revie
 const PROJECT_RUN_CMD_RE = /^\/api\/v1\/runs\/projects\/([^/]+)\/command$/
 const RUN_CMD_RE = /^\/api\/v1\/runs\/([^/]+)\/command$/
 const MCP_BINDING_HANDOFF_RE = /^\/api\/v1\/mcp\/bindings\/([^/]+)\/handoff$/
+const MEMORY_PROMOTE_RE = /^\/api\/v1\/memory\/([^/]+)\/promote$/
+const INBOX_REPLY_RE = /^\/api\/v1\/inbox\/([^/]+)\/reply$/
+const INBOX_VERIFY_RE = /^\/api\/v1\/inbox\/([^/]+)\/verify$/
+
+function getSearchParams(req: IncomingMessage): URLSearchParams {
+  return new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+}
 
 class PayloadTooLargeError extends Error {
   readonly statusCode = 413
@@ -197,6 +226,39 @@ function sendRunControlError(res: ServerResponse, err: unknown): void {
     return
   }
   if (err instanceof RunControlPolicyError) {
+    sendJson(res, 422, { error: 'policy_violation' })
+    return
+  }
+  sendJson(res, 503, { error: 'unavailable' })
+}
+
+function sendDomainError(res: ServerResponse, err: unknown): void {
+  if (err instanceof PayloadTooLargeError) {
+    sendJson(res, 413, { error: 'payload_too_large' })
+    return
+  }
+  if (
+    err instanceof MemoryRequestError ||
+    err instanceof InboxRequestError ||
+    err instanceof RegistryRequestError ||
+    err instanceof RunControlRequestError
+  ) {
+    sendJson(res, 400, { error: 'invalid_request' })
+    return
+  }
+  if (err instanceof MemoryForbiddenError || err instanceof InboxForbiddenError) {
+    sendJson(res, 403, { error: 'forbidden' })
+    return
+  }
+  if (err instanceof MemoryNotFoundError || err instanceof InboxNotFoundError) {
+    sendJson(res, 404, { error: 'not_found' })
+    return
+  }
+  if (err instanceof MemoryConflictError || err instanceof InboxConflictError) {
+    sendJson(res, 409, { error: 'conflict' })
+    return
+  }
+  if (err instanceof MemoryPolicyError || err instanceof InboxPolicyError) {
     sendJson(res, 422, { error: 'policy_violation' })
     return
   }
@@ -567,6 +629,226 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (pathname === '/api/v1/memory') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.memoryService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const params = getSearchParams(req)
+        sendJson(
+          res,
+          200,
+          options.memoryService.getSnapshot({
+            projectId: params.get('projectId'),
+            query: params.get('q'),
+            ownerId: session.ownerId,
+          }),
+        )
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/memory/recall') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.memoryService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const params = getSearchParams(req)
+        const projectId = params.get('projectId')?.trim() ?? ''
+        if (!projectId) {
+          throw new MemoryRequestError('projectId query parameter is required')
+        }
+        sendJson(
+          res,
+          200,
+          options.memoryService.recall({
+            projectId,
+            query: params.get('q'),
+            ownerId: session.ownerId,
+          }),
+        )
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/memory/handoffs') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.memoryService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateCreateHandoffRequest(body)
+        sendJson(res, 200, options.memoryService.createHandoff(parsed, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/memory/rebuild-index') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.memoryService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        sendJson(res, 200, options.memoryService.rebuildIndex())
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const memoryPromoteMatch = MEMORY_PROMOTE_RE.exec(pathname)
+    if (memoryPromoteMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.memoryService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const recordId = decodePathParam(memoryPromoteMatch[1], 'recordId')
+        const body = await readJsonBody(req)
+        const parsed = validatePromoteMemoryRequest(body)
+        sendJson(
+          res,
+          200,
+          options.memoryService.promoteRecord(recordId, parsed, session.ownerId),
+        )
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/inbox') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.inboxService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        sendJson(res, 200, options.inboxService.getSnapshot(session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const inboxReplyMatch = INBOX_REPLY_RE.exec(pathname)
+    if (inboxReplyMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.inboxService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const requestId = decodePathParam(inboxReplyMatch[1], 'requestId')
+        const body = await readJsonBody(req)
+        const parsed = validateReplyInboxRequest(body)
+        const receipt = await options.inboxService.replyToRequest(
+          requestId,
+          parsed,
+          session.ownerId,
+        )
+        sendJson(res, 200, receipt)
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const inboxVerifyMatch = INBOX_VERIFY_RE.exec(pathname)
+    if (inboxVerifyMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.inboxService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const requestId = decodePathParam(inboxVerifyMatch[1], 'requestId')
+        const result = await options.inboxService.verifyRequest(requestId, session.ownerId)
+        sendJson(res, 200, result)
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
     sendJson(res, 404, { error: 'not_found' })
   }
 
@@ -719,6 +1001,19 @@ async function main(): Promise<void> {
     runStore,
     enabled: runControlEnabled,
   })
+  const memoryInboxStore = createMemoryInboxStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
+  const memoryService = createMemoryService({
+    registryStore,
+    store: memoryInboxStore,
+  })
+  const inboxService = createOwnerInboxService({
+    registryStore,
+    runStore,
+    store: memoryInboxStore,
+  })
 
   const sessionManager = createSessionManager({
     bootstrapSecret,
@@ -731,6 +1026,8 @@ async function main(): Promise<void> {
     registry,
     runSupervisor,
     mcpHandoff,
+    memoryService,
+    inboxService,
     host: bindHost,
     port,
     allowedOrigins: buildDefaultAllowedOrigins(port, devPort),

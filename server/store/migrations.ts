@@ -242,6 +242,134 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 3,
+    name: '003_memory_and_inbox',
+    sql: `
+      CREATE TABLE IF NOT EXISTS memory_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        index_rebuilt_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_records (
+        id TEXT PRIMARY KEY,
+        layer TEXT NOT NULL CHECK (layer IN ('private_note', 'assignment_handoff', 'project_decision', 'org_lesson')),
+        kind TEXT NOT NULL,
+        project_id TEXT,
+        binding_id TEXT,
+        assignment_id TEXT,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        confidence TEXT NOT NULL CHECK (confidence IN ('high', 'medium', 'low')),
+        trust_status TEXT NOT NULL CHECK (trust_status IN ('untrusted_evidence', 'reviewed', 'superseded', 'expired')),
+        policy_write_blocked INTEGER NOT NULL DEFAULT 0,
+        sources_json TEXT NOT NULL,
+        verified_progress_json TEXT NOT NULL,
+        failed_options_json TEXT NOT NULL,
+        open_questions_json TEXT NOT NULL,
+        next_check TEXT,
+        supersedes_id TEXT,
+        superseded_by_id TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT,
+        reviewed_by TEXT,
+        reviewed_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_memory_records_scope
+        ON memory_records (project_id, layer, trust_status);
+
+      CREATE TABLE IF NOT EXISTS memory_search_index (
+        record_id TEXT PRIMARY KEY,
+        project_id TEXT,
+        layer TEXT NOT NULL,
+        searchable_text TEXT NOT NULL,
+        rebuilt_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_idempotency (
+        idempotency_key TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS drift_conflicts (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        observed_code_ref_json TEXT NOT NULL,
+        approved_spec_ref_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('unresolved', 'resolved')),
+        detected_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_drift_conflicts_project_status
+        ON drift_conflicts (project_id, status);
+
+      CREATE TABLE IF NOT EXISTS onboarding_reports (
+        project_id TEXT PRIMARY KEY,
+        scanned_at TEXT NOT NULL,
+        read_only INTEGER NOT NULL DEFAULT 1 CHECK (read_only = 1),
+        architecture_summary_json TEXT NOT NULL,
+        dependencies_json TEXT NOT NULL,
+        test_entry_points_json TEXT NOT NULL,
+        risks_json TEXT NOT NULL,
+        unverified_inferences_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS inbox_requests (
+        id TEXT PRIMARY KEY,
+        dedupe_key TEXT UNIQUE,
+        project_id TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        priority TEXT NOT NULL,
+        risk_category TEXT NOT NULL,
+        status TEXT NOT NULL,
+        title TEXT NOT NULL,
+        what_is_blocked TEXT NOT NULL,
+        what_was_tried_json TEXT NOT NULL,
+        parallel_work_continuing_json TEXT NOT NULL,
+        exact_decision TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        effort_estimate TEXT NOT NULL,
+        deadline_at TEXT NOT NULL,
+        expired INTEGER NOT NULL DEFAULT 0,
+        pre_authorized_reversible_fallback TEXT,
+        fallback_owner TEXT,
+        revisit_at TEXT,
+        secure_provider_url TEXT,
+        verification_json TEXT NOT NULL,
+        linked_run_ids_json TEXT NOT NULL,
+        escalated INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_inbox_requests_project_status
+        ON inbox_requests (project_id, status);
+
+      CREATE TABLE IF NOT EXISTS inbox_decision_receipts (
+        receipt_id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        payload_hash TEXT NOT NULL,
+        option_id TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        verified INTEGER NOT NULL,
+        resume_dispatched INTEGER NOT NULL,
+        resume_command_id TEXT UNIQUE,
+        recorded_at TEXT NOT NULL,
+        summary TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_receipts_one_resume_per_request
+        ON inbox_decision_receipts (request_id)
+        WHERE resume_dispatched = 1;
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync, clock: () => number = Date.now): void {
