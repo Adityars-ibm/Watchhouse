@@ -11,6 +11,7 @@ import {
 import { loadBindingsConfigFromFile } from './dam/bindings-loader.ts'
 import { createDamCliAdapter, type DamAdapterLogEvent } from './dam/cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
+import { createGitHubDeliveryAdapter } from './delivery/github-adapter.ts'
 import { createDeliveryService, type DeliveryService } from './delivery/service.ts'
 import {
   DeliveryConflictError,
@@ -35,6 +36,11 @@ import {
   validateReplyInboxRequest,
 } from './inbox/validation.ts'
 import { createMcpHandoffService, type McpHandoffService } from './mcp/handoff-service.ts'
+import {
+  createWatchhouseMcpHandler,
+  parseMcpTokensEnv,
+  type WatchhouseMcpHandler,
+} from './mcp/http-server.ts'
 import { createMemoryService, type MemoryService } from './memory/service.ts'
 import {
   MemoryConflictError,
@@ -83,6 +89,7 @@ import {
   validateSubmitDemoFeedbackRequest,
   validateSubmitPositionRequest,
 } from './rooms/validation.ts'
+import { createDamRunProvider } from './runs/dam-run-provider.ts'
 import { createDisabledRunProvider } from './runs/provider.ts'
 import {
   createRunSupervisor,
@@ -113,6 +120,7 @@ export type OfficeServerOptions = {
   registry?: RegistryService
   runSupervisor?: RunSupervisor
   mcpHandoff?: McpHandoffService
+  mcpHandler?: WatchhouseMcpHandler
   memoryService?: MemoryService
   inboxService?: OwnerInboxService
   rooms?: RoomsService
@@ -701,6 +709,15 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       } catch (err) {
         sendRunControlError(res, err)
       }
+      return
+    }
+
+    if (pathname === '/api/v1/mcp/rpc') {
+      if (!options.mcpHandler) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      void options.mcpHandler.handleRequest(req, res)
       return
     }
 
@@ -1537,10 +1554,29 @@ async function main(): Promise<void> {
     transaction: registryStore.transaction,
   })
   const runControlEnabled = process.env.WATCHHOUSE_ENABLE_RUN_CONTROL === '1'
+  const liveDamRunEnabled =
+    runControlEnabled && process.env.WATCHHOUSE_LIVE_DAM_RUN === '1'
+  const sandboxAgents = (process.env.WATCHHOUSE_SANDBOX_AGENTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const bindingToAgentId: Record<string, string> = {}
+  for (const b of bindingsResult.value.bindings) {
+    bindingToAgentId[b.bindingId] = b.bindingId
+  }
+  const runProvider =
+    liveDamRunEnabled && sandboxAgents.length > 0
+      ? createDamRunProvider({
+          serverUrl: damServer,
+          allowedAgentIds: sandboxAgents,
+          bindingToAgentId,
+          defaultTimeoutMs: commandTimeoutMs,
+        })
+      : createDisabledRunProvider()
   const runSupervisor = createRunSupervisor({
     registryStore,
     runStore,
-    provider: createDisabledRunProvider(),
+    provider: runProvider,
     capabilities: runControlEnabled
       ? fullRunControlCapabilities()
       : observerOnlyCapabilities(),
@@ -1576,9 +1612,11 @@ async function main(): Promise<void> {
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
+  const githubRepo = process.env.WATCHHOUSE_GITHUB_REPO?.trim()
   const delivery = createDeliveryService({
     store: deliveryStore,
     registryStore,
+    adapter: githubRepo ? createGitHubDeliveryAdapter({ repo: githubRepo }) : undefined,
   })
   const researchStore = createResearchStore({
     db: registryStore.db,
@@ -1594,12 +1632,24 @@ async function main(): Promise<void> {
     ownerId: process.env.WATCHHOUSE_OWNER_ID?.trim() || 'local-owner',
   })
 
+  const mcpTokens = parseMcpTokensEnv(process.env.WATCHHOUSE_MCP_TOKENS)
+  const mcpHandler =
+    mcpTokens.length > 0
+      ? createWatchhouseMcpHandler({
+          handoffService: mcpHandoff,
+          roomsService: rooms,
+          deliveryService: delivery,
+          tokens: mcpTokens,
+        })
+      : undefined
+
   const officeServer = createOfficeServer({
     poller,
     sessionManager,
     registry,
     runSupervisor,
     mcpHandoff,
+    mcpHandler,
     memoryService,
     inboxService,
     rooms,

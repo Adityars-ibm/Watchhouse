@@ -1,46 +1,143 @@
 # Watchhouse
 
-Explore how a shared team of DAM agents could take an idea through two meetings, a manager-owned issue and two independently reviewed pull requests.
+Control room for running a reusable team of DAM agents across isolated projects — taking an idea through evidence-led planning, OpenSpec-first specs, bounded execution, independent peer review, and governed delivery.
 
-**[Neon handoff](NEON_HANDOFF.md)** · [Product specification](SPEC.md) · [Work split and OpenSpec changes](docs/roadmap.md) · [Office v1 contract](contracts/README.md)
+[Product specification](SPEC.md) · [Roadmap & work split](docs/roadmap.md) · [Delivery walkthrough](docs/workflow.md) · [Contracts](contracts/README.md)
 
-The current app simulates an office. The next milestone pairs a read-only DAM connector (Codex, 01) with a client built against synthetic data (Neon, 02). See the [delivery walkthrough](docs/workflow.md) and [existing prototype scenarios](openspec/changes/prototype-watchhouse/specs/control-room/spec.md).
+![Watchhouse office](docs/office.png)
 
-![Simulated Watchhouse office](docs/office.png)
+## Status
 
-## Run locally
+All nine OpenSpec packages (`01`–`09`, Milestones A–F) are implemented, verified (`159` passing tests, strict TypeScript checks, production build, `10/10` OpenSpec changes valid), and pushed to `main`:
 
-Use Node 22.15 or newer and npm.
+| Milestone | Packages | What Works Today |
+| --- | --- | --- |
+| A · Observe | `01 add-dam-observer`, `02 add-live-office` | Live read-only DAM CLI observer (`agent list`, `approval list --status pending`, `session list`), background parallel poller, strict prompt redaction, `HttpOnly; SameSite=Strict` owner session auth, Simulation / Fixture / Live Office UI |
+| B · Configure | `03 add-team-registry` | SQLite store (`node:sqlite`), 4-layer persona overlays (Role → Personality → Preset → Flavour), dry-run drift diff, privilege-escalation rejection, cross-project isolation, retired binding history, Registry editor UI |
+| C · Operate | `04 add-run-control`, `05 add-team-memory`, `06 add-owner-inbox` | Fenced leases, crash-after-submit reconciliation, hybrid dollar + token budgets, scoped MCP handoff service, 4-layer memory with 30-day private expiry & code-vs-spec drift, Needs You inbox with verified resume |
+| D · Collaborate | `07 add-design-rooms` | Blind round-1 positions, two-round deadlock → inbox escalation, deduplicated planning issue intents (`queued_for_08`), demo scope-change reopening of spec gate, zero PR vote authority |
+| E · Deliver | `08 add-governed-delivery` | Spec-first trace, `dam/peer-review` check evaluation, independent reviewer eligibility, revision-bound stale approval invalidation, G3 merge queue, single final archive & rollback receipts |
+| F · Sustain | `09 add-bounded-research` | Quiet-source precheck (`Autonomy Level 1` on-demand vs `4` scheduled), RICE scoring (`effort > 0`), `3/3` open/weekly caps, deduplication/reconsideration, advisory-only reviewer scorecards |
+
+> **External write boundary:** Live **read-only** observation of `https://dam.res.ibm.com` works today. External **write** adapters (`dam run` / `dam run cancel`, GitHub API writes, and unattended scheduled cron runs) are intentionally disabled/stubbed by default until explicitly enabled.
+
+---
+
+## Run Locally
+
+Requires Node `22.15+` and npm.
+
+### 1. Offline UI (Simulation & Fixture Preview for All 8 Panels)
 
 ```sh
 npm ci
 npm run dev -- --host 127.0.0.1
 ```
 
-Open the URL Vite prints. For verification, run `npm test`, `npm run build` and, with the OpenSpec CLI installed, `openspec validate --all --strict --no-interactive`. The change remains open for review.
+Open the URL Vite prints. Every view (**Office**, **Registry**, **Runs**, **Memory**, **Inbox**, **Rooms**, **Delivery**, **Research**) defaults safely to offline simulation or fixture preview with zero credentials required.
 
-## Ask a DAM agent
+### 2. Live Read-Only Backend (Paired with DAM + Local SQLite)
 
-The separate CLI helper sends a real question to one agent. The office remains simulated. If you need a new local configuration, copy `.env.example` to `.env`, set `DAM_SERVER` to the HTTPS deployment URL and choose `DAM_AGENT_ID` from `dam agent list` on that server. Use an existing `dam auth login` session or supply a scoped `DAM_TOKEN` for headless use. Keep credentials out of browser settings and source control.
+1. Copy `.env.example` to `.env`, set `DAM_SERVER` (e.g. `https://dam.res.ibm.com`), and ensure `dam auth login` is active (or set a scoped `DAM_TOKEN`). Never commit `.env` or put tokens in `VITE_*`.
+2. Create an untracked `bindings.local.json` (gitignored):
+   ```json
+   {
+     "schemaVersion": 1,
+     "bindings": [
+       {
+         "projectId": "watchhouse-pilot",
+         "projectName": "Watchhouse Pilot",
+         "profileId": "dammy",
+         "bindingId": "agent-4ef462ff77ae1639",
+         "displayName": "Dammy",
+         "role": "unknown",
+         "defaultRoom": null,
+         "allowedOwnerIds": ["local-owner"]
+       }
+     ]
+   }
+   ```
+3. Start the loopback API server and Vite dev server in separate terminals:
+   ```sh
+   WATCHHOUSE_BINDINGS_FILE=bindings.local.json npm run server:live
+   npm run dev -- --host 127.0.0.1
+   ```
+   Optional environment variables:
+   - `WATCHHOUSE_API_PORT` (default `8787`) — loopback API port (`127.0.0.1` only)
+   - `WATCHHOUSE_DEV_PORT` (default `5173`) — exact loopback Vite origin allowed by `Host`/`Origin` checks
+   - `WATCHHOUSE_DB_PATH` (default `watchhouse.local.sqlite`, gitignored) — SQLite database path
+   - `WATCHHOUSE_OWNER_SECRET` — bootstrap bearer secret (if omitted, an ephemeral secret is printed once to local stdout)
+   - `WATCHHOUSE_POLL_INTERVAL_MS` (default `8000`) — background DAM poll interval
+   - `WATCHHOUSE_ENABLE_RUN_CONTROL=1` — enables the `/api/v1/runs*` mutation routes (still uses safe `createDisabledRunProvider()` until a live DAM run provider is wired)
+4. Switch any panel to **Live** mode and enter `WATCHHOUSE_OWNER_SECRET` in the in-memory `Owner session required` prompt (or call `POST /api/v1/auth/session` with `Authorization: Bearer <secret>`), which sets an `HttpOnly; SameSite=Strict` cookie.
+
+---
+
+## Verify
+
+```sh
+npm test
+npm run typecheck:server
+npm run build
+openspec validate --all --strict --no-interactive
+```
+
+> Loopback HTTP integration tests require permission to bind and connect to `127.0.0.1`. Node `22.15` emits experimental warnings for `--experimental-strip-types` and `node:sqlite`; exit codes and JSON responses are unaffected.
+
+---
+
+## Ask a DAM Agent (One-Shot Helper)
+
+The standalone helper sends one real question to a configured agent using `.env` (`DAM_SERVER`, `DAM_AGENT_ID`, `DAM_TIMEOUT_SECONDS`):
 
 ```sh
 npm run dam:ask -- "Which DAM documentation describes sessions and streaming responses?"
 ```
 
-Each call starts a fresh session and can consume the agent's budget. `DAM_TIMEOUT_SECONDS` limits the CLI wait. The agent may continue working after the CLI stops waiting.
+Each call starts a fresh session and can consume the agent's budget.
 
-## Try a change
+---
+
+## Running a Real End-to-End Pilot on a Disposable Repository
+
+You can **observe** real working DAM agents live today (`server:live` + external `dam run` / `npm run dam:ask`). To have **Watchhouse itself drive a full end-to-end run** on a real dummy/disposable GitHub repository (dispatching agents, running meetings, opening PRs, checking `dam/peer-review`, and merging), you need:
+
+### 1. External Prerequisites (You Provide)
+- **A disposable GitHub repository** with branch protection requiring CI + the `dam/peer-review` status check.
+- **At least 2–3 distinct DAM agents** on your DAM server (e.g., manager/researcher, developer author, and independent QA/peer reviewer) — each in an isolated container with scoped access to that disposable repository (independent reviewer cannot be the author or an alias).
+- **A scoped GitHub App or fine-grained token** restricted strictly to the disposable repository (permissions: issues, pull requests, contents, checks) — stored server-side only, never in the browser or `.env` committed to git.
+
+### 2. Real External Adapters (Implemented, Opt-In via Environment Variables)
+All three real adapters are implemented behind safe opt-in env flags so default runs never mutate external state:
+1. **Live DAM execution provider ([server/runs/dam-run-provider.ts](server/runs/dam-run-provider.ts)):**
+   Enable with `WATCHHOUSE_ENABLE_RUN_CONTROL=1`, `WATCHHOUSE_LIVE_DAM_RUN=1`, and `WATCHHOUSE_SANDBOX_AGENTS=<agentId1>,<agentId2>`. Runs bounded `dam run --async --prompt-file -`, `dam run cancel`, `dam run get`, and `dam metrics` (combining dollar spend caps and token caps for zero-cost internal models).
+2. **Real GitHub delivery adapter ([server/delivery/github-adapter.ts](server/delivery/github-adapter.ts)):**
+   Enable with `WATCHHOUSE_GITHUB_REPO=<owner>/<repo>` (uses authenticated `gh` CLI). Posts `dam/peer-review` commit statuses, enforces `shadowComparisonMode: true` without merging until enabled, merges with `--match-head-commit`, and records archive/rollback receipts.
+3. **Live MCP JSON-RPC 2.0 endpoint ([server/mcp/http-server.ts](server/mcp/http-server.ts)):**
+   Enable with `WATCHHOUSE_MCP_TOKENS='[{"token":"...","bindingId":"...","participantId":"...","projectId":"..."}]'`. Exposes `POST /api/v1/mcp/rpc` with timing-safe per-agent bearer scoping for `watchhouse_submit_handoff`, `watchhouse_submit_room_position`, and `watchhouse_submit_pr_verdict`.
+
+*(Optional)* Replace the default pass verifier in `server/index.ts` for `server/inbox/` with real read-only provider health checks (e.g., GitHub App token validity / DAM auth status) so **Needs You** verifies external dependencies live.
+
+---
+
+## Try the Offline Simulation
+
+The **Office → Simulation** tab runs a scripted office entirely in this browser (`watchhouse:v1` in `localStorage`) with no real issues, PRs, agent runs, or tokens:
 
 1. Click **Pause** to stop automatic steps. Choose **New idea**, pick a project and a developer, then start research.
-2. Present the idea. Create the issue and read the planning responses. Open the spec PR and run one peer review.
-3. Describe a blocker and request changes. Submit a revision and observe both approval slots reset. Run two peer reviews and merge the spec.
-4. Present the prototype. Reopen the spec if scope changed, or record feedback to continue. Open the code PR, review it twice, and merge. Inspect the decision history.
-5. Try **Agents → Add agent**. Enter a reference, team and personality and select multiple projects. Switch projects with the selector beside Watchhouse. Open agents to inspect or pause their assignments. Open **Design room** for current presentations.
+2. Present the idea, create the issue, read the planning responses, open the spec PR, and run one peer review.
+3. Request changes, submit a revision (observing approval slots reset), run two peer reviews, and merge the spec.
+4. Present the prototype, record feedback, open the code PR, review it twice, and merge.
+5. Open **Agents → Add agent** to test multi-project assignments, or switch to **Registry**, **Runs**, **Memory**, **Inbox**, **Rooms**, **Delivery**, and **Research** to explore every package against deterministic fixtures.
 
-## What runs
+---
 
-The demo uses scripted transitions, sample feedback and local IDs. It creates no real issues, PRs, agent instances or deployments. A profile stores personality for the future adapter. It does not invoke a model. Never paste tokens into any field.
+## Key Contracts & Delivery Notes
 
-The timer processes one action every 18 seconds at 1× while the page runs. Every sixth tick it attempts a research idea from a finite sample list. Pause stops the timer globally. Manual steps still work. Hold freezes an individual item. The office shows one avatar per identity and prioritizes presentations. Open the profile for simultaneous assignments within the selected project scope.
-
-State lives in this browser under `watchhouse:v1`. Use one tab to avoid competing timers. A fresh browser profile starts the sample again. There is no server-side persistence, access control or audit guarantee. Production behavior is described in the workflow.
+- **Contracts (`contracts/`):** [office-v1.ts](contracts/office-v1.ts) · [registry-v1.ts](contracts/registry-v1.ts) · [run-control-v2.ts](contracts/run-control-v2.ts) · [memory-v1.ts](contracts/memory-v1.ts) · [inbox-v1.ts](contracts/inbox-v1.ts) · [rooms-v1.ts](contracts/rooms-v1.ts) · [delivery-v1.ts](contracts/delivery-v1.ts) · [research-v1.ts](contracts/research-v1.ts)
+- **Delivery evidence (`docs/`):**
+  - Milestone A (`01`–`02`): [neon-delivery.md](docs/neon-delivery.md) · [astra-delivery.md](docs/astra-delivery.md)
+  - Milestone B (`03`): [neon-registry-delivery.md](docs/neon-registry-delivery.md) · [astra-registry-delivery.md](docs/astra-registry-delivery.md)
+  - Milestone C (`04`–`06`): [neon-runs-delivery.md](docs/neon-runs-delivery.md) · [astra-runs-delivery.md](docs/astra-runs-delivery.md) · [neon-memory-inbox-delivery.md](docs/neon-memory-inbox-delivery.md) · [astra-memory-inbox-delivery.md](docs/astra-memory-inbox-delivery.md)
+  - Milestone D (`07`): [neon-rooms-delivery.md](docs/neon-rooms-delivery.md) · [astra-rooms-delivery.md](docs/astra-rooms-delivery.md)
+  - Milestones E & F (`08`–`09`): [neon-delivery-research-delivery.md](docs/neon-delivery-research-delivery.md) · [astra-delivery-research-delivery.md](docs/astra-delivery-research-delivery.md)
