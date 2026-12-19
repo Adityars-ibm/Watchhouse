@@ -1,30 +1,22 @@
-import { useEffect, useState, useRef, useLayoutEffect } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode, FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
   BookOpen,
-  BriefcaseBusiness,
   Check,
   ChevronDown,
   ChevronRight,
-  CodeXml,
-  FlaskConical,
   FolderKanban,
   GitPullRequest,
   LayoutGrid,
   ListFilter,
-  Maximize,
   MessageSquare,
-  Minus,
-  Monitor,
   Pause,
   Pencil,
   Play,
   Plus,
-  Presentation,
   Search,
-  ShieldCheck,
   Sparkles,
   StepForward,
   RotateCcw,
@@ -32,7 +24,14 @@ import {
   X,
   Building2,
 } from 'lucide-react'
-import { beaver, character, floor, compactFloor } from './art'
+import {
+  colors,
+  Dialog,
+  OfficeFloor,
+  Pixel,
+  rooms,
+} from './office/presentation.tsx'
+import { Observer, SourceSwitcher, type Mode } from './office/Observer.tsx'
 import {
   sample,
   stages,
@@ -54,31 +53,15 @@ import type { Agent, Town, Work, Team } from './model'
 import '@fontsource-variable/inter/index.css'
 import './style.css'
 
-const key = 'watchhouse:v1'
-const rooms = [
-  'Management',
-  'Research lab',
-  'Design room',
-  'Backend',
-  'UI studio',
-  'Code review',
-]
-const roomIcons = [
-  BriefcaseBusiness,
-  FlaskConical,
-  Presentation,
-  CodeXml,
-  Monitor,
-  ShieldCheck,
-]
-const colors = [
-  '#ffc569',
-  '#66d6c5',
-  '#c3a1ff',
-  '#80bbff',
-  '#fa9cb9',
-  '#86db9a',
-]
+function simulationKey() {
+  try {
+    if (localStorage.getItem('damtown:v1') !== null) return 'damtown:v1'
+  } catch {
+    // The simulation can still run in memory when storage is disabled.
+  }
+  return 'watchhouse:v1'
+}
+const key = simulationKey()
 const projectColors = ['#a695ff', '#72bcff', '#f4b467', '#69dbac', '#ec94ca']
 const tabs = ['Office', 'Work board', 'Reviews', 'Agents']
 const icons = [Building2, FolderKanban, GitPullRequest, Users]
@@ -116,13 +99,6 @@ type Modal =
   | { kind: 'help' | 'idea' | 'project' | 'new' | 'activity' }
   | { kind: 'agent' | 'edit'; id: string }
   | { kind: 'work' | 'room'; id: number }
-function Pixel({ look }: { look?: number }) {
-  const ref = useRef<HTMLCanvasElement>(null)
-  useLayoutEffect(() => {
-    look == null ? beaver(ref.current!) : character(ref.current!, look)
-  }, [look])
-  return <canvas aria-hidden ref={ref} />
-}
 function Avatar({ a }: { a?: Agent }) {
   return (
     <span
@@ -158,205 +134,14 @@ function assignments(a: Agent, work: Work[]) {
       inProject(a, w.project),
   )
 }
-function Office({
-  agents,
-  work,
-  open,
-  paused,
-}: {
-  agents: Agent[]
-  work: Work[]
-  open: (m: Modal) => void
-  paused: boolean
-}) {
-  const ref = useRef<HTMLCanvasElement>(null)
-  const [zoom, setZoom] = useState(1)
-  const [full, setFull] = useState(false)
-  const [compact, resize] = useState(window.innerWidth <= 650)
-  useEffect(() => {
-    const update = () => resize(window.innerWidth <= 650)
-    window.addEventListener('resize', update)
-    return () => window.removeEventListener('resize', update)
-  }, [])
-  useLayoutEffect(() => {
-    ;(compact ? compactFloor : floor)(ref.current!)
-  }, [compact])
-  const unitX = compact ? 3.2 : 4.8,
-    unitY = compact ? 4.27 : 3
-  useEffect(() => {
-    function esc(e: KeyboardEvent) {
-      if (e.key === 'Escape') setFull(false)
-    }
-    window.addEventListener('keydown', esc)
-    return () => window.removeEventListener('keydown', esc)
-  }, [])
-  return (
-    <div className={'map ' + (full ? 'full ' : '') + (paused ? 'stopped' : '')}>
-      <div className="viewport">
-        <div
-          className={compact ? 'scene compact' : 'scene'}
-          style={{ width: 100 * zoom + '%' }}
-        >
-          <canvas className="floor" ref={ref} aria-label="Office floor" />
-          {rooms.map((name, i) => {
-            const Icon = roomIcons[i],
-              group = agents.filter((a) => location(a, work) === i)
-            const x = (i % (compact ? 2 : 3)) * 160,
-              y = compact ? Math.floor(i / 2) * 150 : i < 3 ? 0 : 173
-            return (
-              <div key={i}>
-                <button
-                  className="room"
-                  style={{
-                    left: (x + 80) / unitX + '%',
-                    top: (y + 18) / unitY + '%',
-                    color: colors[i],
-                  }}
-                  onClick={() => open({ kind: 'room', id: i })}
-                >
-                  <Icon />
-                  {name}
-                </button>
-                {group.slice(0, 3).map((a, j) => {
-                  const n = group.length
-                  const cx =
-                    n === 1
-                      ? i === 0 || i === 2
-                        ? 80
-                        : 48
-                      : n === 2
-                        ? 48 + j * 64
-                        : 33 + j * 47
-                  const task = assignments(a, work)[0]
-                  return (
-                    <button
-                      key={a.id}
-                      onClick={() => open({ kind: 'agent', id: a.id })}
-                      className={'person ' + (a.paused ? 'off' : '')}
-                      style={{
-                        left: (x + cx) / unitX + '%',
-                        top: (y + 92) / unitY + '%',
-                        animationDelay: -a.look * 0.27 + 's',
-                      }}
-                      title={
-                        a.name +
-                        ' · ' +
-                        (a.paused ? 'Paused' : (task?.title ?? 'Available'))
-                      }
-                    >
-                      <Pixel look={a.look} />
-                      <span>
-                        <i
-                          className={
-                            'dot ' +
-                            (a.paused
-                              ? 'gray'
-                              : i === 2
-                                ? 'purple'
-                                : !task
-                                  ? 'blue'
-                                  : '')
-                          }
-                        />
-                        {a.name}
-                      </span>
-                    </button>
-                  )
-                })}
-                {group.length > 3 && (
-                  <button
-                    className="more"
-                    style={{
-                      top: (y + 34) / unitY + '%',
-                      left: (x + 120) / unitX + '%',
-                    }}
-                    onClick={() => open({ kind: 'room', id: i })}
-                  >
-                    +{group.length - 3}
-                  </button>
-                )}
-              </div>
-            )
-          })}
-        </div>
-      </div>
-      <div className="mapbar">
-        <span className="legend">
-          <span>
-            <i className="dot" />
-            Working
-          </span>
-          <span>
-            <i className="dot purple" />
-            In meeting
-          </span>
-          <span>
-            <i className="dot blue" />
-            Available
-          </span>
-        </span>
-        <div className="zoom">
-          <button
-            aria-label="Zoom out"
-            onClick={() => setZoom(Math.max(1, zoom - 0.25))}
-            disabled={zoom === 1}
-          >
-            <Minus />
-          </button>
-          <button onClick={() => setZoom(1)}>{zoom * 100}%</button>
-          <button
-            aria-label="Zoom in"
-            disabled={zoom === 2}
-            onClick={() => setZoom(Math.min(2, zoom + 0.25))}
-          >
-            <Plus />
-          </button>
-          <button
-            aria-label={full ? 'Exit full screen' : 'Full screen'}
-            onClick={() => setFull(!full)}
-          >
-            {full ? <X /> : <Maximize />}
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
-function Dialog({
-  title,
-  close,
-  children,
-}: {
-  title: string
-  close: () => void
-  children: ReactNode
-}) {
-  const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    ref.current?.showModal()
-  }, [])
-  return (
-    <dialog
-      ref={ref}
-      onCancel={close}
-      onClick={(e) => {
-        if (e.target === ref.current) close()
-      }}
-      aria-label={title}
-    >
-      <div className="dialog">
-        <div className="row spread">
-          <h2>{title}</h2>
-          <button className="square" onClick={close} aria-label="Close">
-            <X />
-          </button>
-        </div>
-        {children}
-      </div>
-    </dialog>
-  )
-}
 function App() {
+  const [mode, setMode] = useState<Mode>('simulation')
+  const sourceInput = useRef<HTMLSelectElement>(null)
+  const previousMode = useRef(mode)
+  useLayoutEffect(() => {
+    if (previousMode.current !== mode) sourceInput.current?.focus()
+    previousMode.current = mode
+  }, [mode])
   const [s, set] = useState<Town>(() => {
     try {
       return JSON.parse(localStorage.getItem(key) ?? 'null') ?? sample()
@@ -389,30 +174,41 @@ function App() {
     }
   }, [s])
   useEffect(() => {
+    if (mode !== 'simulation') return
     const t = setInterval(() => clock(Date.now()), 3000)
     return () => clearInterval(t)
-  }, [])
+  }, [mode])
   useEffect(() => {
-    if (s.paused) return
+    if (mode !== 'simulation' || s.paused) return
     const t = setInterval(() => mutate(tick), 18000 / speed)
     return () => clearInterval(t)
-  }, [speed, s.paused])
+  }, [mode, speed, s.paused])
   useEffect(() => {
     warn('')
     choose(p || s.projects[0])
   }, [modal, p])
+  const source = (
+    <SourceSwitcher
+      inputRef={sourceInput}
+      mode={mode}
+      change={(next) => {
+        open(null)
+        setMode(next)
+      }}
+    />
+  )
+  if (mode !== 'simulation')
+    return <Observer key={mode} mode={mode} source={source} />
   const agents = s.agents.filter((a) => inProject(a, p))
   const work = s.work.filter((w) => !p || w.project === p)
   const reviews = work.filter(isReview)
   const find = (id: string) => s.agents.find((a) => a.id === id)
   const close = () => open(null)
   const editWork = (w: Work, fn: (t: Town, x: Work) => void) =>
-    mutate((t) =>
-      fn(
-        t,
-        t.work.find((x) => x.id === w.id)!,
-      ),
-    )
+    mutate((t) => {
+      const target = t.work.find((x) => x.id === w.id)
+      if (target) fn(t, target)
+    })
   function chip(name: string) {
     const color = projectColors[s.projects.indexOf(name) % projectColors.length]
     return (
@@ -581,6 +377,7 @@ function App() {
     const id = field('id'),
       projects = data.getAll('projects').map(String)
     const old = modal?.kind === 'edit' ? find(modal.id) : undefined
+    if (modal?.kind === 'edit' && !old) return close()
     if (!id || (!old && find(id)) || id === 'You')
       return warn('Choose a unique DAM ID.')
     if (!field('personality')) return warn('Describe this agent’s personality.')
@@ -652,6 +449,7 @@ function App() {
     if (modal.kind === 'activity') return wrap('Activity history', feed(true))
     if (modal.kind === 'room') {
       const n = modal.id
+      if (!rooms[n]) return null
       return wrap(
         rooms[n],
         <>
@@ -663,7 +461,8 @@ function App() {
       )
     }
     if (modal.kind === 'agent') {
-      const a = find(modal.id)!
+      const a = find(modal.id)
+      if (!a) return null
       const tasks = assignments(a, work)
       return wrap(
         'Agent profile',
@@ -697,7 +496,8 @@ function App() {
               className="btn"
               onClick={() =>
                 mutate((t) => {
-                  t.agents.find((b) => b.id === a.id)!.paused = !a.paused
+                  const agent = t.agents.find((b) => b.id === a.id)
+                  if (agent) agent.paused = !a.paused
                 })
               }
             >
@@ -711,7 +511,8 @@ function App() {
       )
     }
     if (modal.kind === 'work') {
-      const w = s.work.find((x) => x.id === modal.id)!
+      const w = s.work.find((x) => x.id === modal.id)
+      if (!w) return null
       const reason = blocked(s, w)
       return wrap(
         issue(w) + ' · ' + stages[w.stage],
@@ -873,6 +674,7 @@ function App() {
       )
     }
     const old = modal.kind === 'edit' ? find(modal.id) : undefined
+    if (modal.kind === 'edit' && !old) return null
     const idea = modal.kind === 'idea',
       newProject = modal.kind === 'project'
     const options = s.agents.filter(
@@ -1034,6 +836,7 @@ function App() {
           <Pixel />
           Watchhouse
         </div>
+        {source}
         <div className="project">
           <LayoutGrid />
           <span>{p || 'All projects'}</span>
@@ -1099,7 +902,7 @@ function App() {
         <article>
           <div className="toolbar row spread">
             <div className="row">
-              <h1>{tab === 0 ? 'Live office' : tabs[tab]}</h1>
+              <h1>{tab === 0 ? 'Office simulation' : tabs[tab]}</h1>
               {tab === 0 && (
                 <span className="count">
                   <i className={'dot ' + (s.paused ? 'gray' : '')} />
@@ -1110,13 +913,6 @@ function App() {
               )}
             </div>
             <div className="controls row">
-              <span
-                className="sim"
-                title="Simulated data only. No DAM connection."
-              >
-                <FlaskConical />
-                Simulation
-              </span>
               <button
                 className="btn"
                 title="Cycle simulation speed"
@@ -1138,7 +934,46 @@ function App() {
             </div>
           </div>
           {tab === 0 && (
-            <Office agents={agents} work={work} open={open} paused={s.paused} />
+            <OfficeFloor
+              agents={agents.map((a) => {
+                const room = location(a, work)
+                const task = assignments(a, work)[0]
+                return {
+                  id: a.id,
+                  name: a.name,
+                  look: a.look,
+                  paused: a.paused,
+                  room,
+                  title: a.paused ? 'Paused' : (task?.title ?? 'Available'),
+                  dot: a.paused
+                    ? 'gray'
+                    : room === 2
+                      ? 'purple'
+                      : !task
+                        ? 'blue'
+                        : '',
+                }
+              })}
+              openAgent={(id) => open({ kind: 'agent', id })}
+              openRoom={(id) => open({ kind: 'room', id })}
+              paused={s.paused}
+              legend={
+                <span className="legend">
+                  <span>
+                    <i className="dot" />
+                    Working
+                  </span>
+                  <span>
+                    <i className="dot purple" />
+                    In meeting
+                  </span>
+                  <span>
+                    <i className="dot blue" />
+                    Available
+                  </span>
+                </span>
+              }
+            />
           )}
           {(tab === 0 || tab === 3) && (
             <>

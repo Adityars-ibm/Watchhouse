@@ -8,6 +8,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "server:live": "node --env-file-if-exists=.env --experimental-strip-types server/index.ts",
+    "server:mock": "node --experimental-strip-types server/mock-office.ts",
+    "typecheck:server": "tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions contracts/*.ts server/auth.ts server/index.ts server/dam/*.ts",
     "test": "node --experimental-strip-types --test tests/*.test.mjs"
   },
   "dependencies": {

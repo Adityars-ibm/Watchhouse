@@ -8,3 +8,7 @@ dist/
 # Local collaboration bundles
 /DamTown-Neon-handoff*.zip
 /Watchhouse-Neon-handoff*.zip
+
+# Local untracked bindings configuration
+bindings.local.json
+*.bindings.local.json
