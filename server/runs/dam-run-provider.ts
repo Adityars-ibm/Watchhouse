@@ -240,12 +240,20 @@ function extractEntryTokens(record: Record<string, unknown>): number | null {
 
   const input =
     readNonNegativeNumber(record.inputTokens) ??
-    readNonNegativeNumber(record.input_tokens)
+    readNonNegativeNumber(record.input_tokens) ??
+    readNonNegativeNumber(record.uncachedInputTokens)
+  const cacheRead = readNonNegativeNumber(record.cacheReadTokens) ?? 0
+  const cacheCreate =
+    readNonNegativeNumber(record.cacheCreationTokens) ??
+    (readNonNegativeNumber(record.cacheWrite5mTokens) ?? 0) +
+      (readNonNegativeNumber(record.cacheWrite1hTokens) ?? 0)
   const output =
     readNonNegativeNumber(record.outputTokens) ??
     readNonNegativeNumber(record.output_tokens)
   const summed =
-    input !== null || output !== null ? (input ?? 0) + (output ?? 0) : null
+    input !== null || output !== null || cacheRead > 0 || cacheCreate > 0
+      ? (input ?? 0) + (output ?? 0) + cacheRead + cacheCreate
+      : null
 
   if (total !== null && (total > 0 || summed === null || summed === 0)) {
     return Math.round(total)
@@ -303,12 +311,17 @@ function parseUsageFields(record: Record<string, unknown>): {
   const tokens =
     extractEntryTokens(record) ??
     (totals ? extractEntryTokens(totals) : null) ??
+    extractFromCollection(record.sessions, extractEntryTokens) ??
+    extractFromCollection(record.calls, extractEntryTokens) ??
     extractFromCollection(record.bySession, extractEntryTokens) ??
     extractFromCollection(record.byModel, extractEntryTokens)
 
   const cost =
     extractEntryCostMicros(record) ??
     (totals ? extractEntryCostMicros(totals) : null) ??
+    (Array.isArray(record.totals)
+      ? extractFromCollection(record.totals, extractEntryCostMicros)
+      : null) ??
     extractFromCollection(record.bySession, extractEntryCostMicros) ??
     extractFromCollection(record.byModel, extractEntryCostMicros)
 
@@ -348,9 +361,9 @@ function mapRunState(record: Record<string, unknown>): ControlRunState {
   const raw = readNonEmptyString(record.status) ?? readNonEmptyString(record.state)
   if (raw) {
     const normalized = raw.toLowerCase()
-    if (normalized === 'running') return 'running'
-    if (normalized === 'completed') return 'completed'
-    if (normalized === 'failed') return 'failed'
+    if (normalized === 'running' || normalized === 'started' || normalized === 'pending') return 'running'
+    if (normalized === 'completed' || normalized === 'done' || normalized === 'succeeded') return 'completed'
+    if (normalized === 'failed' || normalized === 'error') return 'failed'
     if (normalized === 'cancelled' || normalized === 'canceled') return 'cancelled'
     return 'unknown'
   }

@@ -119,3 +119,41 @@ test('createDamRunProvider enforces allowlist, parses stdout ignoring stderr ske
   assert.equal(rec.usage?.tokensUsed, 1500)
   assert.equal(rec.usage?.zeroCostModel, true)
 })
+
+test('createDamRunProvider parses live DAM 0.3.7 run get status="done" and metrics sessions/totals arrays', async () => {
+  const provider = createDamRunProvider({
+    serverUrl: SERVER_URL,
+    allowedAgentIds: [AGENT_ID],
+    runner: async (args) => {
+      if (args[0] === 'run' && args[1] === 'get') {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({ status: 'done', result: { stopReason: 'end_turn', finalText: 'ok', truncated: false } }),
+        }
+      }
+      if (args[0] === 'metrics') {
+        return {
+          exitCode: 0,
+          stderr: "warning: CLI 0.3.5 is behind the server's recommended CLI 0.3.7\n",
+          stdout: JSON.stringify({
+            totals: [{ unit: 'usd', costMicros: 0 }],
+            sessions: [{ sessionId: 's-live', uncachedInputTokens: 500, cacheReadTokens: 1000, outputTokens: 120 }],
+          }),
+        }
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    },
+  })
+  const rec = await provider.reconcile({
+    runId: 'r-live',
+    assignmentId: 'a-live',
+    projectId: 'dummy',
+    bindingId: AGENT_ID,
+    damSessionId: 's-live',
+  })
+  assert.equal(rec.state, 'completed')
+  assert.equal(rec.usage?.costMicros, 0)
+  assert.equal(rec.usage?.tokensUsed, 1620)
+  assert.equal(rec.usage?.zeroCostModel, true)
+})
