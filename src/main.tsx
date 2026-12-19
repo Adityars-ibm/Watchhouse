@@ -54,7 +54,7 @@ import type { Agent, Town, Work, Team } from './model'
 import '@fontsource-variable/inter/index.css'
 import './style.css'
 
-const key = 'damtown:v1'
+const key = 'watchhouse:v1'
 const rooms = [
   'Management',
   'Research lab',
@@ -631,7 +631,7 @@ function App() {
     )
     if (modal.kind === 'help')
       return wrap(
-        'How DamTown works',
+        'How Watchhouse works',
         <>
           <p className="notice">
             Local simulation · No DAM or GitHub connection. Actions and example
@@ -1032,7 +1032,7 @@ function App() {
       <header>
         <div className="brand">
           <Pixel />
-          DamTown
+          Watchhouse
         </div>
         <div className="project">
           <LayoutGrid />
@@ -1076,8 +1076,8 @@ function App() {
         </nav>
         <div className="row actions">
           <button
-            title="How DamTown works"
-            aria-label="How DamTown works"
+            title="How Watchhouse works"
+            aria-label="How Watchhouse works"
             className="square"
             onClick={() => open({ kind: 'help' })}
           >

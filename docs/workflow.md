@@ -1,10 +1,10 @@
-# DamTown · From idea to verified delivery
+# Watchhouse · From idea to verified delivery
 
 [Product specification](../SPEC.md) · [Implementation order](roadmap.md) · [Neon handoff](../NEON_HANDOFF.md)
 
 This companion illustrates the proposed delivery flow. The product specification and per-change OpenSpec scenarios define the target behavior.
 
-Run DAM as the execution environment. Give DamTown responsibility for project boundaries, assignments, meetings, review policy and the live office. Keep GitHub as the record of issues, commits and merges, and OpenSpec as the record of intended behavior.
+Run DAM as the execution environment. Give Watchhouse responsibility for project boundaries, assignments, meetings, review policy and the live office. Keep GitHub as the record of issues, commits and merges, and OpenSpec as the record of intended behavior.
 
 This is a production proposal. The [local prototype](../README.md) exercises the handoffs with sample events. Its buttons simulate other agents and cannot authorize an external action. The deployed DAM version, supported operations and repository host still need confirmation. GitHub is the proposed first integration.
 
@@ -94,7 +94,7 @@ Researchers compare ideas against existing issues and rejected proposals. Attach
 
 The spec architect creates an isolated branch and an OpenSpec change. The architecture room evaluates alternatives, failure modes and human dependencies. Commit the proposal, design, scenario deltas and task list under `openspec/changes/<change-id>/`. The PR references the issue using `Refs #42`. Validate the change strictly in CI. Review the use case, alternatives, compatibility, scenario completeness, testing strategy and rollback. Do not begin implementation until this PR merges.
 
-The merged change remains active. The canonical `openspec/specs/` still describes shipped behavior. This two-PR policy extends [OpenSpec's team workflow](https://github.com/Fission-AI/OpenSpec/blob/main/docs/team-workflow.md). OpenSpec manages artifacts while the repository and DamTown enforce the gates.
+The merged change remains active. The canonical `openspec/specs/` still describes shipped behavior. This two-PR policy extends [OpenSpec's team workflow](https://github.com/Fission-AI/OpenSpec/blob/main/docs/team-workflow.md). OpenSpec manages artifacts while the repository and Watchhouse enforce the gates.
 
 ### Development demo · Does the first implementation fit?
 

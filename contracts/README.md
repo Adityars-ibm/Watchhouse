@@ -13,9 +13,9 @@ All timestamps are UTC ISO 8601. snapshotAt measures service response time. obse
 Verified DAM `0.3.5` / server `0.3.7` constraints for the producer:
 - Run a background parallel poller with per-project cached snapshots. Never shell out sequentially per HTTP request: measured single-call latencies (`approval list` ~1.45s, `agent list` ~1.81s, `session list` ~3.96s) exceed the 15s p95 target once multiplied across agents and polling.
 - Parse `stdout` strictly and ignore CLI version-skew warnings written to `stderr`.
-- DAM `session.title` is the truncated first user prompt and MUST NOT be forwarded verbatim as `RunView.task` (use a DamTown task label or `null`).
+- DAM `session.title` is the truncated first user prompt and MUST NOT be forwarded verbatim as `RunView.task` (use a Watchhouse task label or `null`).
 - `dam session list` omits `lastToolSummary`, and `dam session show` fetches full transcripts; leave `lastToolSummary: null` by default in v1 and never fetch transcripts for inactive runs.
-- DAM has no native `room`, `project`, `profileId`, `role` or `'waiting'` run state. In Milestone A, live DAM agents appear with `room: null` unless mapped by DamTown.
+- DAM has no native `room`, `project`, `profileId`, `role` or `'waiting'` run state. In Milestone A, live DAM agents appear with `room: null` unless mapped by Watchhouse.
 
 ## Consumer
 

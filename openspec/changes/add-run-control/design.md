@@ -10,7 +10,7 @@ Dispatch and supervise bounded tasks across projects with recovery and handoff. 
 
 ## Decisions
 
-Use durable assignments, transactional inbox and outbox, project sequence, idempotency keys, capacity reservations and expiring fenced leases. Track token usage via `dam metrics`/`telemetry` alongside `dam spend` because internal zero-cost models report `costMicros: 0`. Use per-agent scoped MCP connections (`dam connection`) for structured agent-to-DamTown callbacks instead of scraping stdout. Commands require authenticated operator intent, policy evaluation and a receipt. Reconcile provider state before retry. Start with a fake adapter, then a designated sandbox.
+Use durable assignments, transactional inbox and outbox, project sequence, idempotency keys, capacity reservations and expiring fenced leases. Track token usage via `dam metrics`/`telemetry` alongside `dam spend` because internal zero-cost models report `costMicros: 0`. Use per-agent scoped MCP connections (`dam connection`) for structured agent-to-Watchhouse callbacks instead of scraping stdout. Commands require authenticated operator intent, policy evaluation and a receipt. Reconcile provider state before retry. Start with a fake adapter, then a designated sandbox.
 
 ## Risks / Trade-offs
 

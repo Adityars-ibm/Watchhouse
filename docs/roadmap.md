@@ -1,6 +1,6 @@
-# DamTown engineering handoff
+# Watchhouse engineering handoff
 
-[Product spec](../SPEC.md) · [Neon brief](../NEON_HANDOFF.md) · [Shared interface](../contracts/README.md) · [Original prototype](../openspec/changes/prototype-damtown/tasks.md)
+[Product spec](../SPEC.md) · [Astra UI + safe backend spec](SPEC_ASTRA_UI.md) · [Neon backend spec](SPEC_NEON_BACKEND.md) · [Neon brief](../NEON_HANDOFF.md) · [Shared interface](../contracts/README.md) · [Original prototype](../openspec/changes/prototype-watchhouse/tasks.md)
 
 **Starting point** — The prototype and one-shot DAM helper exist. All nine changes below are planned and unimplemented. Assignment is proposed ownership, not an indication that a collaborator has started. Use each tasks.md as the progress record. A checked task needs evidence. No external tickets or PRs were created.
 
@@ -38,8 +38,10 @@
 
 ### Ownership rules
 
-- **Neon** owns client code under `src/`, visual assets and frontend tests. The first delivery is limited to [02](../openspec/changes/add-live-office/tasks.md). Later client work follows the package checklists. Keep the simulator and pixel art stable.
-- **Codex** owns `server/`, `scripts/`, root configuration, dependency manifests, dev proxy, migrations, provider tests and integration verification. No changes in the client while Neon owns its integration.
+> **Updated team split:** See [SPEC_ASTRA_UI.md](SPEC_ASTRA_UI.md) and [SPEC_NEON_BACKEND.md](SPEC_NEON_BACKEND.md) for the authoritative per-owner file boundaries.
+
+- **Astra** owns client code under `src/office/`, integration edits in `src/main.tsx`, scoped styles in `src/style.css`, frontend tests (`tests/office*.test.mjs`), plus safe credential-free backend support (`vite.config.ts`, `server/mock-office.ts`, `server/config/bindings-schema.ts`, `tests/bindings-schema.test.mjs`). No DAM CLI calls, `.env`, tokens, or auth/session logic.
+- **Neon** owns the major backend (`server/index.ts`, `server/auth.ts`, `server/dam/*`, `server/store/*`, `server/mcp/*`), `scripts/ask-dam.mjs`, root dependency manifests/scripts, backend & live DAM tests (`tests/dam-*.test.mjs`, `tests/server-*.test.mjs`), and live acceptance (`02` task `1.6`). Imports `server/config/bindings-schema.ts` without modifying Astra's UI files during integration.
 - **Shared** — Freeze `contracts/` at v1 for the first pair. Propose changes with a failing example before editing both consumers. For later commands agree on request, response, error, authorization, idempotency and fixture examples before the UI depends on them.
 - Each owner checks only their tasks. Coordinate shared acceptance with the integrator. If exchanging copies, return only owned changes plus evidence. Reconcile task rows by ID instead of replacing the receiving workspace.
 - The original workspace has no Git metadata. Do not assume a branch, remote or issue tracker exists. If a repository is attached, use one change per review and keep specification approval separate from implementation approval. Local validation is not reviewer approval.

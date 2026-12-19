@@ -1,6 +1,6 @@
-# DamTown · Product and engineering specification
+# Watchhouse · Product and engineering specification
 
-Revision 2 · Proposed for review · Based on Agent DP’s Agent Studio v1 draft and the DamTown prototype
+Revision 2 · Proposed for review · Based on Agent DP’s Agent Studio v1 draft and the Watchhouse prototype
 
 **Product outcome** — Give a reusable team a goal, watch it investigate and debate alternatives, and trace an independently reviewed change from the original idea to its measured result. The owner sets direction, intervenes on risk and sees where work is stuck.
 
@@ -8,7 +8,7 @@ Revision 2 · Proposed for review · Based on Agent DP’s Agent Studio v1 draft
 
 ## 1. Scope and current status
 
-Today the office is a local simulation. It stores scripted work in `damtown:v1`. The standalone `dam:ask` CLI helper has successfully exchanged a question with Dammy using an existing login. No live office, persistent control service, production grants, GitHub gates or automated deployments have been implemented. The existing prototype change stays open for review. New change folders describe future behavior.
+Today the office is a local simulation. It stores scripted work in `watchhouse:v1`. The standalone `dam:ask` CLI helper has successfully exchanged a question with Dammy using an existing login. No live office, persistent control service, production grants, GitHub gates or automated deployments have been implemented. The existing prototype change stays open for review. New change folders describe future behavior.
 
 The first release is an authenticated, read-only view of project-bound DAM runs. The first delivery pilot is one reversible change in a disposable repository. Demonstrate isolation on a second project before scaling. Keep the sample office available offline and clearly labeled throughout. No raw session logs, credentials or private reasoning enter the UI.
 
@@ -17,7 +17,7 @@ The first release is an authenticated, read-only view of project-bound DAM runs.
 | Component | Owns | Boundary |
 | --- | --- | --- |
 | React office | Map, roster, views and explicit operator intent | Never launches the CLI or holds DAM or GitHub credentials |
-| DamTown service | Authentication, projects, workflow state, capability checks, budgets and immutable decision receipts | Validates typed commands. An agent message cannot change authority |
+| Watchhouse service | Authentication, projects, workflow state, capability checks, budgets and immutable decision receipts | Validates typed commands. An agent message cannot change authority |
 | Scheduler and worker | Queue, leases, retries, adapter calls, reconciliation and handoffs | One scheduler owns each job. An unknown provider result requires reconciliation before retry |
 | DAM | Agent execution, sessions and provider-approved tool access | Bind existing agents first. Use temporary children only for delegated work within a single trust boundary |
 | GitHub and OpenSpec | Issues, reviews, protected commits, approved requirements, archive and decision records | External writes use scoped integrations with auditable identities |
@@ -27,7 +27,7 @@ Start with one TypeScript service, a transactional store and a worker. Keep prov
 
 **Decision from the draft review.** Keep the flat team concept and mediated, recorded communication. Use independent DAM principals for approvers. An all-powerful Studio parent would undermine the boundaries between development, review and release. [DAM’s subagent model](https://github.com/dam-agents/dam/blob/main/docs/architecture/sub-agents.md) gives a parent access to its children and counts Apps toward the child limit. Verify the capabilities available in each deployment. A preview may be a DAM App or an approved CI artifact.
 
-**Verified deployment baseline (CLI `0.3.5` / server `0.3.7`).** Per-agent containers, egress rules, `dam spend`/`metrics`/`telemetry`, `dam approval list` and per-agent scoped MCP connections (`dam connection`) are verified. For `04`–`09`, use a scoped DamTown MCP server attached per-agent via `dam connection` as the structured Agent-to-DamTown protocol rather than scraping stdout. `dam app` CLI and `dam agent kept` are not available in `0.3.5`/server `0.3.7`, so previews default to CI artifacts until Apps CLI lands. Internal zero-cost models report `costMicros: 0`, so budget enforcement must combine token tracking (`dam metrics`/`telemetry`) with dollar spend caps.
+**Verified deployment baseline (CLI `0.3.5` / server `0.3.7`).** Per-agent containers, egress rules, `dam spend`/`metrics`/`telemetry`, `dam approval list` and per-agent scoped MCP connections (`dam connection`) are verified. For `04`–`09`, use a scoped Watchhouse MCP server attached per-agent via `dam connection` as the structured Agent-to-Watchhouse protocol rather than scraping stdout. `dam app` CLI and `dam agent kept` are not available in `0.3.5`/server `0.3.7`, so previews default to CI artifacts until Apps CLI lands. Internal zero-cost models report `costMicros: 0`, so budget enforcement must combine token tracking (`dam metrics`/`telemetry`) with dollar spend caps.
 
 ## 3. Registry, roles and behavior
 
@@ -95,7 +95,7 @@ One spec PR and one delivery PR are the default. Non-functional low-risk changes
 
 Require an active independent QA principal and a qualified independent domain peer. Exclude authors, contributors, aliases and author-controlled delegates. Collect the initial findings privately. A verdict includes scope checked, omissions, artifacts, scenario results and severity. An unresolved blocker or security veto stops progress regardless of vote count. A verified repair or authorized resolution must be recorded. Outside the non-functional fast path, no exception can replace the two approvals.
 
-Bind votes to repository, PR, head, base, spec digest and policy version. Invalidate stale votes on changes. An agent that fixes a PR becomes a contributor and loses review eligibility. A shared GitHub App represents a single GitHub identity. With shared credentials, a trusted integration verifies independent DAM identities and publishes a required source-restricted check. Until per-agent DAM cryptographic identities exist, enforce reviewer independence through DamTown's trusted service and per-agent scoped connection tokens rather than trusting raw shared-login CLI output. Preserve native reviewer and CODEOWNERS rules. Never count a meeting response as a PR vote. See [review enforcement](docs/workflow.md#4-review-policy-that-survives-automation).
+Bind votes to repository, PR, head, base, spec digest and policy version. Invalidate stale votes on changes. An agent that fixes a PR becomes a contributor and loses review eligibility. A shared GitHub App represents a single GitHub identity. With shared credentials, a trusted integration verifies independent DAM identities and publishes a required source-restricted check. Until per-agent DAM cryptographic identities exist, enforce reviewer independence through Watchhouse's trusted service and per-agent scoped connection tokens rather than trusting raw shared-login CLI output. Preserve native reviewer and CODEOWNERS rules. Never count a meeting response as a PR vote. See [review enforcement](docs/workflow.md#4-review-policy-that-survives-automation).
 
 ## 6. Meetings, research and memory
 
