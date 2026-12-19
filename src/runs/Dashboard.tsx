@@ -1,0 +1,405 @@
+import { useState } from 'react'
+import {
+  Activity,
+  Layers3,
+  ListChecks,
+  Users,
+  Eye,
+  TriangleAlert,
+} from 'lucide-react'
+import { Pixel } from '../office/presentation.tsx'
+import type {
+  BudgetUsage,
+  ProjectControlStatus,
+  RunControlSnapshot,
+  SupervisedRunView,
+  ProjectControlCommand,
+} from '../../contracts/run-control-v2.ts'
+import {
+  budgetReached,
+  canProjectControl,
+  canRunControl,
+  orderedActivity,
+} from './validation.ts'
+import { allowed, type Intent, type Submission } from './client.ts'
+import { Controls, label } from './Controls.tsx'
+
+const money = new Intl.NumberFormat('en-US', {
+  style: 'currency',
+  currency: 'USD',
+  maximumFractionDigits: 6,
+})
+const tokens = new Intl.NumberFormat('en-US')
+const time = (v: string) => v.slice(11, 19) + ' UTC'
+function Meter({
+  name,
+  used,
+  cap,
+  format,
+}: {
+  name: string
+  used: number
+  cap: number
+  format: Intl.NumberFormat
+}) {
+  const ratio = cap ? Math.min(1, used / cap) : 1
+  return (
+    <div className={'rc-meter' + (ratio >= 1 ? ' limit' : '')}>
+      <div>
+        <span>{name}</span>
+        <b>
+          {format.format(used)} <span>/ {format.format(cap)}</span>
+        </b>
+      </div>
+      <progress
+        aria-label={name}
+        aria-valuetext={format.format(used) + ' of ' + format.format(cap)}
+        value={ratio}
+        max={1}
+      />
+    </div>
+  )
+}
+function Budget({ usage }: { usage: BudgetUsage }) {
+  return (
+    <div className="rc-budget">
+      <Meter
+        name="Spend"
+        used={usage.spendUsd}
+        cap={usage.spendCapUsd}
+        format={money}
+      />
+      <Meter
+        name="Tokens"
+        used={usage.tokensUsed}
+        cap={usage.tokenCap}
+        format={tokens}
+      />
+      {usage.zeroCostModel && (
+        <small className="rc-zero">Zero-cost model · token cap enforced</small>
+      )}
+      {budgetReached(usage) && (
+        <strong className="rc-limit">
+          <TriangleAlert />
+          Budget exhausted
+        </strong>
+      )}
+    </div>
+  )
+}
+function Badge({ state }: { state: string }) {
+  return <span className={'rc-badge ' + state}>{label(state)}</span>
+}
+function ReadOnly() {
+  return (
+    <p className="rc-observe">
+      <Eye />
+      Observer only — read-only
+    </p>
+  )
+}
+type Actions = { data: RunControlSnapshot; open: (intent: Intent) => void }
+const projectCommands: ProjectControlCommand[] = [
+  'pause',
+  'resume',
+  'freeze',
+  'unfreeze',
+]
+function Project({ data, open, p }: { p: ProjectControlStatus } & Actions) {
+  const { projectId, dispatchState } = p
+  const caps = data.capabilities
+  const commands = projectCommands.filter((cmd) =>
+    canProjectControl(p, caps, cmd),
+  )
+  return (
+    <article className="rc-panel rc-project">
+      <div className="rc-line">
+        <h3>{p.projectName}</h3>
+        <Badge state={dispatchState} />
+      </div>
+      <small>
+        Autonomy {p.autonomyLevel} · Sequence {p.sequence}
+      </small>
+      <div className="rc-counts">
+        <span>
+          <b>{p.activeCount}</b> active
+        </span>
+        <span>
+          <b>{p.queuedCount}</b> queued
+        </span>
+        <span>
+          <b>{p.reconcilingCount}</b> reconciling
+        </span>
+      </div>
+      <Budget usage={p.budget} />
+      {dispatchState === 'paused' && (
+        <p>Dispatch paused. Active runs continue.</p>
+      )}
+      {dispatchState === 'frozen' && (
+        <p>Dispatch and writes frozen. In-flight work may still be pending.</p>
+      )}
+      {caps.runControl && p.autonomyLevel === 0 ? (
+        <ReadOnly />
+      ) : (
+        <div className="rc-actions">
+          {canProjectControl(p, caps, 'dispatch') && (
+            <button
+              className="btn primary"
+              onClick={() =>
+                open({ kind: 'dispatch', projectId, command: 'dispatch' })
+              }
+            >
+              Dispatch
+            </button>
+          )}
+          {commands.map((command) => (
+            <button
+              key={command}
+              className={'btn ' + command}
+              onClick={() => open({ kind: 'project', projectId, command })}
+            >
+              {label(command)}
+            </button>
+          ))}
+        </div>
+      )}
+    </article>
+  )
+}
+const statusNotes: Partial<Record<SupervisedRunView['state'], string>> = {
+  reconciling:
+    'Provider outcome unconfirmed. Checking the original submission.',
+  cancel_requested: 'Awaiting provider confirmation. Cancellation is pending.',
+  stalled: 'Progress has stalled. The outcome is unconfirmed.',
+  unknown: 'The provider outcome is unknown.',
+}
+function Run({
+  row,
+  p,
+  data,
+  open,
+}: { row: SupervisedRunView; p: ProjectControlStatus } & Actions) {
+  const profile = data.profiles.find((x) => x.profileId === row.profileId)
+  const note =
+    statusNotes[row.state] ??
+    (row.requiresReconciliation ? 'Reconciliation required.' : null)
+  return (
+    <article className="rc-run" id={'rc-run-' + row.runId} tabIndex={-1}>
+      <div className="rc-work">
+        <div className="rc-task">
+          <Badge state={row.state} />
+          <h3>{row.taskLabel}</h3>
+        </div>
+        <p>
+          {profile?.name ?? row.profileId} · {p.projectName} ·{' '}
+          {row.room ? label(row.room) : 'Unlocated'}
+        </p>
+        <small>
+          Pinned r{row.pinnedRevision} · Fence {row.leaseFencingToken ?? '—'} ·{' '}
+          {row.runId}
+        </small>
+        {note && !row.blocker && <p className="rc-note">{note}</p>}
+        {row.blocker && <p className="rc-blocker">{row.blocker}</p>}
+        <p>
+          <span>Last tool</span> {row.lastToolSummary ?? 'Unavailable'}
+        </p>
+        <p>
+          <span>Handoff</span> {row.handoffSummary ?? 'None reported'}
+        </p>
+        <details>
+          <summary>Assignment details</summary>
+          <small>Binding · {row.bindingId}</small>
+          <small>Assignment · {row.assignmentId}</small>
+          <small>Lease expires · {row.leaseExpiresAt ?? 'Unavailable'}</small>
+          <small>Updated · {row.updatedAt}</small>
+          {row.cancelRequestedAt && (
+            <small>Cancel requested · {row.cancelRequestedAt}</small>
+          )}
+          {row.terminalConfirmedAt && (
+            <small>Terminal confirmation · {row.terminalConfirmedAt}</small>
+          )}
+        </details>
+      </div>
+      <div className="rc-run-side">
+        <Budget usage={row.usage} />
+        {(['cancel', 'reconcile'] as const)
+          .filter((cmd) => canRunControl(p, data.capabilities, row, cmd))
+          .map((command) => (
+            <button
+              key={command}
+              className={'btn ' + command}
+              onClick={() =>
+                open({
+                  kind: 'run',
+                  projectId: p.projectId,
+                  runId: row.runId,
+                  command,
+                })
+              }
+            >
+              {label(command)}
+            </button>
+          ))}
+      </div>
+    </article>
+  )
+}
+
+function Capacity({ data }: { data: RunControlSnapshot }) {
+  return (
+    <section className="rc-panel">
+      <h2>
+        <Users />
+        Profile capacity
+      </h2>
+      <p className="rc-sub">Across all projects</p>
+      {data.profiles.map((p, index) => {
+        const full = p.exhausted || p.activeRuns >= p.maxConcurrentRuns
+        return (
+          <article className="rc-profile" key={p.profileId}>
+            <span className="avatar">
+              <Pixel look={index + 1} />
+            </span>
+            <div>
+              <div className="rc-line">
+                <h3>{p.name}</h3>
+                <Badge state={full ? 'exhausted' : 'eligible'} />
+              </div>
+              <p>
+                <b>
+                  {p.activeRuns} / {p.maxConcurrentRuns}
+                </b>{' '}
+                active · {p.queuedAssignments} queued
+              </p>
+              <small>{p.reservedReviewPercent}% reserved for review</small>
+            </div>
+          </article>
+        )
+      })}
+      {!data.profiles.length && <p className="empty">No profiles.</p>}
+    </section>
+  )
+}
+
+function Feed({ data }: { data: RunControlSnapshot }) {
+  return (
+    <section className="rc-panel">
+      <h2>
+        <Activity />
+        Live activity
+      </h2>
+      <p className="rc-sub">
+        {data.source === 'fixture' ? 'Fixture events' : 'Latest events'} · UTC
+      </p>
+      {orderedActivity(data.activity).map((e) => {
+        const project = data.projects.find((p) => p.projectId === e.projectId)
+        const linked = data.runs.find(
+          (r) =>
+            r.projectId === e.projectId &&
+            (e.runId ? r.runId === e.runId : r.bindingId === e.bindingId),
+        )
+        const target = [e.runId, e.bindingId].filter(Boolean).join(' · ')
+        return (
+          <article
+            className="rc-event"
+            key={JSON.stringify([e.projectId, e.id])}
+          >
+            <div className="rc-line">
+              <b>
+                {project?.projectName} #{e.sequence}
+              </b>
+              <time title={e.timestamp} dateTime={e.timestamp}>
+                {time(e.timestamp)}
+              </time>
+            </div>
+            <small>
+              {label(e.actor)} · {label(e.kind)}
+            </small>
+            <p>{e.summary}</p>
+            {linked ? (
+              <button
+                onClick={() => {
+                  const element = document.getElementById(
+                    'rc-run-' + linked.runId,
+                  )
+                  element?.focus()
+                  element?.scrollIntoView({ block: 'center' })
+                }}
+              >
+                {target}
+              </button>
+            ) : (
+              target && <small>{target}</small>
+            )}
+          </article>
+        )
+      })}
+      {!data.activity.length && <p className="empty">No recent activity.</p>}
+    </section>
+  )
+}
+
+export function Dashboard({
+  data,
+  send,
+  busy,
+}: {
+  data: RunControlSnapshot
+  send: (req: Submission) => void
+  busy: boolean
+}) {
+  const [intent, open] = useState<Intent | null>(null)
+  const close = () => open(null)
+  if (intent && !allowed(data, intent)) close()
+  const observer =
+    !data.capabilities.runControl ||
+    (!!data.projects.length && data.projects.every((p) => !p.autonomyLevel))
+  return (
+    <>
+      {observer && <ReadOnly />}
+      <div className="rc-layout">
+        <div className="rc-main">
+          <h2>
+            <Layers3 />
+            Projects <small>{data.projects.length}</small>
+          </h2>
+          <div className="rc-projects">
+            {data.projects.map((p) => (
+              <Project key={p.projectId} {...{ p, data, open }} />
+            ))}
+            {!data.projects.length && <p>No visible projects.</p>}
+          </div>
+          <section className="rc-panel rc-table">
+            <h2>
+              <ListChecks />
+              Supervised runs <small>{data.runs.length}</small>
+            </h2>
+            {data.runs.map((row) => (
+              <Run
+                key={row.runId}
+                p={data.projects.find((p) => p.projectId === row.projectId)!}
+                {...{ row, data, open }}
+              />
+            ))}
+            {!data.runs.length && <p className="empty">No runs reported.</p>}
+          </section>
+        </div>
+        <div className="rc-side">
+          <Capacity data={data} />
+          <Feed data={data} />
+        </div>
+      </div>
+      {intent && !busy && (
+        <Controls
+          data={data}
+          intent={intent}
+          close={close}
+          send={(req) => {
+            close()
+            send(req)
+          }}
+        />
+      )}
+    </>
+  )
+}

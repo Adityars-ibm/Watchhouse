@@ -108,6 +108,140 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: '002_run_control',
+    sql: `
+      CREATE TABLE IF NOT EXISTS project_control_state (
+        project_id TEXT PRIMARY KEY,
+        dispatch_state TEXT NOT NULL DEFAULT 'active' CHECK (dispatch_state IN ('active', 'paused', 'frozen')),
+        sequence INTEGER NOT NULL DEFAULT 0,
+        spend_usd REAL NOT NULL DEFAULT 0,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        zero_cost_model INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS run_assignments (
+        assignment_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        profile_id TEXT NOT NULL,
+        binding_id TEXT NOT NULL,
+        task_label TEXT NOT NULL,
+        room TEXT,
+        is_review_task INTEGER NOT NULL DEFAULT 0,
+        estimated_spend_usd REAL NOT NULL DEFAULT 0,
+        estimated_tokens INTEGER NOT NULL DEFAULT 0,
+        pinned_revision INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS runs (
+        run_id TEXT PRIMARY KEY,
+        assignment_id TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL,
+        profile_id TEXT NOT NULL,
+        binding_id TEXT NOT NULL,
+        dam_session_id TEXT,
+        task_label TEXT NOT NULL,
+        room TEXT,
+        is_review_task INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL,
+        blocker TEXT,
+        pinned_revision INTEGER NOT NULL,
+        lease_owner TEXT,
+        lease_fencing_token INTEGER,
+        lease_expires_at TEXT,
+        requires_reconciliation INTEGER NOT NULL DEFAULT 0,
+        cancel_requested_at TEXT,
+        terminal_confirmed_at TEXT,
+        last_tool_summary TEXT,
+        handoff_summary TEXT,
+        spend_usd REAL NOT NULL DEFAULT 0,
+        spend_cap_usd REAL NOT NULL,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        token_cap INTEGER NOT NULL,
+        zero_cost_model INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_runs_project_state
+        ON runs (project_id, state);
+
+      CREATE INDEX IF NOT EXISTS idx_runs_profile_state
+        ON runs (profile_id, state);
+
+      CREATE TABLE IF NOT EXISTS run_budget_reservations (
+        reservation_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL,
+        reserved_spend_usd REAL NOT NULL DEFAULT 0,
+        reserved_tokens INTEGER NOT NULL DEFAULT 0,
+        settled INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        settled_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS run_inbox (
+        inbox_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL,
+        project_id TEXT,
+        run_id TEXT,
+        payload_hash TEXT NOT NULL,
+        receipt_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS run_outbox (
+        outbox_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'in_flight', 'acknowledged', 'reconciling', 'failed')),
+        lease_fencing_token INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_run_outbox_status_created
+        ON run_outbox (status, created_at);
+
+      CREATE TABLE IF NOT EXISTS activity_events (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        timestamp TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        actor TEXT NOT NULL CHECK (actor IN ('owner', 'supervisor', 'agent_mcp')),
+        run_id TEXT,
+        binding_id TEXT,
+        summary TEXT NOT NULL,
+        UNIQUE(project_id, sequence)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_activity_events_project_seq
+        ON activity_events (project_id, sequence DESC);
+
+      CREATE TABLE IF NOT EXISTS mcp_handoffs (
+        idempotency_key TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        assignment_id TEXT NOT NULL,
+        binding_id TEXT NOT NULL,
+        lease_fencing_token INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync, clock: () => number = Date.now): void {

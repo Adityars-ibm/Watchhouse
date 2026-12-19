@@ -98,6 +98,7 @@ export type SeedRegistryInput = {
 
 export type RegistryStore = {
   readonly dbPath: string
+  readonly db: DatabaseSync
   transaction<T>(fn: () => T): T
   getRevision(): number
   getSnapshot(discoveredAgents?: DiscoveredDamAgent[]): RegistrySnapshot
@@ -784,6 +785,7 @@ export function openRegistryStore(options: RegistryStoreOptions = {}): RegistryS
 
   return {
     dbPath,
+    db,
     transaction,
     getRevision,
     getSnapshot,

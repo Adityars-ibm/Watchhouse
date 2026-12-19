@@ -11,6 +11,7 @@ import {
 import { loadBindingsConfigFromFile } from './dam/bindings-loader.ts'
 import { createDamCliAdapter, type DamAdapterLogEvent } from './dam/cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
+import { createMcpHandoffService, type McpHandoffService } from './mcp/handoff-service.ts'
 import {
   RegistryConflictError,
   RegistryNotFoundError,
@@ -25,12 +26,32 @@ import {
   validatePromoteReviewerRequest,
   validateRetireRequest,
 } from './registry/validation.ts'
+import { createDisabledRunProvider } from './runs/provider.ts'
+import {
+  createRunSupervisor,
+  fullRunControlCapabilities,
+  observerOnlyCapabilities,
+  type RunSupervisor,
+} from './runs/supervisor.ts'
+import {
+  RunControlConflictError,
+  RunControlForbiddenError,
+  RunControlNotFoundError,
+  RunControlPolicyError,
+  RunControlRequestError,
+  validateDispatchRunRequest,
+  validateProjectControlCommandRequest,
+  validateRunCommandRequest,
+} from './runs/validation.ts'
+import { createRunControlStore } from './store/run-control-store.ts'
 import { openRegistryStore } from './store/sqlite-store.ts'
 
 export type OfficeServerOptions = {
   poller: DamPoller
   sessionManager: SessionManager
   registry?: RegistryService
+  runSupervisor?: RunSupervisor
+  mcpHandoff?: McpHandoffService
   host?: string
   port?: number
   allowedOrigins?: ReadonlySet<string>
@@ -68,6 +89,9 @@ function getPathname(req: IncomingMessage): string {
 const MAX_JSON_BODY_BYTES = 256 * 1024
 const RETIRE_ROUTE_RE = /^\/api\/v1\/registry\/bindings\/([^/]+)\/retire$/
 const PROMOTE_ROUTE_RE = /^\/api\/v1\/registry\/bindings\/([^/]+)\/promote-reviewer$/
+const PROJECT_RUN_CMD_RE = /^\/api\/v1\/runs\/projects\/([^/]+)\/command$/
+const RUN_CMD_RE = /^\/api\/v1\/runs\/([^/]+)\/command$/
+const MCP_BINDING_HANDOFF_RE = /^\/api\/v1\/mcp\/bindings\/([^/]+)\/handoff$/
 
 class PayloadTooLargeError extends Error {
   readonly statusCode = 413
@@ -149,6 +173,47 @@ function sendRegistryError(res: ServerResponse, err: unknown): void {
     return
   }
   sendJson(res, 503, { error: 'unavailable' })
+}
+
+function sendRunControlError(res: ServerResponse, err: unknown): void {
+  if (err instanceof PayloadTooLargeError) {
+    sendJson(res, 413, { error: 'payload_too_large' })
+    return
+  }
+  if (err instanceof RunControlRequestError || err instanceof RegistryRequestError) {
+    sendJson(res, 400, { error: 'invalid_request' })
+    return
+  }
+  if (err instanceof RunControlForbiddenError) {
+    sendJson(res, 403, { error: 'forbidden' })
+    return
+  }
+  if (err instanceof RunControlNotFoundError) {
+    sendJson(res, 404, { error: 'not_found' })
+    return
+  }
+  if (err instanceof RunControlConflictError) {
+    sendJson(res, 409, { error: 'conflict' })
+    return
+  }
+  if (err instanceof RunControlPolicyError) {
+    sendJson(res, 422, { error: 'policy_violation' })
+    return
+  }
+  sendJson(res, 503, { error: 'unavailable' })
+}
+
+function decodePathParam(raw: string, label: string): string {
+  try {
+    const decoded = decodeURIComponent(raw)
+    if (!decoded || decoded.includes('/') || decoded.includes('\0')) {
+      throw new RunControlRequestError(`Invalid ${label} parameter`)
+    }
+    return decoded
+  } catch (err) {
+    if (err instanceof RunControlRequestError) throw err
+    throw new RunControlRequestError(`Invalid ${label} parameter`)
+  }
 }
 
 export function createOfficeServer(options: OfficeServerOptions): OfficeServerHandle {
@@ -347,6 +412,161 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (pathname === '/api/v1/runs') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.runSupervisor) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        sendJson(res, 200, options.runSupervisor.getSnapshot(session.ownerId))
+      } catch (err) {
+        sendRunControlError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/runs/dispatch') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.runSupervisor) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateDispatchRunRequest(body)
+        sendJson(res, 200, options.runSupervisor.dispatch(parsed, session.ownerId))
+      } catch (err) {
+        sendRunControlError(res, err)
+      }
+      return
+    }
+
+    const projectCmdMatch = PROJECT_RUN_CMD_RE.exec(pathname)
+    if (projectCmdMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.runSupervisor) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const projectId = decodePathParam(projectCmdMatch[1], 'projectId')
+        const body = await readJsonBody(req)
+        const parsed = validateProjectControlCommandRequest(body)
+        sendJson(
+          res,
+          200,
+          options.runSupervisor.executeProjectCommand(projectId, parsed, session.ownerId),
+        )
+      } catch (err) {
+        sendRunControlError(res, err)
+      }
+      return
+    }
+
+    const runCmdMatch = RUN_CMD_RE.exec(pathname)
+    if (runCmdMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.runSupervisor) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const runId = decodePathParam(runCmdMatch[1], 'runId')
+        const body = await readJsonBody(req)
+        const parsed = validateRunCommandRequest(body)
+        const receipt = await options.runSupervisor.executeRunCommand(
+          runId,
+          parsed,
+          session.ownerId,
+        )
+        sendJson(res, 200, receipt)
+      } catch (err) {
+        sendRunControlError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/mcp/handoff') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.mcpHandoff) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        sendJson(res, 200, options.mcpHandoff.submitHandoff(body))
+      } catch (err) {
+        sendRunControlError(res, err)
+      }
+      return
+    }
+
+    const mcpBindingMatch = MCP_BINDING_HANDOFF_RE.exec(pathname)
+    if (mcpBindingMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.mcpHandoff) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const bindingId = decodePathParam(mcpBindingMatch[1], 'bindingId')
+        const body = await readJsonBody(req)
+        sendJson(res, 200, options.mcpHandoff.submitHandoff(body, bindingId))
+      } catch (err) {
+        sendRunControlError(res, err)
+      }
+      return
+    }
+
     sendJson(res, 404, { error: 'not_found' })
   }
 
@@ -481,6 +701,24 @@ async function main(): Promise<void> {
     store: registryStore,
     getDiscoveredAgents: () => poller.getDiscoveredAgents(),
   })
+  const runStore = createRunControlStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
+  const runControlEnabled = process.env.WATCHHOUSE_ENABLE_RUN_CONTROL === '1'
+  const runSupervisor = createRunSupervisor({
+    registryStore,
+    runStore,
+    provider: createDisabledRunProvider(),
+    capabilities: runControlEnabled
+      ? fullRunControlCapabilities()
+      : observerOnlyCapabilities(),
+  })
+  const mcpHandoff = createMcpHandoffService({
+    registryStore,
+    runStore,
+    enabled: runControlEnabled,
+  })
 
   const sessionManager = createSessionManager({
     bootstrapSecret,
@@ -491,6 +729,8 @@ async function main(): Promise<void> {
     poller,
     sessionManager,
     registry,
+    runSupervisor,
+    mcpHandoff,
     host: bindHost,
     port,
     allowedOrigins: buildDefaultAllowedOrigins(port, devPort),

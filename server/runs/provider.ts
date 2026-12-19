@@ -1,0 +1,109 @@
+import type { ControlRoomId, ControlRunState } from '../../contracts/run-control-v2.ts'
+
+export type ProviderUsageSnapshot = {
+  costMicros: number
+  tokensUsed: number
+  zeroCostModel: boolean
+}
+
+export type ProviderSubmitInput = {
+  runId: string
+  assignmentId: string
+  projectId: string
+  bindingId: string
+  damAgentId: string
+  taskLabel: string
+  room: ControlRoomId | null
+  pinnedRevision: number
+  leaseFencingToken: number
+  idempotencyKey: string
+}
+
+export type ProviderSubmitResult = {
+  accepted: boolean
+  damSessionId: string
+  usage?: ProviderUsageSnapshot
+  summary?: string
+}
+
+export type ProviderCancelInput = {
+  runId: string
+  projectId: string
+  bindingId: string
+  damSessionId: string | null
+  leaseFencingToken: number | null
+  reason: string
+}
+
+export type ProviderCancelResult = {
+  confirmed: boolean
+  timedOut?: boolean
+  terminalState?: 'cancelled' | 'completed' | 'failed'
+  confirmedAt?: string
+  summary?: string
+}
+
+export type ProviderReconcileInput = {
+  runId: string
+  assignmentId: string
+  projectId: string
+  bindingId: string
+  damSessionId: string | null
+}
+
+export type ProviderReconcileResult = {
+  found: boolean
+  damSessionId: string | null
+  state: ControlRunState
+  usage?: ProviderUsageSnapshot
+  summary?: string
+}
+
+export type ProviderUsageInput = {
+  runId: string
+  projectId: string
+  bindingId: string
+  damSessionId: string | null
+}
+
+export type ProviderUsageResult = ProviderUsageSnapshot
+
+export type RunProviderAdapter = {
+  submit(input: ProviderSubmitInput): Promise<ProviderSubmitResult>
+  cancel(input: ProviderCancelInput): Promise<ProviderCancelResult>
+  reconcile(input: ProviderReconcileInput): Promise<ProviderReconcileResult>
+  getUsage(input: ProviderUsageInput): Promise<ProviderUsageResult>
+}
+
+/**
+ * Default observer-only provider that refuses external execution.
+ */
+export function createDisabledRunProvider(): RunProviderAdapter {
+  return {
+    async submit(): Promise<ProviderSubmitResult> {
+      throw new Error('Run control provider is disabled (observer-only mode)')
+    },
+    async cancel(): Promise<ProviderCancelResult> {
+      return {
+        confirmed: false,
+        timedOut: true,
+        summary: 'Run control provider is disabled; cancellation cannot be confirmed.',
+      }
+    },
+    async reconcile(): Promise<ProviderReconcileResult> {
+      return {
+        found: false,
+        damSessionId: null,
+        state: 'unknown',
+        summary: 'Run control provider is disabled.',
+      }
+    },
+    async getUsage(): Promise<ProviderUsageResult> {
+      return {
+        costMicros: 0,
+        tokensUsed: 0,
+        zeroCostModel: true,
+      }
+    },
+  }
+}

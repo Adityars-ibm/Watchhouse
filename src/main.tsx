@@ -33,6 +33,7 @@ import {
 } from './office/presentation.tsx'
 import { Observer, SourceSwitcher, type Mode } from './office/Observer.tsx'
 import { Registry } from './registry/Registry.tsx'
+import { Runs } from './runs/Runs.tsx'
 import {
   sample,
   stages,
@@ -136,7 +137,7 @@ function assignments(a: Agent, work: Work[]) {
   )
 }
 function App() {
-  const [registry, showRegistry] = useState(false)
+  const [panel, showPanel] = useState<'registry' | 'runs' | null>(null)
   const [mode, setMode] = useState<Mode>('simulation')
   const sourceInput = useRef<HTMLSelectElement>(null)
   const previousMode = useRef(mode)
@@ -176,24 +177,33 @@ function App() {
     }
   }, [s])
   useEffect(() => {
-    if (registry || mode !== 'simulation') return
+    if (panel || mode !== 'simulation') return
     const t = setInterval(() => clock(Date.now()), 3000)
     return () => clearInterval(t)
-  }, [mode, registry])
+  }, [mode, panel])
   useEffect(() => {
-    if (registry || mode !== 'simulation' || s.paused) return
+    if (panel || mode !== 'simulation' || s.paused) return
     const t = setInterval(() => mutate(tick), 18000 / speed)
     return () => clearInterval(t)
-  }, [registry, mode, speed, s.paused])
+  }, [panel, mode, speed, s.paused])
   useEffect(() => {
     warn('')
     choose(p || s.projects[0])
   }, [modal, p])
-  if (registry) return <Registry back={() => showRegistry(false)} />
-  const registryEntry = (
-    <button className="btn registry-entry" onClick={() => showRegistry(true)}>
-      Registry
-    </button>
+  if (panel === 'registry') return <Registry back={() => showPanel(null)} />
+  if (panel === 'runs') return <Runs back={() => showPanel(null)} />
+  const panelEntries = (
+    <div className="panel-entries">
+      <button
+        className="btn registry-entry"
+        onClick={() => showPanel('registry')}
+      >
+        Registry
+      </button>
+      <button className="btn" onClick={() => showPanel('runs')}>
+        Runs
+      </button>
+    </div>
   )
   const source = (
     <SourceSwitcher
@@ -213,7 +223,7 @@ function App() {
         source={
           <>
             {source}
-            {registryEntry}
+            {panelEntries}
           </>
         }
       />
@@ -897,7 +907,7 @@ function App() {
           })}
         </nav>
         <div className="row actions">
-          {registryEntry}
+          {panelEntries}
           <button
             title="How Watchhouse works"
             aria-label="How Watchhouse works"

@@ -1,0 +1,1284 @@
+import { randomUUID } from 'node:crypto'
+import type {
+  BudgetUsage,
+  CommandReceipt,
+  ControlRunState,
+  DispatchRunRequest,
+  ProfileCapacityView,
+  ProjectControlCommandRequest,
+  ProjectControlStatus,
+  RunCommandRequest,
+  RunControlSnapshot,
+  ServerCapabilities,
+  SupervisedRunView,
+} from '../../contracts/run-control-v2.ts'
+import { hashRequestPayload } from '../registry/validation.ts'
+import type { RunControlStore, RunRecord } from '../store/run-control-store.ts'
+import type { RegistryStore } from '../store/sqlite-store.ts'
+import type { RunProviderAdapter } from './provider.ts'
+import {
+  RunControlConflictError,
+  RunControlForbiddenError,
+  RunControlNotFoundError,
+  RunControlPolicyError,
+  sanitizeSummary,
+} from './validation.ts'
+
+const ACTIVE_SLOT_STATES: ReadonlySet<ControlRunState> = new Set<ControlRunState>([
+  'running',
+  'waiting',
+  'blocked',
+  'cancel_requested',
+  'reconciling',
+])
+
+const TERMINAL_STATES: ReadonlySet<ControlRunState> = new Set<ControlRunState>([
+  'cancelled',
+  'completed',
+  'failed',
+])
+
+export type ClaimResult =
+  | { claimed: false }
+  | {
+      claimed: true
+      run: RunRecord
+      leaseFencingToken: number
+      simulatedCrash?: boolean
+    }
+
+export type RunSupervisorOptions = {
+  registryStore: RegistryStore
+  runStore: RunControlStore
+  provider: RunProviderAdapter
+  capabilities?: ServerCapabilities
+  clock?: () => number
+  leaseTtlMs?: number
+  isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
+}
+
+export type RunSupervisor = {
+  getSnapshot(ownerId?: string): RunControlSnapshot
+  dispatch(request: DispatchRunRequest, ownerId?: string): CommandReceipt
+  claimAndExecuteNext(
+    workerId: string,
+    options?: { simulateCrashAfterSubmit?: boolean },
+  ): Promise<ClaimResult>
+  recoverOrphanedWork(workerId?: string): RunRecord[]
+  recordWorkerProgress(
+    runId: string,
+    leaseFencingToken: number,
+    update: {
+      state?: 'running' | 'waiting' | 'blocked' | 'completed' | 'failed'
+      lastToolSummary?: string | null
+      blocker?: string | null
+      costMicros?: number
+      tokensUsed?: number
+      zeroCostModel?: boolean
+    },
+  ): RunRecord
+  executeProjectCommand(
+    projectId: string,
+    request: ProjectControlCommandRequest,
+    ownerId?: string,
+  ): CommandReceipt
+  executeRunCommand(
+    runId: string,
+    request: RunCommandRequest,
+    ownerId?: string,
+  ): Promise<CommandReceipt>
+}
+
+export function observerOnlyCapabilities(): ServerCapabilities {
+  return {
+    appsCli: false,
+    agentKept: false,
+    runControl: false,
+    canDispatch: false,
+    canPause: false,
+    canCancel: false,
+    canFreeze: false,
+    mcpCallbacks: false,
+  }
+}
+
+export function fullRunControlCapabilities(): ServerCapabilities {
+  return {
+    appsCli: false,
+    agentKept: false,
+    runControl: true,
+    canDispatch: true,
+    canPause: true,
+    canCancel: true,
+    canFreeze: true,
+    mcpCallbacks: true,
+  }
+}
+
+function makeBudgetUsage(params: {
+  spendUsd: number
+  spendCapUsd: number
+  tokensUsed: number
+  tokenCap: number
+  zeroCostModel: boolean
+}): BudgetUsage {
+  const spendExhausted =
+    !params.zeroCostModel && params.spendCapUsd >= 0 && params.spendUsd >= params.spendCapUsd
+  const tokenExhausted = params.tokenCap >= 0 && params.tokensUsed >= params.tokenCap
+  return {
+    spendUsd: params.spendUsd,
+    spendCapUsd: params.spendCapUsd,
+    tokensUsed: params.tokensUsed,
+    tokenCap: params.tokenCap,
+    zeroCostModel: params.zeroCostModel,
+    budgetExhausted: spendExhausted || tokenExhausted,
+  }
+}
+
+function toSupervisedRunView(run: RunRecord): SupervisedRunView {
+  return {
+    runId: run.runId,
+    assignmentId: run.assignmentId,
+    projectId: run.projectId,
+    profileId: run.profileId,
+    bindingId: run.bindingId,
+    damSessionId: run.damSessionId,
+    taskLabel: run.taskLabel,
+    room: run.room,
+    state: run.state,
+    blocker: run.blocker,
+    leaseFencingToken: run.leaseFencingToken,
+    leaseExpiresAt: run.leaseExpiresAt,
+    pinnedRevision: run.pinnedRevision,
+    startedAt: run.startedAt,
+    updatedAt: run.updatedAt,
+    lastToolSummary: run.lastToolSummary,
+    usage: makeBudgetUsage({
+      spendUsd: run.spendUsd,
+      spendCapUsd: run.spendCapUsd,
+      tokensUsed: run.tokensUsed,
+      tokenCap: run.tokenCap,
+      zeroCostModel: run.zeroCostModel,
+    }),
+    requiresReconciliation: run.requiresReconciliation,
+    cancelRequestedAt: run.cancelRequestedAt,
+    terminalConfirmedAt: run.terminalConfirmedAt,
+    handoffSummary: run.handoffSummary,
+  }
+}
+
+function computeReservedReviewSlots(maxConcurrentRuns: number, reservedReviewPercent: number): number {
+  if (maxConcurrentRuns <= 1 || reservedReviewPercent <= 0) {
+    return 0
+  }
+  const raw = Math.floor((maxConcurrentRuns * reservedReviewPercent) / 100)
+  return Math.min(maxConcurrentRuns - 1, raw)
+}
+
+export function createRunSupervisor(options: RunSupervisorOptions): RunSupervisor {
+  const {
+    registryStore,
+    runStore,
+    provider,
+    capabilities = observerOnlyCapabilities(),
+    clock = Date.now,
+    leaseTtlMs = 60_000,
+    isOwnerAuthorizedForProject = () => true,
+  } = options
+
+  function checkInboxIdempotency(
+    idempotencyKey: string,
+    kind: string,
+    payloadHash: string,
+  ): CommandReceipt | null {
+    const existing = runStore.getInboxRecord(idempotencyKey)
+    if (!existing) return null
+    if (existing.kind !== kind || existing.payloadHash !== payloadHash) {
+      throw new RunControlConflictError(
+        'Idempotency key already used with a different request payload',
+      )
+    }
+    const saved = JSON.parse(existing.receiptJson) as CommandReceipt
+    return {
+      ...saved,
+      noOp: true,
+    }
+  }
+
+  function ensureOwnerAccess(ownerId: string, projectId: string): void {
+    if (!isOwnerAuthorizedForProject(ownerId, projectId)) {
+      throw new RunControlForbiddenError('Owner is not authorized for project')
+    }
+  }
+
+  function getSnapshot(ownerId = 'local-owner'): RunControlSnapshot {
+    const regSnapshot = registryStore.getSnapshot([])
+    const allRuns = runStore.listRuns()
+
+    const authorizedProjects = regSnapshot.projects.filter((p) =>
+      isOwnerAuthorizedForProject(ownerId, p.id),
+    )
+    const authorizedProjectIds = new Set(authorizedProjects.map((p) => p.id))
+    const visibleRuns = allRuns.filter((r) => authorizedProjectIds.has(r.projectId))
+
+    const projects: ProjectControlStatus[] = authorizedProjects.map((project) => {
+      const state = runStore.getProjectControlState(project.id)
+      const projectRuns = visibleRuns.filter((r) => r.projectId === project.id)
+      const queuedCount = projectRuns.filter((r) => r.state === 'queued').length
+      const activeCount = projectRuns.filter((r) => ACTIVE_SLOT_STATES.has(r.state)).length
+      const reconcilingCount = projectRuns.filter(
+        (r) => r.state === 'reconciling' || r.requiresReconciliation,
+      ).length
+      const anyZeroCost = state.zeroCostModel || projectRuns.some((r) => r.zeroCostModel)
+
+      return {
+        projectId: project.id,
+        projectName: project.name,
+        autonomyLevel: project.autonomyLevel,
+        dispatchState: state.dispatchState,
+        budget: makeBudgetUsage({
+          spendUsd: state.spendUsd,
+          spendCapUsd: project.limits.maxSpendUsd,
+          tokensUsed: state.tokensUsed,
+          tokenCap: project.limits.maxTokens,
+          zeroCostModel: anyZeroCost,
+        }),
+        queuedCount,
+        activeCount,
+        reconcilingCount,
+        sequence: state.sequence,
+      }
+    })
+
+    const profiles: ProfileCapacityView[] = regSnapshot.profiles.map((profile) => {
+      // Capacity counts active runs across ALL projects for this profile.
+      const profileRuns = allRuns.filter((r) => r.profileId === profile.id)
+      const activeRuns = profileRuns.filter((r) => ACTIVE_SLOT_STATES.has(r.state)).length
+      const queuedAssignments = profileRuns.filter((r) => r.state === 'queued').length
+      return {
+        profileId: profile.id,
+        name: profile.name,
+        activeRuns,
+        maxConcurrentRuns: profile.maxConcurrentRuns,
+        reservedReviewPercent: profile.reservedReviewPercent,
+        queuedAssignments,
+        exhausted: activeRuns >= profile.maxConcurrentRuns,
+      }
+    })
+
+    const activity = runStore
+      .listActivityEvents(50)
+      .filter((event) => authorizedProjectIds.has(event.projectId))
+
+    return {
+      schemaVersion: 2,
+      source: 'live',
+      snapshotAt: new Date(clock()).toISOString(),
+      capabilities: { ...capabilities },
+      projects,
+      profiles,
+      runs: visibleRuns.map(toSupervisedRunView),
+      activity,
+    }
+  }
+
+  function dispatch(request: DispatchRunRequest, ownerId = 'local-owner'): CommandReceipt {
+    const payloadHash = hashRequestPayload({
+      projectId: request.projectId,
+      bindingId: request.bindingId,
+      taskLabel: request.taskLabel,
+      room: request.room ?? null,
+      isReviewTask: Boolean(request.isReviewTask),
+      estimatedSpendUsd: request.estimatedSpendUsd ?? 0,
+      estimatedTokens: request.estimatedTokens ?? 0,
+    })
+
+    const replay = checkInboxIdempotency(request.idempotencyKey, 'dispatch', payloadHash)
+    if (replay) {
+      return replay
+    }
+
+    if (!capabilities.runControl || !capabilities.canDispatch) {
+      throw new RunControlForbiddenError('Run dispatch capability is disabled')
+    }
+
+    ensureOwnerAccess(ownerId, request.projectId)
+
+    return runStore.transaction(() => {
+      const regSnapshot = registryStore.getSnapshot([])
+      const project = regSnapshot.projects.find((p) => p.id === request.projectId)
+      if (!project) {
+        throw new RunControlNotFoundError(`Project "${request.projectId}" not found`)
+      }
+      if (project.autonomyLevel < 1) {
+        throw new RunControlPolicyError(
+          `Project "${project.id}" is at autonomyLevel 0 (Observe); dispatch rejected`,
+        )
+      }
+
+      const binding = regSnapshot.bindings.find((b) => b.bindingId === request.bindingId)
+      if (!binding || binding.projectId !== project.id) {
+        throw new RunControlNotFoundError(
+          `Binding "${request.bindingId}" not found in project "${project.id}"`,
+        )
+      }
+      if (binding.status !== 'active') {
+        throw new RunControlPolicyError(
+          `Binding "${binding.bindingId}" is not active (status: ${binding.status})`,
+        )
+      }
+      if (
+        binding.isolation.credentialBoundary !== 'isolated' ||
+        binding.isolation.workspaceType === 'shared_workspace' ||
+        !binding.isolation.verified ||
+        !binding.isolation.proof
+      ) {
+        throw new RunControlPolicyError(
+          `Binding "${binding.bindingId}" lacks verified isolated credential boundary`,
+        )
+      }
+
+      const profile = regSnapshot.profiles.find((p) => p.id === binding.profileId)
+      if (!profile) {
+        throw new RunControlPolicyError(`Profile "${binding.profileId}" not found`)
+      }
+
+      const projectState = runStore.getProjectControlState(project.id)
+      if (projectState.dispatchState !== 'active') {
+        throw new RunControlPolicyError(
+          `Project "${project.id}" dispatches are currently ${projectState.dispatchState}`,
+        )
+      }
+
+      const estSpend = request.estimatedSpendUsd ?? 0
+      const estTokens = request.estimatedTokens ?? 0
+      const reservations = runStore.getUnsettledReservations(project.id)
+
+      const projectedSpend = projectState.spendUsd + reservations.reservedSpendUsd + estSpend
+      const projectedTokens = projectState.tokensUsed + reservations.reservedTokens + estTokens
+      const spendLimitExceeded =
+        !projectState.zeroCostModel &&
+        (projectState.spendUsd >= project.limits.maxSpendUsd ||
+          projectedSpend > project.limits.maxSpendUsd)
+      const tokenLimitExceeded =
+        projectState.tokensUsed >= project.limits.maxTokens ||
+        projectedTokens > project.limits.maxTokens
+
+      if (spendLimitExceeded || tokenLimitExceeded) {
+        runStore.appendActivityEvent({
+          projectId: project.id,
+          kind: 'budget_exhausted',
+          actor: 'supervisor',
+          runId: null,
+          bindingId: binding.bindingId,
+          summary: tokenLimitExceeded
+            ? `Token budget exhausted for ${project.name}; dispatch rejected.`
+            : `Spend budget exhausted for ${project.name}; dispatch rejected.`,
+        })
+        throw new RunControlPolicyError(
+          tokenLimitExceeded
+            ? `Token budget exhausted for project "${project.id}"`
+            : `Spend budget exhausted for project "${project.id}"`,
+        )
+      }
+
+      // Check cross-project profile capacity & reserved review percent.
+      const profileRuns = runStore.listRuns({ profileId: profile.id })
+      const activeProfileRuns = profileRuns.filter((r) => ACTIVE_SLOT_STATES.has(r.state))
+      const activeNonReviewCount = activeProfileRuns.filter((r) => !r.isReviewTask).length
+      const reservedReviewSlots = computeReservedReviewSlots(
+        profile.maxConcurrentRuns,
+        profile.reservedReviewPercent,
+      )
+      const atTotalCapacity = activeProfileRuns.length >= profile.maxConcurrentRuns
+      const blockedByReviewReserve =
+        !request.isReviewTask &&
+        activeNonReviewCount >= profile.maxConcurrentRuns - reservedReviewSlots
+
+      let blocker: string | null = null
+      if (atTotalCapacity) {
+        blocker = `Profile at capacity (${activeProfileRuns.length}/${profile.maxConcurrentRuns} active runs)`
+      } else if (blockedByReviewReserve) {
+        blocker = `Remaining slot reserved for review tasks (${profile.reservedReviewPercent}%)`
+      }
+
+      const bindingSpendCap = Math.min(
+        project.limits.maxSpendUsd,
+        binding.flavour.maxSpendUsd ?? project.limits.maxSpendUsd,
+      )
+      const bindingTokenCap = Math.min(
+        project.limits.maxTokens,
+        binding.flavour.maxTokens ?? project.limits.maxTokens,
+      )
+
+      const runId = `run-${randomUUID()}`
+      const assignmentId = `asgn-${randomUUID()}`
+      const nowIso = new Date(clock()).toISOString()
+
+      runStore.createAssignmentAndRun({
+        assignment: {
+          assignmentId,
+          projectId: project.id,
+          profileId: profile.id,
+          bindingId: binding.bindingId,
+          taskLabel: request.taskLabel,
+          room: request.room ?? null,
+          isReviewTask: Boolean(request.isReviewTask),
+          estimatedSpendUsd: estSpend,
+          estimatedTokens: estTokens,
+          pinnedRevision: binding.pinnedRevision,
+          status: 'queued',
+          idempotencyKey: request.idempotencyKey,
+        },
+        run: {
+          runId,
+          assignmentId,
+          projectId: project.id,
+          profileId: profile.id,
+          bindingId: binding.bindingId,
+          damSessionId: null,
+          taskLabel: request.taskLabel,
+          room: request.room ?? null,
+          isReviewTask: Boolean(request.isReviewTask),
+          state: 'queued',
+          blocker,
+          pinnedRevision: binding.pinnedRevision,
+          leaseOwner: null,
+          leaseFencingToken: null,
+          leaseExpiresAt: null,
+          requiresReconciliation: false,
+          cancelRequestedAt: null,
+          terminalConfirmedAt: null,
+          lastToolSummary: null,
+          handoffSummary: null,
+          spendUsd: 0,
+          spendCapUsd: bindingSpendCap,
+          tokensUsed: 0,
+          tokenCap: bindingTokenCap,
+          zeroCostModel: projectState.zeroCostModel,
+          startedAt: null,
+        },
+        reservedSpendUsd: estSpend,
+        reservedTokens: estTokens,
+        outboxKind: 'submit_run',
+        outboxPayload: {
+          runId,
+          assignmentId,
+          projectId: project.id,
+          bindingId: binding.bindingId,
+          damAgentId: binding.damAgentId,
+          taskLabel: request.taskLabel,
+          room: request.room ?? null,
+          pinnedRevision: binding.pinnedRevision,
+          idempotencyKey: request.idempotencyKey,
+        },
+      })
+
+      const event = runStore.appendActivityEvent({
+        projectId: project.id,
+        kind: blocker ? 'capacity_queued' : 'dispatched',
+        actor: 'owner',
+        runId,
+        bindingId: binding.bindingId,
+        summary: blocker
+          ? `${profile.name} queued (${blocker}) without blocking other eligible profiles.`
+          : sanitizeSummary(`Dispatched "${request.taskLabel}" for ${profile.name}.`),
+      })
+
+      const receipt: CommandReceipt = {
+        schemaVersion: 2,
+        receiptId: `rcpt-${randomUUID()}`,
+        idempotencyKey: request.idempotencyKey,
+        accepted: true,
+        noOp: false,
+        projectId: project.id,
+        sequence: event.sequence,
+        runId,
+        state: 'queued',
+        requiresReconciliation: false,
+        confirmedAt: nowIso,
+        summary: event.summary,
+      }
+
+      runStore.saveInboxRecord({
+        idempotencyKey: request.idempotencyKey,
+        kind: 'dispatch',
+        projectId: project.id,
+        runId,
+        payloadHash,
+        receipt,
+      })
+
+      return receipt
+    })
+  }
+
+  async function claimAndExecuteNext(
+    workerId: string,
+    claimOptions?: { simulateCrashAfterSubmit?: boolean },
+  ): Promise<ClaimResult> {
+    if (!capabilities.runControl || !capabilities.canDispatch) {
+      return { claimed: false }
+    }
+
+    const claimed = runStore.transaction(() => {
+      const regSnapshot = registryStore.getSnapshot([])
+      const profilesById = new Map(regSnapshot.profiles.map((p) => [p.id, p]))
+      const bindingsById = new Map(regSnapshot.bindings.map((b) => [b.bindingId, b]))
+
+      const allRuns = runStore.listRuns()
+      const queuedRuns = allRuns
+        .filter((r) => r.state === 'queued')
+        // Review tasks get priority over non-review tasks; tie-break by FIFO (updatedAt, runId).
+        .sort((a, b) => {
+          if (a.isReviewTask !== b.isReviewTask) return a.isReviewTask ? -1 : 1
+          if (a.updatedAt !== b.updatedAt) return a.updatedAt.localeCompare(b.updatedAt)
+          return a.runId.localeCompare(b.runId)
+        })
+
+      for (const candidate of queuedRuns) {
+        const projectState = runStore.getProjectControlState(candidate.projectId)
+        if (projectState.dispatchState !== 'active') continue
+
+        const profile = profilesById.get(candidate.profileId)
+        const binding = bindingsById.get(candidate.bindingId)
+        if (!profile || !binding || binding.status !== 'active') continue
+
+        const activeProfileRuns = allRuns.filter(
+          (r) => r.profileId === profile.id && ACTIVE_SLOT_STATES.has(r.state),
+        )
+        if (activeProfileRuns.length >= profile.maxConcurrentRuns) continue
+
+        const activeNonReviewCount = activeProfileRuns.filter((r) => !r.isReviewTask).length
+        const reservedReviewSlots = computeReservedReviewSlots(
+          profile.maxConcurrentRuns,
+          profile.reservedReviewPercent,
+        )
+        if (
+          !candidate.isReviewTask &&
+          activeNonReviewCount >= profile.maxConcurrentRuns - reservedReviewSlots
+        ) {
+          continue
+        }
+
+        const nowMs = clock()
+        const nowIso = new Date(nowMs).toISOString()
+        const expiresIso = new Date(nowMs + leaseTtlMs).toISOString()
+        const nextToken = (candidate.leaseFencingToken ?? 0) + 1
+
+        const updatedRun = runStore.updateRun(candidate.runId, {
+          state: 'running',
+          blocker: null,
+          leaseOwner: workerId,
+          leaseFencingToken: nextToken,
+          leaseExpiresAt: expiresIso,
+          startedAt: candidate.startedAt ?? nowIso,
+        })
+
+        const outbox = runStore.getOutboxForRun(candidate.runId, 'submit_run')
+        if (outbox) {
+          runStore.upsertOutbox({
+            outboxId: outbox.outboxId,
+            runId: candidate.runId,
+            projectId: candidate.projectId,
+            kind: outbox.kind,
+            status: 'in_flight',
+            leaseFencingToken: nextToken,
+            attempts: outbox.attempts + 1,
+            payload: outbox.payload,
+          })
+        }
+
+        return {
+          run: updatedRun,
+          damAgentId: binding.damAgentId,
+          outboxId: outbox?.outboxId ?? null,
+          outboxPayload: outbox?.payload ?? {},
+          outboxAttempts: (outbox?.attempts ?? 0) + 1,
+          leaseFencingToken: nextToken,
+        }
+      }
+
+      return null
+    })
+
+    if (!claimed) {
+      return { claimed: false }
+    }
+
+    const submitResult = await provider.submit({
+      runId: claimed.run.runId,
+      assignmentId: claimed.run.assignmentId,
+      projectId: claimed.run.projectId,
+      bindingId: claimed.run.bindingId,
+      damAgentId: claimed.damAgentId,
+      taskLabel: claimed.run.taskLabel,
+      room: claimed.run.room,
+      pinnedRevision: claimed.run.pinnedRevision,
+      leaseFencingToken: claimed.leaseFencingToken,
+      idempotencyKey:
+        typeof claimed.outboxPayload.idempotencyKey === 'string'
+          ? claimed.outboxPayload.idempotencyKey
+          : claimed.run.runId,
+    })
+
+    // Simulate worker crash after provider acceptance and before saving receipt.
+    if (claimOptions?.simulateCrashAfterSubmit) {
+      return {
+        claimed: true,
+        run: claimed.run,
+        leaseFencingToken: claimed.leaseFencingToken,
+        simulatedCrash: true,
+      }
+    }
+
+    const finalized = runStore.transaction(() => {
+      const current = runStore.getRun(claimed.run.runId)
+      if (!current) {
+        throw new RunControlNotFoundError(`Run "${claimed.run.runId}" not found`)
+      }
+      if (current.leaseFencingToken !== claimed.leaseFencingToken) {
+        throw new RunControlConflictError('Stale lease fencing token rejected')
+      }
+
+      const projectState = runStore.getProjectControlState(current.projectId)
+      if (projectState.dispatchState === 'frozen') {
+        throw new RunControlPolicyError('Project is frozen; worker write rejected')
+      }
+
+      if (claimed.outboxId) {
+        runStore.upsertOutbox({
+          outboxId: claimed.outboxId,
+          runId: current.runId,
+          projectId: current.projectId,
+          kind: 'submit_run',
+          status: submitResult.accepted ? 'acknowledged' : 'failed',
+          leaseFencingToken: claimed.leaseFencingToken,
+          attempts: claimed.outboxAttempts,
+          payload: claimed.outboxPayload,
+        })
+      }
+
+      if (!submitResult.accepted) {
+        runStore.settleReservation(current.runId)
+        return runStore.updateRun(current.runId, {
+          state: 'failed',
+          blocker: 'Provider rejected run submission.',
+          terminalConfirmedAt: new Date(clock()).toISOString(),
+        })
+      }
+
+      const updated = runStore.updateRun(current.runId, {
+        damSessionId: submitResult.damSessionId,
+        lastToolSummary: submitResult.summary
+          ? sanitizeSummary(submitResult.summary, 160)
+          : 'Submitted to provider',
+        requiresReconciliation: false,
+      })
+
+      if (submitResult.usage) {
+        runStore.recordUsage({
+          runId: current.runId,
+          projectId: current.projectId,
+          spendUsd: submitResult.usage.costMicros / 1_000_000,
+          tokensUsed: submitResult.usage.tokensUsed,
+          zeroCostModel: submitResult.usage.zeroCostModel,
+        })
+      }
+
+      return runStore.getRun(updated.runId) ?? updated
+    })
+
+    return {
+      claimed: true,
+      run: finalized,
+      leaseFencingToken: claimed.leaseFencingToken,
+    }
+  }
+
+  function recoverOrphanedWork(): RunRecord[] {
+    return runStore.transaction(() => {
+      const nowMs = clock()
+      const recovered: RunRecord[] = []
+      const activeRuns = runStore.listRuns({ states: ['running'] })
+
+      for (const run of activeRuns) {
+        const outbox = runStore.getOutboxForRun(run.runId, 'submit_run')
+        const leaseExpired =
+          run.leaseExpiresAt !== null && Date.parse(run.leaseExpiresAt) <= nowMs
+        const unacknowledged = outbox?.status === 'in_flight'
+
+        if (!leaseExpired && !unacknowledged) continue
+        if (!leaseExpired) continue
+
+        // Never submit a duplicate: park in reconciling until provider state is checked.
+        const parked = runStore.updateRun(run.runId, {
+          state: 'reconciling',
+          requiresReconciliation: true,
+          blocker:
+            'Provider submission outcome unknown after worker restart; reconciling before retry.',
+        })
+
+        if (outbox) {
+          runStore.upsertOutbox({
+            outboxId: outbox.outboxId,
+            runId: run.runId,
+            projectId: run.projectId,
+            kind: outbox.kind,
+            status: 'reconciling',
+            leaseFencingToken: run.leaseFencingToken,
+            attempts: outbox.attempts,
+            payload: outbox.payload,
+          })
+        }
+
+        runStore.appendActivityEvent({
+          projectId: run.projectId,
+          kind: 'reconciling',
+          actor: 'supervisor',
+          runId: run.runId,
+          bindingId: run.bindingId,
+          summary:
+            'Worker restarted after submit; parked for reconciliation without duplicate dispatch.',
+        })
+
+        recovered.push(parked)
+      }
+
+      return recovered
+    })
+  }
+
+  function recordWorkerProgress(
+    runId: string,
+    leaseFencingToken: number,
+    update: {
+      state?: 'running' | 'waiting' | 'blocked' | 'completed' | 'failed'
+      lastToolSummary?: string | null
+      blocker?: string | null
+      costMicros?: number
+      tokensUsed?: number
+      zeroCostModel?: boolean
+    },
+  ): RunRecord {
+    return runStore.transaction(() => {
+      const run = runStore.getRun(runId)
+      if (!run) {
+        throw new RunControlNotFoundError(`Run "${runId}" not found`)
+      }
+      if (
+        run.leaseFencingToken === null ||
+        run.leaseFencingToken !== leaseFencingToken
+      ) {
+        throw new RunControlConflictError('Stale lease fencing token rejected')
+      }
+      if (run.leaseExpiresAt !== null && Date.parse(run.leaseExpiresAt) <= clock()) {
+        throw new RunControlConflictError('Expired lease cannot commit worker writes')
+      }
+      const projectState = runStore.getProjectControlState(run.projectId)
+      if (projectState.dispatchState === 'frozen') {
+        throw new RunControlPolicyError('Project is frozen; worker writes rejected')
+      }
+
+      const nextState = update.state ?? run.state
+      const isTerminal = TERMINAL_STATES.has(nextState)
+      const nowIso = new Date(clock()).toISOString()
+
+      runStore.updateRun(runId, {
+        state: nextState,
+        lastToolSummary:
+          update.lastToolSummary !== undefined
+            ? update.lastToolSummary
+              ? sanitizeSummary(update.lastToolSummary, 160)
+              : null
+            : run.lastToolSummary,
+        blocker:
+          update.blocker !== undefined
+            ? update.blocker
+              ? sanitizeSummary(update.blocker, 200)
+              : null
+            : run.blocker,
+        terminalConfirmedAt: isTerminal ? nowIso : run.terminalConfirmedAt,
+        requiresReconciliation: isTerminal ? false : run.requiresReconciliation,
+      })
+
+      if (update.costMicros !== undefined || update.tokensUsed !== undefined) {
+        runStore.recordUsage({
+          runId,
+          projectId: run.projectId,
+          spendUsd:
+            update.costMicros !== undefined ? update.costMicros / 1_000_000 : run.spendUsd,
+          tokensUsed: update.tokensUsed ?? run.tokensUsed,
+          zeroCostModel: update.zeroCostModel ?? run.zeroCostModel,
+        })
+      }
+
+      if (isTerminal) {
+        runStore.settleReservation(runId)
+        runStore.appendActivityEvent({
+          projectId: run.projectId,
+          kind: nextState === 'completed' ? 'completed' : 'failed',
+          actor: 'supervisor',
+          runId,
+          bindingId: run.bindingId,
+          summary: `Run ${nextState}.`,
+        })
+      }
+
+      return runStore.getRun(runId)!
+    })
+  }
+
+  function executeProjectCommand(
+    projectId: string,
+    request: ProjectControlCommandRequest,
+    ownerId = 'local-owner',
+  ): CommandReceipt {
+    const payloadHash = hashRequestPayload({
+      projectId,
+      command: request.command,
+      reason: request.reason,
+      confirmed: Boolean(request.confirmed),
+    })
+
+    const replay = checkInboxIdempotency(
+      request.idempotencyKey,
+      `project_command:${request.command}`,
+      payloadHash,
+    )
+    if (replay) {
+      return replay
+    }
+
+    if (!capabilities.runControl) {
+      throw new RunControlForbiddenError('Run control capability is disabled')
+    }
+    if (
+      (request.command === 'pause' || request.command === 'resume') &&
+      !capabilities.canPause
+    ) {
+      throw new RunControlForbiddenError('Pause/resume capability is disabled')
+    }
+    if (
+      (request.command === 'freeze' || request.command === 'unfreeze') &&
+      !capabilities.canFreeze
+    ) {
+      throw new RunControlForbiddenError('Freeze/unfreeze capability is disabled')
+    }
+
+    ensureOwnerAccess(ownerId, projectId)
+
+    return runStore.transaction(() => {
+      const regSnapshot = registryStore.getSnapshot([])
+      const project = regSnapshot.projects.find((p) => p.id === projectId)
+      if (!project) {
+        throw new RunControlNotFoundError(`Project "${projectId}" not found`)
+      }
+      if (project.autonomyLevel < 1) {
+        throw new RunControlPolicyError(
+          `Project "${project.id}" is at autonomyLevel 0 (Observe); control command rejected`,
+        )
+      }
+      if (request.command === 'freeze' && request.confirmed !== true) {
+        throw new RunControlPolicyError('Freeze command requires confirmed: true')
+      }
+
+      const nowIso = new Date(clock()).toISOString()
+      const projectRuns = runStore.listRuns({ projectId })
+      let nextDispatchState: 'active' | 'paused' | 'frozen'
+      let eventKind: 'paused' | 'resumed' | 'frozen' | 'unfrozen'
+      let summary: string
+
+      if (request.command === 'pause') {
+        nextDispatchState = 'paused'
+        eventKind = 'paused'
+        // Pause stops new dispatches while keeping existing running runs active & visible.
+        for (const run of projectRuns) {
+          if (run.state === 'queued') {
+            runStore.updateRun(run.runId, {
+              state: 'paused',
+              blocker: 'Project dispatches paused by owner',
+            })
+          }
+        }
+        summary = `Owner paused new ${project.name} dispatches; existing active runs continue visibly.`
+      } else if (request.command === 'resume') {
+        nextDispatchState = 'active'
+        eventKind = 'resumed'
+        for (const run of projectRuns) {
+          if (run.state === 'paused') {
+            runStore.updateRun(run.runId, {
+              state: 'queued',
+              blocker: null,
+            })
+          }
+        }
+        summary = `Owner resumed ${project.name} dispatches.`
+      } else if (request.command === 'freeze') {
+        nextDispatchState = 'frozen'
+        eventKind = 'frozen'
+        for (const run of projectRuns) {
+          if (run.state === 'queued') {
+            runStore.updateRun(run.runId, {
+              state: 'paused',
+              blocker: 'Project frozen by owner',
+            })
+          } else if (run.state === 'running') {
+            runStore.updateRun(run.runId, {
+              state: 'reconciling',
+              requiresReconciliation: true,
+              blocker: 'Project frozen; reconciling in-flight run before resuming writes.',
+            })
+          }
+        }
+        summary = `Owner froze ${project.name}; new dispatches and writes halted pending reconciliation.`
+      } else {
+        nextDispatchState = 'active'
+        eventKind = 'unfrozen'
+        for (const run of projectRuns) {
+          if (run.state === 'paused') {
+            runStore.updateRun(run.runId, {
+              state: 'queued',
+              blocker: null,
+            })
+          }
+        }
+        summary = `Owner unfroze ${project.name}; eligible queued runs restored.`
+      }
+
+      runStore.setProjectDispatchState(projectId, nextDispatchState)
+      const event = runStore.appendActivityEvent({
+        projectId,
+        kind: eventKind,
+        actor: 'owner',
+        runId: null,
+        bindingId: null,
+        summary,
+      })
+
+      const receipt: CommandReceipt = {
+        schemaVersion: 2,
+        receiptId: `rcpt-${randomUUID()}`,
+        idempotencyKey: request.idempotencyKey,
+        accepted: true,
+        noOp: false,
+        projectId,
+        sequence: event.sequence,
+        runId: null,
+        state: nextDispatchState,
+        requiresReconciliation: projectRuns.some((r) => r.state === 'running') &&
+          request.command === 'freeze',
+        confirmedAt: nowIso,
+        summary,
+      }
+
+      runStore.saveInboxRecord({
+        idempotencyKey: request.idempotencyKey,
+        kind: `project_command:${request.command}`,
+        projectId,
+        runId: null,
+        payloadHash,
+        receipt,
+      })
+
+      return receipt
+    })
+  }
+
+  async function executeRunCommand(
+    runId: string,
+    request: RunCommandRequest,
+    ownerId = 'local-owner',
+  ): Promise<CommandReceipt> {
+    const payloadHash = hashRequestPayload({
+      runId,
+      command: request.command,
+      reason: request.reason,
+      confirmed: Boolean(request.confirmed),
+    })
+
+    const replay = checkInboxIdempotency(
+      request.idempotencyKey,
+      `run_command:${request.command}`,
+      payloadHash,
+    )
+    if (replay) {
+      return replay
+    }
+
+    if (!capabilities.runControl) {
+      throw new RunControlForbiddenError('Run control capability is disabled')
+    }
+    if (request.command === 'cancel' && !capabilities.canCancel) {
+      throw new RunControlForbiddenError('Cancel capability is disabled')
+    }
+
+    const existing = runStore.getRun(runId)
+    if (!existing) {
+      throw new RunControlNotFoundError(`Run "${runId}" not found`)
+    }
+    ensureOwnerAccess(ownerId, existing.projectId)
+
+    const regSnapshot = registryStore.getSnapshot([])
+    const project = regSnapshot.projects.find((p) => p.id === existing.projectId)
+    if (!project || project.autonomyLevel < 1) {
+      throw new RunControlPolicyError(
+        `Project "${existing.projectId}" is at autonomyLevel 0 (Observe); command rejected`,
+      )
+    }
+
+    if (request.command === 'cancel') {
+      if (request.confirmed !== true) {
+        throw new RunControlPolicyError('Cancel command requires confirmed: true')
+      }
+
+      const nowIso = new Date(clock()).toISOString()
+      runStore.transaction(() => {
+        runStore.updateRun(runId, {
+          state: 'cancel_requested',
+          cancelRequestedAt: existing.cancelRequestedAt ?? nowIso,
+          terminalConfirmedAt: null,
+          blocker: 'Cancellation requested; awaiting provider confirmation of terminal state.',
+        })
+        runStore.appendActivityEvent({
+          projectId: existing.projectId,
+          kind: 'cancel_requested',
+          actor: 'owner',
+          runId,
+          bindingId: existing.bindingId,
+          summary: 'Cancellation requested; provider confirmation still pending.',
+        })
+      })
+
+      let cancelResult: Awaited<ReturnType<RunProviderAdapter['cancel']>> | null = null
+      try {
+        cancelResult = await provider.cancel({
+          runId,
+          projectId: existing.projectId,
+          bindingId: existing.bindingId,
+          damSessionId: existing.damSessionId,
+          leaseFencingToken: existing.leaseFencingToken,
+          reason: request.reason,
+        })
+      } catch {
+        cancelResult = { confirmed: false, timedOut: true }
+      }
+
+      return runStore.transaction(() => {
+        const current = runStore.getRun(runId)!
+        const confirmedAt = cancelResult?.confirmedAt ?? new Date(clock()).toISOString()
+
+        if (cancelResult?.confirmed && cancelResult.terminalState) {
+          const updated = runStore.updateRun(runId, {
+            state: cancelResult.terminalState,
+            blocker: null,
+            requiresReconciliation: false,
+            terminalConfirmedAt: confirmedAt,
+          })
+          runStore.settleReservation(runId)
+          const event = runStore.appendActivityEvent({
+            projectId: current.projectId,
+            kind: cancelResult.terminalState,
+            actor: 'supervisor',
+            runId,
+            bindingId: current.bindingId,
+            summary: sanitizeSummary(
+              cancelResult.summary ?? `Provider confirmed terminal state: ${cancelResult.terminalState}.`,
+            ),
+          })
+          const receipt: CommandReceipt = {
+            schemaVersion: 2,
+            receiptId: `rcpt-${randomUUID()}`,
+            idempotencyKey: request.idempotencyKey,
+            accepted: true,
+            noOp: false,
+            projectId: current.projectId,
+            sequence: event.sequence,
+            runId,
+            state: updated.state,
+            requiresReconciliation: false,
+            confirmedAt,
+            summary: event.summary,
+          }
+          runStore.saveInboxRecord({
+            idempotencyKey: request.idempotencyKey,
+            kind: `run_command:${request.command}`,
+            projectId: current.projectId,
+            runId,
+            payloadHash,
+            receipt,
+          })
+          return receipt
+        }
+
+        // Timed out or unconfirmed: keep cancel_requested with terminalConfirmedAt: null.
+        const updated = runStore.updateRun(runId, {
+          state: 'cancel_requested',
+          terminalConfirmedAt: null,
+          blocker: 'Cancel request timed out; awaiting provider confirmation of terminal state.',
+        })
+        const projectState = runStore.getProjectControlState(current.projectId)
+        const receipt: CommandReceipt = {
+          schemaVersion: 2,
+          receiptId: `rcpt-${randomUUID()}`,
+          idempotencyKey: request.idempotencyKey,
+          accepted: true,
+          noOp: false,
+          projectId: current.projectId,
+          sequence: projectState.sequence,
+          runId,
+          state: updated.state,
+          requiresReconciliation: updated.requiresReconciliation,
+          confirmedAt: new Date(clock()).toISOString(),
+          summary: 'Cancel request timed out; awaiting provider confirmation of terminal state.',
+        }
+        runStore.saveInboxRecord({
+          idempotencyKey: request.idempotencyKey,
+          kind: `run_command:${request.command}`,
+          projectId: current.projectId,
+          runId,
+          payloadHash,
+          receipt,
+        })
+        return receipt
+      })
+    }
+
+    // Reconcile command
+    const reconcileResult = await provider.reconcile({
+      runId,
+      assignmentId: existing.assignmentId,
+      projectId: existing.projectId,
+      bindingId: existing.bindingId,
+      damSessionId: existing.damSessionId,
+    })
+
+    return runStore.transaction(() => {
+      const current = runStore.getRun(runId)!
+      const nowIso = new Date(clock()).toISOString()
+
+      if (reconcileResult.usage) {
+        runStore.recordUsage({
+          runId,
+          projectId: current.projectId,
+          spendUsd: reconcileResult.usage.costMicros / 1_000_000,
+          tokensUsed: reconcileResult.usage.tokensUsed,
+          zeroCostModel: reconcileResult.usage.zeroCostModel,
+        })
+      }
+
+      const refreshed = runStore.getRun(runId)!
+      const projectState = runStore.getProjectControlState(current.projectId)
+      const isTerminal = TERMINAL_STATES.has(reconcileResult.state)
+      const budgetExhausted =
+        (!refreshed.zeroCostModel && projectState.spendUsd >= project.limits.maxSpendUsd) ||
+        projectState.tokensUsed >= project.limits.maxTokens
+
+      let nextState: ControlRunState = reconcileResult.found
+        ? reconcileResult.state
+        : 'unknown'
+      let blocker: string | null = null
+      let requiresReconciliation = !reconcileResult.found
+
+      if (budgetExhausted && !isTerminal) {
+        nextState = 'blocked'
+        blocker = refreshed.zeroCostModel
+          ? `Token budget exhausted (${projectState.tokensUsed} / ${project.limits.maxTokens} tokens on zero-cost model)`
+          : `Budget exhausted ($${projectState.spendUsd.toFixed(2)} / $${project.limits.maxSpendUsd.toFixed(2)})`
+        requiresReconciliation = false
+      } else if (!reconcileResult.found) {
+        blocker = 'Provider could not locate run during reconciliation.'
+      }
+
+      const updated = runStore.updateRun(runId, {
+        damSessionId: reconcileResult.damSessionId ?? refreshed.damSessionId,
+        state: nextState,
+        blocker,
+        requiresReconciliation,
+        terminalConfirmedAt: isTerminal ? nowIso : refreshed.terminalConfirmedAt,
+        lastToolSummary: reconcileResult.summary
+          ? sanitizeSummary(reconcileResult.summary, 160)
+          : refreshed.lastToolSummary,
+      })
+
+      const outbox = runStore.getOutboxForRun(runId, 'submit_run')
+      if (outbox && reconcileResult.found) {
+        runStore.upsertOutbox({
+          outboxId: outbox.outboxId,
+          runId,
+          projectId: current.projectId,
+          kind: outbox.kind,
+          status: 'acknowledged',
+          leaseFencingToken: current.leaseFencingToken,
+          attempts: outbox.attempts,
+          payload: outbox.payload,
+        })
+      }
+
+      if (isTerminal) {
+        runStore.settleReservation(runId)
+      }
+
+      if (budgetExhausted) {
+        runStore.appendActivityEvent({
+          projectId: current.projectId,
+          kind: 'budget_exhausted',
+          actor: 'supervisor',
+          runId,
+          bindingId: current.bindingId,
+          summary: blocker ?? 'Budget exhausted.',
+        })
+      }
+
+      const event = runStore.appendActivityEvent({
+        projectId: current.projectId,
+        kind: 'reconciled',
+        actor: 'owner',
+        runId,
+        bindingId: current.bindingId,
+        summary: sanitizeSummary(
+          reconcileResult.summary ??
+            (reconcileResult.found
+              ? `Reconciled run state from provider: ${nextState}.`
+              : 'Reconciliation did not locate provider run; marked unknown.'),
+        ),
+      })
+
+      const receipt: CommandReceipt = {
+        schemaVersion: 2,
+        receiptId: `rcpt-${randomUUID()}`,
+        idempotencyKey: request.idempotencyKey,
+        accepted: true,
+        noOp: false,
+        projectId: current.projectId,
+        sequence: event.sequence,
+        runId,
+        state: updated.state,
+        requiresReconciliation: updated.requiresReconciliation,
+        confirmedAt: nowIso,
+        summary: event.summary,
+      }
+
+      runStore.saveInboxRecord({
+        idempotencyKey: request.idempotencyKey,
+        kind: `run_command:${request.command}`,
+        projectId: current.projectId,
+        runId,
+        payloadHash,
+        receipt,
+      })
+
+      return receipt
+    })
+  }
+
+  return {
+    getSnapshot,
+    dispatch,
+    claimAndExecuteNext,
+    recoverOrphanedWork,
+    recordWorkerProgress,
+    executeProjectCommand,
+    executeRunCommand,
+  }
+}
