@@ -1,0 +1,13 @@
+schema: spec-driven
+
+context: |
+  DamTown is a TypeScript and React prototype with a separate one-shot DAM CLI helper.
+  SPEC.md defines the proposed product. docs/roadmap.md maps owners and dependencies.
+  contracts/README.md and contracts/office-v1.ts define the read-only observer boundary.
+  Keep simulated, fixture and verified live evidence distinct. The browser never receives provider credentials.
+  Authoritative review, access, budget and merge decisions belong to deterministic server policy.
+rules:
+  specs:
+    - Include observable success and failure scenarios for each proposed capability.
+  tasks:
+    - Name the owner and include repeatable acceptance checks. Track external verification separately.
