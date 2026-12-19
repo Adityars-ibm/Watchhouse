@@ -9,10 +9,24 @@ import { runsClient, RunsError, type Submission } from './client.ts'
 import { scenarios, simulate } from './fixtures.ts'
 import { isRunControlSnapshot } from './validation.ts'
 import { Dashboard } from './Dashboard.tsx'
+import type { BindingOption } from './Controls.tsx'
 
 type Scenario = keyof typeof scenarios
-export function Runs({ back }: { back: () => void }) {
-  const [live, mode] = useState(false)
+export function Runs({
+  back,
+  live: controlledLive,
+  onLiveChange,
+}: {
+  back: () => void
+  live?: boolean
+  onLiveChange?: (live: boolean) => void
+}) {
+  const [localLive, setLocalLive] = useState(false)
+  const live = controlledLive ?? localLive
+  const mode = (next: boolean) => {
+    if (onLiveChange) onLiveChange(next)
+    else setLocalLive(next)
+  }
   const [scenario, choose] = useState<Scenario>('Run control')
   return (
     <div className="rc">
@@ -76,6 +90,7 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
   const [receipt, ack] = useState<CommandReceipt | null>(null)
   const [error, fail] = useState<RunsError | null>(null)
   const [busy, working] = useState(false)
+  const [bindingOptions, setBindingOptions] = useState<BindingOption[]>([])
   const [api] = useState(() => runsClient())
   const current = useRef<AbortController | null>(null)
   const denied = useRef(false)
@@ -102,6 +117,51 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
       set(next)
       denied.current = false
       fail(null)
+      if (live) {
+        try {
+          const regRes = await fetch('/api/v1/registry', { cache: 'no-store', signal })
+          if (regRes.status === 200 && !signal.aborted) {
+            const reg = (await regRes.json()) as {
+              profiles?: Array<{ id?: unknown; name?: unknown }>
+              bindings?: Array<{
+                bindingId?: unknown
+                projectId?: unknown
+                profileId?: unknown
+                role?: unknown
+                status?: unknown
+              }>
+            }
+            const profileNameById = new Map<string, string>()
+            for (const p of Array.isArray(reg.profiles) ? reg.profiles : []) {
+              if (typeof p.id === 'string' && typeof p.name === 'string') {
+                profileNameById.set(p.id, p.name)
+              }
+            }
+            const opts: BindingOption[] = []
+            for (const b of Array.isArray(reg.bindings) ? reg.bindings : []) {
+              if (
+                b.status === 'active' &&
+                typeof b.bindingId === 'string' &&
+                typeof b.projectId === 'string'
+              ) {
+                const profileName =
+                  (typeof b.profileId === 'string' &&
+                    profileNameById.get(b.profileId)) ||
+                  String(b.profileId ?? b.bindingId)
+                const roleLabel = typeof b.role === 'string' ? b.role : 'agent'
+                opts.push({
+                  bindingId: b.bindingId,
+                  projectId: b.projectId,
+                  label: `${profileName} (${roleLabel}) — ${b.bindingId}`,
+                })
+              }
+            }
+            if (!signal.aborted) setBindingOptions(opts)
+          }
+        } catch {
+          // Best-effort enrichment only; never fail Runs if registry is unavailable.
+        }
+      }
       // A later poll may confirm a previously pending command or revoke access.
       ack(
         result && next.projects.some((p) => p.projectId === result.projectId)
@@ -244,7 +304,12 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
       )}
       {data && (
         <div inert={busy}>
-          <Dashboard data={data} send={send} busy={busy} />
+          <Dashboard
+            data={data}
+            send={send}
+            busy={busy}
+            bindingOptions={bindingOptions}
+          />
         </div>
       )}
     </>

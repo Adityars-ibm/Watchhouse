@@ -13,7 +13,6 @@ import {
   Users,
   WifiOff,
   ShieldAlert,
-  Gamepad2,
 } from 'lucide-react'
 import {
   fixture,
@@ -32,9 +31,8 @@ import {
 import { Dialog, OfficeFloor, Pixel, rooms } from './presentation.tsx'
 
 const modes = {
-  simulation: 'Simulation',
-  fixture: 'Fixture preview',
   live: 'Live read-only',
+  fixture: 'Fixture preview',
 }
 export type Mode = keyof typeof modes
 const scenarios = {
@@ -54,9 +52,7 @@ export function SourceSwitcher({
   mode: Mode
   change: (mode: Mode) => void
 }) {
-  const Icon = { simulation: Gamepad2, fixture: FlaskConical, live: Radio }[
-    mode
-  ]
+  const Icon = { fixture: FlaskConical, live: Radio }[mode]
   return (
     <div className={'source-switch ' + mode}>
       <Icon />
@@ -102,6 +98,9 @@ export function Observer({
   const [now, clock] = useState(Date.now)
   const [project, filter] = useState('')
   const [selection, select] = useState<Selection>(null)
+  const [sessionEpoch, setSessionEpoch] = useState(0)
+  const [authBusy, setAuthBusy] = useState(false)
+  const [authError, setAuthError] = useState('')
   useEffect(() => {
     const timer = setInterval(() => clock(Date.now()), 1000)
     return () => clearInterval(timer)
@@ -116,7 +115,7 @@ export function Observer({
       document.removeEventListener('visibilitychange', changed)
       client.stop()
     }
-  }, [mode])
+  }, [mode, sessionEpoch])
   const { receipt, status } = state
   const available = receipt?.snapshot.projects ?? []
   const current = available.find((p) => p.id === project)
@@ -226,10 +225,62 @@ export function Observer({
           </p>
         )}
         {status === 'denied' && (
-          <p role="alert" className="notice row">
-            <ShieldAlert />
-            Access denied. Reopen Live read-only after access is restored.
-          </p>
+          <div className="stack">
+            <p role="alert" className="notice row">
+              <ShieldAlert />
+              {authError ||
+                'Owner session required. Enter the local owner secret to view Live read-only.'}
+            </p>
+            {mode === 'live' && (
+              <form
+                className="rc-login rc-panel"
+                autoComplete="off"
+                onSubmit={async (e) => {
+                  e.preventDefault()
+                  if (authBusy) return
+                  const input = e.currentTarget.querySelector('input')!
+                  const secret = input.value
+                  input.value = ''
+                  if (!secret) return
+                  setAuthBusy(true)
+                  setAuthError('')
+                  try {
+                    const res = await fetch('/api/v1/auth/session', {
+                      method: 'POST',
+                      cache: 'no-store',
+                      headers: { Authorization: 'Bearer ' + secret },
+                    })
+                    if (res.status === 200 || res.status === 204) {
+                      setSessionEpoch((n) => n + 1)
+                    } else if (res.status === 401 || res.status === 403) {
+                      setAuthError(
+                        'Invalid owner secret or request rejected. Try again.',
+                      )
+                    } else {
+                      setAuthError('Unable to start owner session.')
+                    }
+                  } catch {
+                    setAuthError('Unable to reach Watchhouse backend.')
+                  } finally {
+                    setAuthBusy(false)
+                  }
+                }}
+              >
+                <label>
+                  Owner secret
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    required
+                    disabled={authBusy}
+                  />
+                </label>
+                <button className="btn primary" disabled={authBusy}>
+                  Start owner session
+                </button>
+              </form>
+            )}
+          </div>
         )}
         {'retryAt' in state && (
           <div className="notice row" role="status">

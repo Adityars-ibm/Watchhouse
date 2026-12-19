@@ -796,8 +796,21 @@ function DeliveryWorkspace({
   )
 }
 
-export function Delivery({ back }: { back: () => void }) {
-  const [live, setLive] = useState(false)
+export function Delivery({
+  back,
+  live: controlledLive,
+  onLiveChange,
+}: {
+  back: () => void
+  live?: boolean
+  onLiveChange?: (live: boolean) => void
+}) {
+  const [localLive, setLocalLive] = useState(false)
+  const live = controlledLive ?? localLive
+  const setLive = (next: boolean) => {
+    if (onLiveChange) onLiveChange(next)
+    else setLocalLive(next)
+  }
   const [scenario, setScenario] =
     useState<DeliveryFixtureName>('Queued merge')
   return (

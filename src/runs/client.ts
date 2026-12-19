@@ -62,8 +62,10 @@ export function validSubmission(data: RunControlSnapshot, request: Submission) {
       spend >= 0 &&
       Number.isSafeInteger(tokens) &&
       tokens >= 0 &&
-      spend + p.budget.spendUsd <= p.budget.spendCapUsd &&
-      tokens + p.budget.tokensUsed <= p.budget.tokenCap
+      (p.budget.spendCapUsd <= 0 ||
+        spend + p.budget.spendUsd <= p.budget.spendCapUsd) &&
+      (p.budget.tokenCap <= 0 ||
+        tokens + p.budget.tokensUsed <= p.budget.tokenCap)
     )
   }
   const { command, confirmed, reason } = request.body

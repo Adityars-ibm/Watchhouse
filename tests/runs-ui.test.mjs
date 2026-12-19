@@ -360,3 +360,16 @@ test('repeated checks of a pending cancellation do not double-count or imply com
   assert.equal(next.snapshot.runs[0].state, 'cancel_requested')
   assert.equal(next.snapshot.runs[0].terminalConfirmedAt, null)
 })
+test('unlimited zero caps allow dispatch even after nonzero token usage', () => {
+  const s = runControlFixture()
+  s.projects[0].budget = {
+    spendUsd: 0,
+    spendCapUsd: 0,
+    tokensUsed: 202333,
+    tokenCap: 0,
+    zeroCostModel: true,
+    budgetExhausted: false,
+  }
+  assert.equal(budgetReached(s.projects[0].budget), false)
+  assert.equal(validSubmission(s, dispatch('agent-atlas-ada')), true)
+})

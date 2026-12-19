@@ -55,6 +55,7 @@ export type RunSupervisorOptions = {
   clock?: () => number
   leaseTtlMs?: number
   isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
+  enforceBudgetLimits?: boolean
 }
 
 export type RunSupervisor = {
@@ -121,10 +122,21 @@ function makeBudgetUsage(params: {
   tokensUsed: number
   tokenCap: number
   zeroCostModel: boolean
+  enforceBudgetLimits: boolean
 }): BudgetUsage {
+  if (!params.enforceBudgetLimits) {
+    return {
+      spendUsd: params.spendUsd,
+      spendCapUsd: 0,
+      tokensUsed: params.tokensUsed,
+      tokenCap: 0,
+      zeroCostModel: params.zeroCostModel,
+      budgetExhausted: false,
+    }
+  }
   const spendExhausted =
-    !params.zeroCostModel && params.spendCapUsd >= 0 && params.spendUsd >= params.spendCapUsd
-  const tokenExhausted = params.tokenCap >= 0 && params.tokensUsed >= params.tokenCap
+    !params.zeroCostModel && params.spendCapUsd > 0 && params.spendUsd >= params.spendCapUsd
+  const tokenExhausted = params.tokenCap > 0 && params.tokensUsed >= params.tokenCap
   return {
     spendUsd: params.spendUsd,
     spendCapUsd: params.spendCapUsd,
@@ -135,7 +147,7 @@ function makeBudgetUsage(params: {
   }
 }
 
-function toSupervisedRunView(run: RunRecord): SupervisedRunView {
+function toSupervisedRunView(run: RunRecord, enforceBudgetLimits: boolean): SupervisedRunView {
   return {
     runId: run.runId,
     assignmentId: run.assignmentId,
@@ -159,6 +171,7 @@ function toSupervisedRunView(run: RunRecord): SupervisedRunView {
       tokensUsed: run.tokensUsed,
       tokenCap: run.tokenCap,
       zeroCostModel: run.zeroCostModel,
+      enforceBudgetLimits,
     }),
     requiresReconciliation: run.requiresReconciliation,
     cancelRequestedAt: run.cancelRequestedAt,
@@ -184,6 +197,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     clock = Date.now,
     leaseTtlMs = 60_000,
     isOwnerAuthorizedForProject = () => true,
+    enforceBudgetLimits = true,
   } = options
 
   function checkInboxIdempotency(
@@ -242,6 +256,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           tokensUsed: state.tokensUsed,
           tokenCap: project.limits.maxTokens,
           zeroCostModel: anyZeroCost,
+          enforceBudgetLimits,
         }),
         queuedCount,
         activeCount,
@@ -277,7 +292,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       capabilities: { ...capabilities },
       projects,
       profiles,
-      runs: visibleRuns.map(toSupervisedRunView),
+      runs: visibleRuns.map((run) => toSupervisedRunView(run, enforceBudgetLimits)),
       activity,
     }
   }
@@ -357,12 +372,16 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       const projectedSpend = projectState.spendUsd + reservations.reservedSpendUsd + estSpend
       const projectedTokens = projectState.tokensUsed + reservations.reservedTokens + estTokens
       const spendLimitExceeded =
+        enforceBudgetLimits &&
+        project.limits.maxSpendUsd > 0 &&
         !projectState.zeroCostModel &&
         (projectState.spendUsd >= project.limits.maxSpendUsd ||
           projectedSpend > project.limits.maxSpendUsd)
       const tokenLimitExceeded =
-        projectState.tokensUsed >= project.limits.maxTokens ||
-        projectedTokens > project.limits.maxTokens
+        enforceBudgetLimits &&
+        project.limits.maxTokens > 0 &&
+        (projectState.tokensUsed >= project.limits.maxTokens ||
+          projectedTokens > project.limits.maxTokens)
 
       if (spendLimitExceeded || tokenLimitExceeded) {
         runStore.appendActivityEvent({
@@ -1171,8 +1190,12 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       const projectState = runStore.getProjectControlState(current.projectId)
       const isTerminal = TERMINAL_STATES.has(reconcileResult.state)
       const budgetExhausted =
-        (!refreshed.zeroCostModel && projectState.spendUsd >= project.limits.maxSpendUsd) ||
-        projectState.tokensUsed >= project.limits.maxTokens
+        enforceBudgetLimits &&
+        ((project.limits.maxSpendUsd > 0 &&
+          !refreshed.zeroCostModel &&
+          projectState.spendUsd >= project.limits.maxSpendUsd) ||
+          (project.limits.maxTokens > 0 &&
+            projectState.tokensUsed >= project.limits.maxTokens))
 
       let nextState: ControlRunState = reconcileResult.found
         ? reconcileResult.state

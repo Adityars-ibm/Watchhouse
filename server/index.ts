@@ -1573,6 +1573,7 @@ async function main(): Promise<void> {
           defaultTimeoutMs: commandTimeoutMs,
         })
       : createDisabledRunProvider()
+  const enforceBudgetLimits = process.env.WATCHHOUSE_ENFORCE_BUDGETS === '1'
   const runSupervisor = createRunSupervisor({
     registryStore,
     runStore,
@@ -1580,6 +1581,7 @@ async function main(): Promise<void> {
     capabilities: runControlEnabled
       ? fullRunControlCapabilities()
       : observerOnlyCapabilities(),
+    enforceBudgetLimits,
   })
   const mcpHandoff = createMcpHandoffService({
     registryStore,
@@ -1662,6 +1664,123 @@ async function main(): Promise<void> {
 
   poller.start()
   const bound = await officeServer.listen()
+
+  let drainTimer: ReturnType<typeof setInterval> | undefined
+  let reconcileTimer: ReturnType<typeof setInterval> | undefined
+  if (runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0) {
+    try {
+      const recovered = runSupervisor.recoverOrphanedWork('live-supervisor')
+      if (recovered.length > 0) {
+        console.log(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: 'info',
+            event: 'run_worker_recovered',
+            count: recovered.length,
+          }),
+        )
+      }
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: 'error',
+          event: 'run_worker_recover_error',
+          error: error instanceof Error ? error.message : 'unknown',
+        }),
+      )
+    }
+
+    let draining = false
+    const drainQueue = async (): Promise<void> => {
+      if (draining) return
+      draining = true
+      try {
+        for (let i = 0; i < 5; i += 1) {
+          const result = await runSupervisor.claimAndExecuteNext('live-supervisor')
+          if (!result.claimed) break
+          console.log(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              level: 'info',
+              event: 'run_worker_claimed',
+              runId: result.run.runId,
+              state: result.run.state,
+            }),
+          )
+        }
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: 'error',
+            event: 'run_worker_drain_error',
+            error: error instanceof Error ? error.message : 'unknown',
+          }),
+        )
+      } finally {
+        draining = false
+      }
+    }
+
+    let reconciling = false
+    const reconcileActive = async (): Promise<void> => {
+      if (reconciling) return
+      reconciling = true
+      try {
+        const snapshot = runSupervisor.getSnapshot()
+        const targets = snapshot.runs.filter(
+          (run) =>
+            (run.state === 'running' ||
+              run.state === 'reconciling' ||
+              run.state === 'cancel_requested' ||
+              run.state === 'unknown') &&
+            (run.damSessionId !== null || run.state === 'reconciling'),
+        )
+        for (const run of targets) {
+          try {
+            await runSupervisor.executeRunCommand(run.runId, {
+              command: 'reconcile',
+              reason: 'Periodic live run reconciliation',
+              idempotencyKey: `auto-reconcile-${run.runId}-${Date.now()}`,
+            })
+          } catch (error) {
+            console.error(
+              JSON.stringify({
+                ts: new Date().toISOString(),
+                level: 'error',
+                event: 'run_worker_reconcile_error',
+                runId: run.runId,
+                error: error instanceof Error ? error.message : 'unknown',
+              }),
+            )
+          }
+        }
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: 'error',
+            event: 'run_worker_reconcile_loop_error',
+            error: error instanceof Error ? error.message : 'unknown',
+          }),
+        )
+      } finally {
+        reconciling = false
+      }
+    }
+
+    drainTimer = setInterval(() => {
+      void drainQueue()
+    }, 2000)
+    drainTimer.unref?.()
+    reconcileTimer = setInterval(() => {
+      void reconcileActive()
+    }, 10000)
+    reconcileTimer.unref?.()
+    void drainQueue()
+  }
+
   console.log(
     JSON.stringify({
       ts: new Date().toISOString(),
@@ -1679,6 +1798,8 @@ async function main(): Promise<void> {
   }
 
   const shutdown = async (): Promise<void> => {
+    if (drainTimer) clearInterval(drainTimer)
+    if (reconcileTimer) clearInterval(reconcileTimer)
     poller.stop()
     await officeServer.close()
     registryStore.close()

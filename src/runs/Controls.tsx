@@ -28,16 +28,24 @@ export function label(value: string) {
     .replace(/mcp/i, 'MCP')
 }
 
+export type BindingOption = {
+  bindingId: string
+  projectId: string
+  label: string
+}
+
 export function Controls({
   data,
   intent,
   close,
   send,
+  bindingOptions = [],
 }: {
   data: RunControlSnapshot
   intent: Intent
   close: () => void
   send: (req: Submission) => void
+  bindingOptions?: BindingOption[]
 }) {
   const [error, warn] = useState('')
   const { command, projectId } = intent
@@ -48,13 +56,20 @@ export function Controls({
       ? data.runs.find((r) => r.runId === intent.runId)
       : undefined
   if (!project || (intent.kind === 'run' && !run)) return null
-  const options = [
-    ...new Set(
-      data.runs
-        .filter((r) => r.projectId === projectId)
-        .map((r) => r.bindingId),
-    ),
-  ]
+  const optionMap = new Map<string, BindingOption>()
+  for (const option of bindingOptions) {
+    if (option.projectId === projectId) optionMap.set(option.bindingId, option)
+  }
+  for (const r of data.runs) {
+    if (r.projectId === projectId && !optionMap.has(r.bindingId)) {
+      optionMap.set(r.bindingId, {
+        bindingId: r.bindingId,
+        projectId,
+        label: r.bindingId,
+      })
+    }
+  }
+  const options = [...optionMap.values()]
   const title =
     label(command) +
     (run ? ' run' : command === 'dispatch' ? ' task' : ' project')
@@ -121,18 +136,22 @@ export function Controls({
         {intent.kind === 'dispatch' ? (
           <>
             <label>
-              Binding ID
-              <input
-                name="bindingId"
-                required
-                list="rc-bindings"
-                autoComplete="off"
-              />
-              <datalist id="rc-bindings">
-                {options.map((id) => (
-                  <option key={id} value={id} />
-                ))}
-              </datalist>
+              Agent / Binding
+              {options.length > 0 ? (
+                <select
+                  name="bindingId"
+                  required
+                  defaultValue={options[0].bindingId}
+                >
+                  {options.map((option) => (
+                    <option key={option.bindingId} value={option.bindingId}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input name="bindingId" required autoComplete="off" />
+              )}
             </label>
             <label>
               Task label

@@ -39,8 +39,21 @@ import {
   type Edit,
 } from './Editors.tsx'
 
-export function Registry({ back }: { back: () => void }) {
-  const [live, setLive] = useState(false)
+export function Registry({
+  back,
+  live: controlledLive,
+  onLiveChange,
+}: {
+  back: () => void
+  live?: boolean
+  onLiveChange?: (live: boolean) => void
+}) {
+  const [localLive, setLocalLive] = useState(false)
+  const live = controlledLive ?? localLive
+  const setLive = (next: boolean) => {
+    if (onLiveChange) onLiveChange(next)
+    else setLocalLive(next)
+  }
   const [scenario, change] = useState<Scenario>('Registry')
   const [version, reset] = useState(0)
   return (

@@ -741,8 +741,21 @@ function ResearchWorkspace({
   )
 }
 
-export function Research({ back }: { back: () => void }) {
-  const [live, setLive] = useState(false)
+export function Research({
+  back,
+  live: controlledLive,
+  onLiveChange,
+}: {
+  back: () => void
+  live?: boolean
+  onLiveChange?: (live: boolean) => void
+}) {
+  const [localLive, setLocalLive] = useState(false)
+  const live = controlledLive ?? localLive
+  const setLive = (next: boolean) => {
+    if (onLiveChange) onLiveChange(next)
+    else setLocalLive(next)
+  }
   const [scenario, setScenario] =
     useState<ResearchFixtureName>('Active shortlist')
   return (

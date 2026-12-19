@@ -67,8 +67,21 @@ function Timestamp({ at }: { at: string }) {
 
 type Decision = { request: OwnerInboxRequest; option?: DecisionOption }
 
-export function Inbox({ back }: { back: () => void }) {
-  const [live, setLive] = useState(false)
+export function Inbox({
+  back,
+  live: controlledLive,
+  onLiveChange,
+}: {
+  back: () => void
+  live?: boolean
+  onLiveChange?: (live: boolean) => void
+}) {
+  const [localLive, setLocalLive] = useState(false)
+  const live = controlledLive ?? localLive
+  const setLive = (next: boolean) => {
+    if (onLiveChange) onLiveChange(next)
+    else setLocalLive(next)
+  }
   const [scenario, setScenario] = useState(Object.keys(fixtures)[0])
   return (
     <Panel

@@ -250,8 +250,8 @@ export function requiresConfirmation(command: Command) {
 export function budgetReached(b: BudgetUsage) {
   return (
     b.budgetExhausted ||
-    b.tokensUsed >= b.tokenCap ||
-    b.spendUsd >= b.spendCapUsd
+    (b.tokenCap > 0 && b.tokensUsed >= b.tokenCap) ||
+    (b.spendCapUsd > 0 && b.spendUsd >= b.spendCapUsd)
   )
 }
 export function canProjectControl(

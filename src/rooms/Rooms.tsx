@@ -861,8 +861,21 @@ function RoomsWorkspace({
   )
 }
 
-export function Rooms({ back }: { back: () => void }) {
-  const [live, setLive] = useState(false)
+export function Rooms({
+  back,
+  live: controlledLive,
+  onLiveChange,
+}: {
+  back: () => void
+  live?: boolean
+  onLiveChange?: (live: boolean) => void
+}) {
+  const [localLive, setLocalLive] = useState(false)
+  const live = controlledLive ?? localLive
+  const setLive = (next: boolean) => {
+    if (onLiveChange) onLiveChange(next)
+    else setLocalLive(next)
+  }
   const [scenario, setScenario] = useState<RoomFixtureName>('All rooms')
   return (
     <Panel

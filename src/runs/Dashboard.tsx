@@ -22,7 +22,7 @@ import {
   orderedActivity,
 } from './validation.ts'
 import { allowed, type Intent, type Submission } from './client.ts'
-import { Controls, label } from './Controls.tsx'
+import { Controls, label, type BindingOption } from './Controls.tsx'
 
 const money = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -42,18 +42,24 @@ function Meter({
   cap: number
   format: Intl.NumberFormat
 }) {
-  const ratio = cap ? Math.min(1, used / cap) : 1
+  const unlimited = cap <= 0
+  const ratio = unlimited ? 0 : Math.min(1, used / cap)
   return (
-    <div className={'rc-meter' + (ratio >= 1 ? ' limit' : '')}>
+    <div className={'rc-meter' + (!unlimited && ratio >= 1 ? ' limit' : '')}>
       <div>
         <span>{name}</span>
         <b>
-          {format.format(used)} <span>/ {format.format(cap)}</span>
+          {format.format(used)}{' '}
+          <span>/ {unlimited ? 'No cap' : format.format(cap)}</span>
         </b>
       </div>
       <progress
         aria-label={name}
-        aria-valuetext={format.format(used) + ' of ' + format.format(cap)}
+        aria-valuetext={
+          unlimited
+            ? format.format(used) + ' (no cap)'
+            : format.format(used) + ' of ' + format.format(cap)
+        }
         value={ratio}
         max={1}
       />
@@ -75,8 +81,11 @@ function Budget({ usage }: { usage: BudgetUsage }) {
         cap={usage.tokenCap}
         format={tokens}
       />
-      {usage.zeroCostModel && (
+      {usage.zeroCostModel && usage.tokenCap > 0 && (
         <small className="rc-zero">Zero-cost model · token cap enforced</small>
+      )}
+      {usage.zeroCostModel && usage.tokenCap === 0 && (
+        <small className="rc-zero">Zero-cost model · budget cap disabled</small>
       )}
       {budgetReached(usage) && (
         <strong className="rc-limit">
@@ -343,10 +352,12 @@ export function Dashboard({
   data,
   send,
   busy,
+  bindingOptions = [],
 }: {
   data: RunControlSnapshot
   send: (req: Submission) => void
   busy: boolean
+  bindingOptions?: BindingOption[]
 }) {
   const [intent, open] = useState<Intent | null>(null)
   const close = () => open(null)
@@ -394,6 +405,7 @@ export function Dashboard({
           data={data}
           intent={intent}
           close={close}
+          bindingOptions={bindingOptions}
           send={(req) => {
             close()
             send(req)
