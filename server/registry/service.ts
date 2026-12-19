@@ -1,0 +1,815 @@
+import type {
+  DiscoveredDamAgent,
+  DriftClassification,
+  PlanDiffItem,
+  PolicyViolationCode,
+  ProfileConfig,
+  ProjectBindingConfig,
+  ProjectConfig,
+  PromoteReviewerRequest,
+  RegistryApplyRequest,
+  RegistryApplyResult,
+  RegistryPlanDiff,
+  RegistryPlanRequest,
+  RegistrySnapshot,
+  RetireBindingRequest,
+  SkillRef,
+} from '../../contracts/registry-v1.ts'
+import type { RegistryStore } from '../store/sqlite-store.ts'
+import { evaluateRegistryPolicy } from './policy.ts'
+import {
+  RegistryRequestError,
+  hashRequestPayload,
+  sanitizeCredentialRefForDiff,
+  stableStringify,
+} from './validation.ts'
+
+export class RegistryNotFoundError extends Error {
+  readonly statusCode = 404
+  readonly code = 'not_found'
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'RegistryNotFoundError'
+  }
+}
+
+export class RegistryConflictError extends Error {
+  readonly statusCode = 409
+  readonly code = 'conflict'
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'RegistryConflictError'
+  }
+}
+
+export class RegistryPolicyError extends Error {
+  readonly statusCode = 422
+  readonly code = 'policy_violation'
+  readonly diff: RegistryPlanDiff | null
+
+  constructor(message: string, diff: RegistryPlanDiff | null = null) {
+    super(message)
+    this.name = 'RegistryPolicyError'
+    this.diff = diff
+  }
+}
+
+export type RetireBindingResult = {
+  schemaVersion: 1
+  applied: boolean
+  noOp: boolean
+  revision: number
+  binding: ProjectBindingConfig
+  closedLeaseCount: number
+}
+
+export type PromoteReviewerResult = {
+  schemaVersion: 1
+  applied: boolean
+  noOp: boolean
+  revision: number
+  binding: ProjectBindingConfig
+}
+
+export type RegistryServiceOptions = {
+  store: RegistryStore
+  getDiscoveredAgents?: () => DiscoveredDamAgent[]
+  clock?: () => number
+}
+
+export type RegistryService = {
+  getSnapshot(): RegistrySnapshot
+  plan(request: RegistryPlanRequest): RegistryPlanDiff
+  apply(request: RegistryApplyRequest, actorId?: string | null): RegistryApplyResult
+  retireBinding(
+    bindingId: string,
+    request: RetireBindingRequest,
+    actorId?: string | null,
+  ): RetireBindingResult
+  promoteReviewer(
+    bindingId: string,
+    request: PromoteReviewerRequest,
+    actorId?: string | null,
+  ): PromoteReviewerResult
+}
+
+function projectToDiffSummary(project: ProjectConfig): Record<string, unknown> {
+  return {
+    id: project.id,
+    name: project.name,
+    revision: project.revision,
+    autonomyLevel: project.autonomyLevel,
+    riskTier: project.riskTier,
+    limits: project.limits,
+    credentialRefs: project.credentialRefs.map(sanitizeCredentialRefForDiff),
+  }
+}
+
+function profileToDiffSummary(profile: ProfileConfig): Record<string, unknown> {
+  return {
+    id: profile.id,
+    name: profile.name,
+    revision: profile.revision,
+    defaultRole: profile.defaultRole,
+    personalityVersion: profile.personality.version,
+    preset: profile.preset,
+    maxConcurrentRuns: profile.maxConcurrentRuns,
+    reservedReviewPercent: profile.reservedReviewPercent,
+    skillIds: profile.skills.map((s) => `${s.id}@${s.version}`),
+  }
+}
+
+function bindingToDiffSummary(binding: ProjectBindingConfig): Record<string, unknown> {
+  return {
+    bindingId: binding.bindingId,
+    projectId: binding.projectId,
+    profileId: binding.profileId,
+    damAgentId: binding.damAgentId,
+    role: binding.role,
+    flavourId: binding.flavour.id,
+    flavourVersion: binding.flavour.version,
+    maxSpendUsd: binding.flavour.maxSpendUsd ?? null,
+    maxTokens: binding.flavour.maxTokens ?? null,
+    restrictActionsTo: binding.flavour.restrictActionsTo ?? null,
+    additionalEvidence: binding.flavour.additionalEvidence,
+    reviewMode: binding.reviewMode,
+    status: binding.status,
+    credentialBoundary: binding.isolation.credentialBoundary,
+    workspaceType: binding.isolation.workspaceType,
+    verified: binding.isolation.verified,
+    pinnedRevision: binding.pinnedRevision,
+  }
+}
+
+function stripBindingForContentCompare(binding: ProjectBindingConfig): Record<string, unknown> {
+  return {
+    bindingId: binding.bindingId,
+    projectId: binding.projectId,
+    profileId: binding.profileId,
+    damAgentId: binding.damAgentId,
+    role: binding.role,
+    flavour: binding.flavour,
+    reviewMode: binding.reviewMode,
+    status: binding.status,
+    isolation: binding.isolation,
+    retiredAt: binding.retiredAt,
+    retirementReason: binding.retirementReason,
+  }
+}
+
+function classifyViolationCodes(codes: Set<PolicyViolationCode> | undefined): DriftClassification | null {
+  if (!codes || codes.size === 0) return null
+  if (codes.has('missing_isolation')) return 'blocked_isolation'
+  if (
+    codes.has('privilege_escalation') ||
+    codes.has('fast_preset_non_reversible') ||
+    codes.has('incompatible_overlay') ||
+    codes.has('capacity_exceeded') ||
+    codes.has('invalid_credential_ref')
+  ) {
+    return 'rejected_escalation'
+  }
+  return 'rejected_escalation'
+}
+
+function collectSkills(existing: SkillRef[], profiles: ProfileConfig[]): SkillRef[] {
+  const byId = new Map<string, SkillRef>()
+  for (const skill of existing) {
+    byId.set(skill.id, skill)
+  }
+  for (const profile of profiles) {
+    for (const skill of profile.skills) {
+      byId.set(skill.id, skill)
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id))
+}
+
+function sanitizeDiscoveredAgent(
+  raw: DiscoveredDamAgent,
+  activeDamToProject: Map<string, string>,
+): DiscoveredDamAgent {
+  return {
+    damAgentId: String(raw.damAgentId),
+    displayLabel: String(raw.displayLabel),
+    alreadyBoundToProjectId: activeDamToProject.get(raw.damAgentId) ?? raw.alreadyBoundToProjectId ?? null,
+    disabled: Boolean(raw.disabled),
+    overBudget: Boolean(raw.overBudget),
+  }
+}
+
+export function createRegistryService(options: RegistryServiceOptions): RegistryService {
+  const { store, clock = Date.now } = options
+
+  function getMergedDiscoveredAgents(bindings: ProjectBindingConfig[]): DiscoveredDamAgent[] {
+    const raw = options.getDiscoveredAgents?.() ?? []
+    const activeDamToProject = new Map<string, string>()
+    for (const binding of bindings) {
+      if (binding.status === 'active') {
+        activeDamToProject.set(binding.damAgentId, binding.projectId)
+      }
+    }
+    return raw.map((agent) => sanitizeDiscoveredAgent(agent, activeDamToProject))
+  }
+
+  function getSnapshot(): RegistrySnapshot {
+    const base = store.getSnapshot([])
+    const discoveredAgents = getMergedDiscoveredAgents(base.bindings)
+    return {
+      ...base,
+      discoveredAgents,
+    }
+  }
+
+  function buildPlanDiff(
+    current: RegistrySnapshot,
+    request: RegistryPlanRequest,
+  ): RegistryPlanDiff {
+    const discoveredAgents = getMergedDiscoveredAgents(current.bindings)
+    const discoveredById = new Map(discoveredAgents.map((a) => [a.damAgentId, a]))
+
+    const policyResult = evaluateRegistryPolicy({
+      current,
+      proposed: {
+        projects: request.projects,
+        profiles: request.profiles,
+        bindings: request.bindings,
+      },
+      discoveredAgents,
+    })
+
+    const items: PlanDiffItem[] = []
+
+    const currentProjects = new Map(current.projects.map((p) => [p.id, p]))
+    const changedProjectIds = new Set<string>()
+    for (const project of request.projects) {
+      const before = currentProjects.get(project.id)
+      const projectViolationClass = classifyViolationCodes(
+        policyResult.projectViolationCodes.get(project.id),
+      )
+
+      if (projectViolationClass) {
+        items.push({
+          kind: 'project',
+          id: project.id,
+          classification: projectViolationClass,
+          summary: `Project "${project.name}" failed policy validation.`,
+          before: before ? projectToDiffSummary(before) : null,
+          after: projectToDiffSummary(project),
+        })
+        continue
+      }
+
+      if (!before) {
+        changedProjectIds.add(project.id)
+        const missingCreds = project.credentialRefs.length === 0
+        items.push({
+          kind: 'project',
+          id: project.id,
+          classification: missingCreds ? 'missing_access' : 'create',
+          summary: missingCreds
+            ? `Project "${project.name}" has no credentialRefs configured.`
+            : `Create project "${project.name}" (rev ${project.revision}).`,
+          before: null,
+          after: projectToDiffSummary(project),
+        })
+        continue
+      }
+
+      const equal = stableStringify(before) === stableStringify(project)
+      if (equal) {
+        if (project.credentialRefs.length === 0) {
+          items.push({
+            kind: 'project',
+            id: project.id,
+            classification: 'missing_access',
+            summary: `Project "${project.name}" has no credentialRefs configured.`,
+            before: projectToDiffSummary(before),
+            after: projectToDiffSummary(project),
+          })
+        } else {
+          items.push({
+            kind: 'project',
+            id: project.id,
+            classification: 'unchanged',
+            summary: `No changes to ${project.name} (rev ${project.revision}).`,
+            before: projectToDiffSummary(before),
+            after: projectToDiffSummary(project),
+          })
+        }
+      } else {
+        changedProjectIds.add(project.id)
+        items.push({
+          kind: 'project',
+          id: project.id,
+          classification: project.credentialRefs.length === 0 ? 'missing_access' : 'update',
+          summary:
+            project.credentialRefs.length === 0
+              ? `Project "${project.name}" updated without credentialRefs.`
+              : `Update project "${project.name}" (rev ${before.revision} -> ${project.revision}).`,
+          before: projectToDiffSummary(before),
+          after: projectToDiffSummary(project),
+        })
+      }
+    }
+
+    const currentProfiles = new Map(current.profiles.map((p) => [p.id, p]))
+    const changedProfileIds = new Set<string>()
+    for (const profile of request.profiles) {
+      const before = currentProfiles.get(profile.id)
+      if (!before) {
+        changedProfileIds.add(profile.id)
+        items.push({
+          kind: 'profile',
+          id: profile.id,
+          classification: 'create',
+          summary: `Create profile "${profile.name}" (rev ${profile.revision}).`,
+          before: null,
+          after: profileToDiffSummary(profile),
+        })
+        continue
+      }
+
+      const equal = stableStringify(before) === stableStringify(profile)
+      if (equal) {
+        items.push({
+          kind: 'profile',
+          id: profile.id,
+          classification: 'unchanged',
+          summary: `No changes to profile "${profile.name}" (rev ${profile.revision}).`,
+          before: profileToDiffSummary(before),
+          after: profileToDiffSummary(profile),
+        })
+      } else {
+        changedProfileIds.add(profile.id)
+        items.push({
+          kind: 'profile',
+          id: profile.id,
+          classification: 'update',
+          summary: `Update profile "${profile.name}" (rev ${before.revision} -> ${profile.revision}).`,
+          before: profileToDiffSummary(before),
+          after: profileToDiffSummary(profile),
+        })
+      }
+    }
+
+    const currentBindings = new Map(current.bindings.map((b) => [b.bindingId, b]))
+    const proposedBindingIds = new Set<string>()
+    for (const binding of request.bindings) {
+      proposedBindingIds.add(binding.bindingId)
+      const before = currentBindings.get(binding.bindingId)
+      const violationClass = classifyViolationCodes(
+        policyResult.bindingViolationCodes.get(binding.bindingId),
+      )
+
+      if (violationClass) {
+        items.push({
+          kind: 'binding',
+          id: binding.bindingId,
+          classification: violationClass,
+          summary:
+            violationClass === 'blocked_isolation'
+              ? `Binding "${binding.bindingId}" blocked due to missing or invalid isolation.`
+              : `Binding "${binding.bindingId}" rejected by policy validation.`,
+          before: before ? bindingToDiffSummary(before) : null,
+          after: bindingToDiffSummary(binding),
+        })
+        continue
+      }
+
+      if (binding.status === 'retired') {
+        if (!before || before.status !== 'retired') {
+          items.push({
+            kind: 'binding',
+            id: binding.bindingId,
+            classification: 'retire',
+            summary: `Retire binding "${binding.bindingId}".`,
+            before: before ? bindingToDiffSummary(before) : null,
+            after: bindingToDiffSummary(binding),
+          })
+        } else {
+          items.push({
+            kind: 'binding',
+            id: binding.bindingId,
+            classification: 'unchanged',
+            summary: `Retired binding "${binding.bindingId}" preserved for audit history.`,
+            before: bindingToDiffSummary(before),
+            after: bindingToDiffSummary(binding),
+          })
+        }
+        continue
+      }
+
+      if (!before) {
+        const discovered = discoveredById.get(binding.damAgentId)
+        const missingInDiscovery = discoveredAgents.length > 0 && !discovered
+        items.push({
+          kind: 'binding',
+          id: binding.bindingId,
+          classification: missingInDiscovery ? 'missing_access' : 'create',
+          summary: missingInDiscovery
+            ? `Binding "${binding.bindingId}" references undiscovered DAM agent "${binding.damAgentId}".`
+            : `Create binding "${binding.bindingId}" (${binding.projectId}/${binding.profileId}).`,
+          before: null,
+          after: bindingToDiffSummary(binding),
+        })
+        continue
+      }
+
+      const equal =
+        stableStringify(stripBindingForContentCompare(before)) ===
+        stableStringify(stripBindingForContentCompare(binding))
+
+      if (!equal) {
+        items.push({
+          kind: 'binding',
+          id: binding.bindingId,
+          classification: 'update',
+          summary: `Update binding "${binding.bindingId}" (${before.flavour.id} v${before.flavour.version} -> ${binding.flavour.id} v${binding.flavour.version}).`,
+          before: bindingToDiffSummary(before),
+          after: bindingToDiffSummary(binding),
+        })
+        continue
+      }
+
+      // Detect drift on unchanged binding if upstream project/profile changed or
+      // discovered DAM agent is disabled/over-budget.
+      const discovered = discoveredById.get(binding.damAgentId)
+      const upstreamChanged =
+        changedProjectIds.has(binding.projectId) || changedProfileIds.has(binding.profileId)
+      const discoveryDrifted = Boolean(discovered && (discovered.disabled || discovered.overBudget))
+      const pinnedLag = binding.pinnedRevision < before.pinnedRevision
+
+      if (upstreamChanged || discoveryDrifted || pinnedLag) {
+        items.push({
+          kind: 'binding',
+          id: binding.bindingId,
+          classification: 'drift',
+          summary: discoveryDrifted
+            ? `Binding "${binding.bindingId}" drifted: discovered DAM agent is disabled or over budget.`
+            : `Binding "${binding.bindingId}" pinned at rev ${binding.pinnedRevision} behind updated project/profile.`,
+          before: bindingToDiffSummary(before),
+          after: bindingToDiffSummary(binding),
+        })
+      } else {
+        items.push({
+          kind: 'binding',
+          id: binding.bindingId,
+          classification: 'unchanged',
+          summary: `No changes to binding "${binding.bindingId}".`,
+          before: bindingToDiffSummary(before),
+          after: bindingToDiffSummary(binding),
+        })
+      }
+    }
+
+    // Active existing bindings omitted from proposed state are classified as retire
+    // (history preserved, never deleted).
+    for (const existingBinding of current.bindings) {
+      if (existingBinding.status === 'active' && !proposedBindingIds.has(existingBinding.bindingId)) {
+        items.push({
+          kind: 'binding',
+          id: existingBinding.bindingId,
+          classification: 'retire',
+          summary: `Retire omitted binding "${existingBinding.bindingId}" (history preserved).`,
+          before: bindingToDiffSummary(existingBinding),
+          after: {
+            ...bindingToDiffSummary(existingBinding),
+            status: 'retired',
+          },
+        })
+      }
+    }
+
+    const canApply = policyResult.violations.length === 0
+    const hasChanges = items.some((item) => item.classification !== 'unchanged')
+    const baseRevision = current.revision
+    const targetRevision = hasChanges ? baseRevision + 1 : baseRevision
+
+    return {
+      schemaVersion: 1,
+      baseRevision,
+      targetRevision,
+      canApply,
+      hasChanges,
+      items,
+      violations: policyResult.violations,
+      effectivePreviews: policyResult.effectivePreviews,
+    }
+  }
+
+  function plan(request: RegistryPlanRequest): RegistryPlanDiff {
+    const current = store.getSnapshot([])
+    return buildPlanDiff(current, request)
+  }
+
+  function apply(request: RegistryApplyRequest, actorId: string | null = 'local-owner'): RegistryApplyResult {
+    const requestHash = hashRequestPayload({
+      expectedRevision: request.expectedRevision,
+      projects: request.projects,
+      profiles: request.profiles,
+      bindings: request.bindings,
+    })
+
+    const existingIdem = store.getIdempotencyRecord(request.idempotencyKey)
+    if (existingIdem) {
+      if (existingIdem.operation !== 'apply' || existingIdem.requestHash !== requestHash) {
+        throw new RegistryConflictError(
+          'Idempotency key already used with a different request payload',
+        )
+      }
+      const saved = JSON.parse(existingIdem.responseJson) as RegistryApplyResult
+      return {
+        ...saved,
+        applied: false,
+        noOp: true,
+      }
+    }
+
+    const current = store.getSnapshot([])
+    if (request.expectedRevision !== current.revision) {
+      throw new RegistryConflictError(
+        `Revision conflict: expected ${request.expectedRevision}, current is ${current.revision}`,
+      )
+    }
+
+    const diff = buildPlanDiff(current, request)
+    if (!diff.canApply) {
+      throw new RegistryPolicyError('Registry proposal rejected by policy checks', diff)
+    }
+
+    if (!diff.hasChanges) {
+      const noOpResult: RegistryApplyResult = {
+        schemaVersion: 1,
+        applied: false,
+        noOp: true,
+        revision: current.revision,
+        diff,
+      }
+      store.saveIdempotencyRecord(request.idempotencyKey, 'apply', requestHash, noOpResult)
+      return noOpResult
+    }
+
+    const newRevision = diff.targetRevision
+    const nowIso = new Date(clock()).toISOString()
+    const currentBindings = new Map(current.bindings.map((b) => [b.bindingId, b]))
+    const itemByBindingId = new Map<string, PlanDiffItem>()
+    for (const item of diff.items) {
+      if (item.kind === 'binding') {
+        itemByBindingId.set(item.id, item)
+      }
+    }
+
+    const retiredBindingIds: string[] = []
+    const nextBindings: ProjectBindingConfig[] = []
+    const proposedIds = new Set<string>()
+
+    for (const binding of request.bindings) {
+      proposedIds.add(binding.bindingId)
+      const before = currentBindings.get(binding.bindingId)
+      const diffItem = itemByBindingId.get(binding.bindingId)
+
+      if (binding.status === 'retired') {
+        if (!before || before.status !== 'retired') {
+          retiredBindingIds.push(binding.bindingId)
+        }
+        nextBindings.push({
+          ...binding,
+          status: 'retired',
+          retiredAt: binding.retiredAt ?? before?.retiredAt ?? nowIso,
+          retirementReason:
+            binding.retirementReason ?? before?.retirementReason ?? 'Retired via registry apply.',
+          pinnedRevision: before?.pinnedRevision ?? binding.pinnedRevision,
+        })
+        continue
+      }
+
+      const isCreatedOrUpdated =
+        diffItem?.classification === 'create' ||
+        diffItem?.classification === 'update' ||
+        diffItem?.classification === 'missing_access'
+
+      nextBindings.push({
+        ...binding,
+        // Keep unchanged active bindings pinned at their prior revision.
+        pinnedRevision: isCreatedOrUpdated
+          ? newRevision
+          : (before?.pinnedRevision ?? binding.pinnedRevision),
+        retiredAt: null,
+        retirementReason: null,
+      })
+    }
+
+    // Preserve any existing bindings omitted from request (retiring active ones).
+    for (const existingBinding of current.bindings) {
+      if (!proposedIds.has(existingBinding.bindingId)) {
+        if (existingBinding.status === 'active') {
+          retiredBindingIds.push(existingBinding.bindingId)
+          nextBindings.push({
+            ...existingBinding,
+            status: 'retired',
+            retiredAt: nowIso,
+            retirementReason: 'Retired (omitted from applied registry revision).',
+          })
+        } else {
+          nextBindings.push(existingBinding)
+        }
+      }
+    }
+
+    const result: RegistryApplyResult = {
+      schemaVersion: 1,
+      applied: true,
+      noOp: false,
+      revision: newRevision,
+      diff,
+    }
+
+    store.applyRevisionState({
+      newRevision,
+      projects: request.projects,
+      profiles: request.profiles,
+      skills: collectSkills(current.skills, request.profiles),
+      bindings: nextBindings,
+      retiredBindingIds,
+      diff,
+      idempotencyKey: request.idempotencyKey,
+      requestHash,
+      response: result,
+      actorId,
+    })
+
+    return result
+  }
+
+  function retireBinding(
+    bindingId: string,
+    request: RetireBindingRequest,
+    actorId: string | null = 'local-owner',
+  ): RetireBindingResult {
+    const requestHash = hashRequestPayload({
+      bindingId,
+      expectedRevision: request.expectedRevision,
+      reason: request.reason,
+    })
+
+    const existingIdem = store.getIdempotencyRecord(request.idempotencyKey)
+    if (existingIdem) {
+      if (existingIdem.operation !== 'retire' || existingIdem.requestHash !== requestHash) {
+        throw new RegistryConflictError(
+          'Idempotency key already used with a different request payload',
+        )
+      }
+      const saved = JSON.parse(existingIdem.responseJson) as RetireBindingResult
+      return {
+        ...saved,
+        applied: false,
+        noOp: true,
+      }
+    }
+
+    const currentRev = store.getRevision()
+    if (request.expectedRevision !== currentRev) {
+      throw new RegistryConflictError(
+        `Revision conflict: expected ${request.expectedRevision}, current is ${currentRev}`,
+      )
+    }
+
+    const existing = store.getBinding(bindingId)
+    if (!existing) {
+      throw new RegistryNotFoundError(`Binding "${bindingId}" not found`)
+    }
+
+    if (existing.status === 'retired') {
+      const noOp: RetireBindingResult = {
+        schemaVersion: 1,
+        applied: false,
+        noOp: true,
+        revision: currentRev,
+        binding: existing,
+        closedLeaseCount: 0,
+      }
+      store.saveIdempotencyRecord(request.idempotencyKey, 'retire', requestHash, noOp)
+      return noOp
+    }
+
+    const newRevision = currentRev + 1
+    let response!: RetireBindingResult
+    store.retireBindingRecord({
+      bindingId,
+      newRevision,
+      reason: request.reason,
+      idempotencyKey: request.idempotencyKey,
+      requestHash,
+      actorId,
+      buildResponse: ({ binding, revision, closedLeaseCount }) => {
+        response = {
+          schemaVersion: 1,
+          applied: true,
+          noOp: false,
+          revision,
+          binding,
+          closedLeaseCount,
+        }
+        return response
+      },
+    })
+
+    return response
+  }
+
+  function promoteReviewer(
+    bindingId: string,
+    request: PromoteReviewerRequest,
+    actorId: string | null = 'local-owner',
+  ): PromoteReviewerResult {
+    if (!actorId) {
+      throw new RegistryRequestError('Owner actor identity is required for reviewer promotion')
+    }
+
+    const requestHash = hashRequestPayload({
+      bindingId,
+      expectedRevision: request.expectedRevision,
+      evidenceSummary: request.evidenceSummary,
+      missedDefects: request.missedDefects,
+      falsePositives: request.falsePositives,
+    })
+
+    const existingIdem = store.getIdempotencyRecord(request.idempotencyKey)
+    if (existingIdem) {
+      if (
+        existingIdem.operation !== 'promote_reviewer' ||
+        existingIdem.requestHash !== requestHash
+      ) {
+        throw new RegistryConflictError(
+          'Idempotency key already used with a different request payload',
+        )
+      }
+      const saved = JSON.parse(existingIdem.responseJson) as PromoteReviewerResult
+      return {
+        ...saved,
+        applied: false,
+        noOp: true,
+      }
+    }
+
+    const currentRev = store.getRevision()
+    if (request.expectedRevision !== currentRev) {
+      throw new RegistryConflictError(
+        `Revision conflict: expected ${request.expectedRevision}, current is ${currentRev}`,
+      )
+    }
+
+    const existing = store.getBinding(bindingId)
+    if (!existing) {
+      throw new RegistryNotFoundError(`Binding "${bindingId}" not found`)
+    }
+
+    if (existing.status !== 'active') {
+      throw new RegistryPolicyError(
+        `Cannot promote non-active binding "${bindingId}" (status: ${existing.status})`,
+      )
+    }
+
+    if (existing.reviewMode !== 'shadow') {
+      throw new RegistryPolicyError(
+        `Binding "${bindingId}" is not in shadow review mode (current: ${existing.reviewMode})`,
+      )
+    }
+
+    const newRevision = currentRev + 1
+    let response!: PromoteReviewerResult
+    store.promoteReviewerRecord({
+      bindingId,
+      newRevision,
+      evidenceSummary: request.evidenceSummary,
+      missedDefects: request.missedDefects,
+      falsePositives: request.falsePositives,
+      idempotencyKey: request.idempotencyKey,
+      requestHash,
+      actorId,
+      buildResponse: ({ binding, revision }) => {
+        response = {
+          schemaVersion: 1,
+          applied: true,
+          noOp: false,
+          revision,
+          binding,
+        }
+        return response
+      },
+    })
+
+    return response
+  }
+
+  return {
+    getSnapshot,
+    plan,
+    apply,
+    retireBinding,
+    promoteReviewer,
+  }
+}

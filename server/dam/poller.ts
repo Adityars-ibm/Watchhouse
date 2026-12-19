@@ -1,4 +1,5 @@
 import type { OfficeSnapshot, ProjectView } from '../../contracts/office-v1.ts'
+import type { DiscoveredDamAgent } from '../../contracts/registry-v1.ts'
 import type { BindingEntry } from './bindings-loader.ts'
 import {
   DamAdapterError,
@@ -53,6 +54,7 @@ export type DamPoller = {
   pollOnce(): Promise<void>
   isReady(): boolean
   getSnapshotForOwner(ownerId: string): OfficeSnapshot
+  getDiscoveredAgents(): DiscoveredDamAgent[]
   getHealth(): PollerHealth
 }
 
@@ -168,7 +170,14 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
   } = options
 
   const projectGroups = groupBindingsByProject(bindings)
+  const bindingToProjectId = new Map<string, string>()
+  for (const binding of bindings) {
+    if (!bindingToProjectId.has(binding.bindingId)) {
+      bindingToProjectId.set(binding.bindingId, binding.projectId)
+    }
+  }
   const cache = new Map<string, ProjectView>()
+  let discoveredAgents: DiscoveredDamAgent[] = []
 
   let timer: ReturnType<typeof setInterval> | null = null
   let activePoll: Promise<void> | null = null
@@ -199,7 +208,8 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
         const errorCode = extractErrorCode(failedReason)
 
         if (isAuthError(errorCode)) {
-          // Revoked provider access: purge every cached project immediately.
+          // Revoked provider access: purge every cached project and discovery entry immediately.
+          discoveredAgents = []
           for (const group of projectGroups) {
             cache.set(
               group.projectId,
@@ -230,11 +240,23 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
       const agents = agentsResult.value
       const approvals = approvalsResult.value
       const presentAgentIds = new Set<string>()
+      const nextDiscovered: DiscoveredDamAgent[] = []
       for (const agent of agents) {
         if (agent && typeof agent.id === 'string' && agent.id.length > 0) {
           presentAgentIds.add(agent.id)
+          nextDiscovered.push({
+            damAgentId: agent.id,
+            displayLabel:
+              typeof agent.name === 'string' && agent.name.trim().length > 0
+                ? agent.name.trim()
+                : agent.id,
+            alreadyBoundToProjectId: bindingToProjectId.get(agent.id) ?? null,
+            disabled: Boolean(agent.disabled),
+            overBudget: Boolean(agent.overBudget),
+          })
         }
       }
+      discoveredAgents = nextDiscovered
 
       // Only query sessions for bound agents that are actually in the inventory.
       const boundAgentIdsToPoll = Array.from(
@@ -412,6 +434,10 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
         snapshotAt: new Date(clock()).toISOString(),
         projects,
       })
+    },
+
+    getDiscoveredAgents(): DiscoveredDamAgent[] {
+      return discoveredAgents.map((agent) => ({ ...agent }))
     },
 
     getHealth(): PollerHealth {

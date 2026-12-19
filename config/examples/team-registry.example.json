@@ -1,0 +1,301 @@
+{
+  "schemaVersion": 1,
+  "description": "Example Watchhouse team registry seed aligned with contracts/registry-fixtures.ts. Reference-only credentials; autonomyLevel defaults to 0 (Observe).",
+  "projects": [
+    {
+      "id": "atlas",
+      "name": "Atlas",
+      "revision": 3,
+      "autonomyLevel": 0,
+      "riskTier": "high",
+      "limits": {
+        "maxSpendUsd": 10,
+        "maxTokens": 400000,
+        "maxConcurrentRuns": 2,
+        "requiredEvidence": ["unit_tests", "scenario_map"],
+        "allowedActions": ["observe", "read_repo", "propose_patch"]
+      },
+      "credentialRefs": [
+        {
+          "id": "cred-atlas-dam",
+          "kind": "dam_connection",
+          "providerRef": "dam://conn/atlas-observer",
+          "scope": "read:atlas"
+        }
+      ]
+    },
+    {
+      "id": "beacon",
+      "name": "Beacon",
+      "revision": 2,
+      "autonomyLevel": 0,
+      "riskTier": "medium",
+      "limits": {
+        "maxSpendUsd": 8,
+        "maxTokens": 300000,
+        "maxConcurrentRuns": 2,
+        "requiredEvidence": ["unit_tests", "scenario_map"],
+        "allowedActions": ["observe", "read_repo", "propose_patch"]
+      },
+      "credentialRefs": [
+        {
+          "id": "cred-beacon-dam",
+          "kind": "dam_connection",
+          "providerRef": "dam://conn/beacon-observer",
+          "scope": "read:beacon"
+        }
+      ]
+    }
+  ],
+  "skills": [
+    {
+      "id": "recall-handoff",
+      "version": "1.0.0",
+      "name": "Recall & Handoff",
+      "summary": "Reads recent handoffs, decisions, and drift before starting work.",
+      "hasExample": true,
+      "hasRegressionTest": true
+    },
+    {
+      "id": "pr-protocol",
+      "version": "1.0.0",
+      "name": "PR Protocol",
+      "summary": "Maps scenario deltas to tests and prepares structured review evidence.",
+      "hasExample": true,
+      "hasRegressionTest": true
+    },
+    {
+      "id": "review-evidence",
+      "version": "1.0.0",
+      "name": "Review Evidence",
+      "summary": "Records scope checked, omissions, severity, and independent verdict.",
+      "hasExample": true,
+      "hasRegressionTest": true
+    },
+    {
+      "id": "openspec-authoring",
+      "version": "1.0.0",
+      "name": "OpenSpec Authoring",
+      "summary": "Drafts strict change proposals, design notes, and scenario deltas.",
+      "hasExample": true,
+      "hasRegressionTest": true
+    }
+  ],
+  "profiles": [
+    {
+      "id": "ada",
+      "name": "Ada",
+      "revision": 2,
+      "defaultRole": "backend",
+      "personality": {
+        "version": "1.1.0",
+        "voice": "Concise, explicit about invariants and failure paths.",
+        "values": ["correctness", "reversibility", "auditability"],
+        "workingStyle": "Contract-first, small verifiable slices.",
+        "reviewLens": "State transitions, idempotency, and rollback safety.",
+        "escalationCues": ["schema migration", "credential scope change", "money flow"]
+      },
+      "preset": "cautious",
+      "skills": [
+        {
+          "id": "recall-handoff",
+          "version": "1.0.0",
+          "name": "Recall & Handoff",
+          "summary": "Reads recent handoffs, decisions, and drift before starting work.",
+          "hasExample": true,
+          "hasRegressionTest": true
+        },
+        {
+          "id": "pr-protocol",
+          "version": "1.0.0",
+          "name": "PR Protocol",
+          "summary": "Maps scenario deltas to tests and prepares structured review evidence.",
+          "hasExample": true,
+          "hasRegressionTest": true
+        }
+      ],
+      "maxConcurrentRuns": 2,
+      "reservedReviewPercent": 25
+    },
+    {
+      "id": "nova",
+      "name": "Nova",
+      "revision": 1,
+      "defaultRole": "research",
+      "personality": {
+        "version": "1.0.0",
+        "voice": "Evidence-led, surfaces counterexamples before conclusions.",
+        "values": ["rigor", "clarity", "humility"],
+        "workingStyle": "Source-cited briefs with confidence scores.",
+        "reviewLens": "Missing counterevidence and unverified assumptions.",
+        "escalationCues": ["unverified external claim", "license risk"]
+      },
+      "preset": "explorer",
+      "skills": [
+        {
+          "id": "recall-handoff",
+          "version": "1.0.0",
+          "name": "Recall & Handoff",
+          "summary": "Reads recent handoffs, decisions, and drift before starting work.",
+          "hasExample": true,
+          "hasRegressionTest": true
+        },
+        {
+          "id": "openspec-authoring",
+          "version": "1.0.0",
+          "name": "OpenSpec Authoring",
+          "summary": "Drafts strict change proposals, design notes, and scenario deltas.",
+          "hasExample": true,
+          "hasRegressionTest": true
+        }
+      ],
+      "maxConcurrentRuns": 1,
+      "reservedReviewPercent": 20
+    },
+    {
+      "id": "sage",
+      "name": "Sage",
+      "revision": 1,
+      "defaultRole": "qa",
+      "personality": {
+        "version": "1.0.0",
+        "voice": "Direct, reproduces before filing.",
+        "values": ["independence", "repeatability"],
+        "workingStyle": "Negative-case testing and boundary checks.",
+        "reviewLens": "Unchecked scenarios and silent fallback paths.",
+        "escalationCues": ["security boundary", "flaky gate check"]
+      },
+      "preset": "adversarial",
+      "skills": [
+        {
+          "id": "recall-handoff",
+          "version": "1.0.0",
+          "name": "Recall & Handoff",
+          "summary": "Reads recent handoffs, decisions, and drift before starting work.",
+          "hasExample": true,
+          "hasRegressionTest": true
+        },
+        {
+          "id": "review-evidence",
+          "version": "1.0.0",
+          "name": "Review Evidence",
+          "summary": "Records scope checked, omissions, severity, and independent verdict.",
+          "hasExample": true,
+          "hasRegressionTest": true
+        }
+      ],
+      "maxConcurrentRuns": 1,
+      "reservedReviewPercent": 50
+    }
+  ],
+  "bindings": [
+    {
+      "bindingId": "agent-atlas-ada",
+      "projectId": "atlas",
+      "profileId": "ada",
+      "damAgentId": "agent-atlas-ada",
+      "role": "backend",
+      "flavour": {
+        "id": "payments",
+        "version": "1.2.0",
+        "label": "Payments",
+        "additionalEvidence": ["idempotency", "rollback", "audit_trail"],
+        "maxSpendUsd": 5,
+        "maxTokens": 200000,
+        "instructionsSummary": "Require idempotency keys, rollback plan, and audit trail for every change."
+      },
+      "reviewMode": "active",
+      "status": "active",
+      "isolation": {
+        "boundaryId": "env-atlas-01",
+        "workspaceType": "container",
+        "credentialBoundary": "isolated",
+        "proof": "dam-container:atlas-isolated-v1",
+        "verified": true
+      },
+      "pinnedRevision": 3,
+      "retiredAt": null,
+      "retirementReason": null
+    },
+    {
+      "bindingId": "agent-beacon-ada",
+      "projectId": "beacon",
+      "profileId": "ada",
+      "damAgentId": "agent-beacon-ada",
+      "role": "backend",
+      "flavour": {
+        "id": "standard",
+        "version": "1.0.0",
+        "label": "Standard",
+        "additionalEvidence": [],
+        "instructionsSummary": "Standard isolated backend workflow."
+      },
+      "reviewMode": "active",
+      "status": "active",
+      "isolation": {
+        "boundaryId": "env-beacon-01",
+        "workspaceType": "container",
+        "credentialBoundary": "isolated",
+        "proof": "dam-container:beacon-isolated-v1",
+        "verified": true
+      },
+      "pinnedRevision": 3,
+      "retiredAt": null,
+      "retirementReason": null
+    },
+    {
+      "bindingId": "agent-atlas-nova",
+      "projectId": "atlas",
+      "profileId": "nova",
+      "damAgentId": "agent-atlas-nova",
+      "role": "research",
+      "flavour": {
+        "id": "competitive-research",
+        "version": "1.0.0",
+        "label": "Competitive research",
+        "additionalEvidence": ["source_citations"],
+        "restrictActionsTo": ["observe", "read_repo"],
+        "instructionsSummary": "Read-only evidence gathering with citations and counterexamples."
+      },
+      "reviewMode": "active",
+      "status": "active",
+      "isolation": {
+        "boundaryId": "env-atlas-02",
+        "workspaceType": "container",
+        "credentialBoundary": "isolated",
+        "proof": "dam-container:atlas-nova-v1",
+        "verified": true
+      },
+      "pinnedRevision": 3,
+      "retiredAt": null,
+      "retirementReason": null
+    },
+    {
+      "bindingId": "agent-atlas-sage",
+      "projectId": "atlas",
+      "profileId": "sage",
+      "damAgentId": "agent-atlas-sage",
+      "role": "qa",
+      "flavour": {
+        "id": "shadow-qa",
+        "version": "1.0.0",
+        "label": "Shadow reviewer",
+        "additionalEvidence": ["repro_steps", "severity_classification"],
+        "restrictActionsTo": ["observe", "read_repo"],
+        "instructionsSummary": "Shadow QA review; findings are logged without merge-gate vote authority."
+      },
+      "reviewMode": "shadow",
+      "status": "active",
+      "isolation": {
+        "boundaryId": "env-atlas-03",
+        "workspaceType": "container",
+        "credentialBoundary": "isolated",
+        "proof": "dam-container:atlas-sage-v1",
+        "verified": true
+      },
+      "pinnedRevision": 3,
+      "retiredAt": null,
+      "retirementReason": null
+    }
+  ]
+}

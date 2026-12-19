@@ -1,0 +1,505 @@
+import { useEffect, useState } from 'react'
+import {
+  ArrowLeft,
+  FlaskConical,
+  Radio,
+  Plus,
+  ChevronRight,
+  RotateCcw,
+} from 'lucide-react'
+import type {
+  RegistrySnapshot,
+  RegistryPlanDiff,
+  RegistryPlanRequest,
+  ProjectBindingConfig,
+} from '../../contracts/registry-v1.ts'
+import { planUnchangedReapplyFixture } from '../../contracts/registry-fixtures.ts'
+import { Pixel } from '../office/presentation.tsx'
+import {
+  applyEnabled,
+  isRegistrySnapshot,
+  isRegistryPlanDiff,
+} from './validation.ts'
+import {
+  fixtureScenario,
+  fixturePlan,
+  scenarios,
+  proposal,
+  same,
+  updatedFixture,
+  type Scenario,
+} from './fixtures.ts'
+import { registryClient, RegistryError } from './client.ts'
+import { Comparison, Policies } from './Comparison.tsx'
+import {
+  Editor,
+  DecisionForm,
+  title,
+  type Decision,
+  type Edit,
+} from './Editors.tsx'
+
+export function Registry({ back }: { back: () => void }) {
+  const [live, setLive] = useState(false)
+  const [scenario, change] = useState<Scenario>('Registry')
+  const [version, reset] = useState(0)
+  return (
+    <div className="registry">
+      <div className="rg-header">
+        <div className="brand">
+          <Pixel />
+          Watchhouse
+        </div>
+        <button className="btn" onClick={back}>
+          <ArrowLeft />
+          Office
+        </button>
+        <div className={'rg-mode ' + (live ? 'online' : '')}>
+          {live ? <Radio /> : <FlaskConical />}
+          <select
+            aria-label="Registry source"
+            autoFocus
+            value={live ? 'live' : 'fixture'}
+            onChange={(e) => setLive(e.target.value === 'live')}
+          >
+            <option value="fixture">Fixture preview</option>
+            <option value="live">Live registry</option>
+          </select>
+        </div>
+        {!live && (
+          <label>
+            Scenario
+            <select
+              aria-label="Registry scenario"
+              value={scenario}
+              onChange={(e) => change(e.target.value as Scenario)}
+            >
+              {scenarios.map((s) => (
+                <option key={s}>{s}</option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+      <main>
+        <Workspace
+          key={(live ? 'live' : scenario) + version}
+          live={live}
+          scenario={scenario}
+          reload={() => reset((v) => v + 1)}
+        />
+      </main>
+    </div>
+  )
+}
+
+type Model = {
+  snapshot: RegistrySnapshot
+  draft: RegistryPlanRequest
+  plan: RegistryPlanDiff | null
+}
+type Action = { kind: Decision['kind']; binding: ProjectBindingConfig }
+const tabs = ['Bindings', 'Projects', 'Profiles', 'History'] as const
+type Tab = (typeof tabs)[number]
+
+function Workspace({
+  live,
+  scenario,
+  reload,
+}: {
+  live: boolean
+  scenario: Scenario
+  reload: () => void
+}) {
+  const [controller] = useState(() => new AbortController())
+  const [api] = useState(() => registryClient(controller.signal))
+  const [model, set] = useState<Model | null>(() => {
+    if (live) return null
+    const data = fixtureScenario(scenario)
+    if (
+      !isRegistrySnapshot(data.snapshot, 'fixture') ||
+      (data.plan && !isRegistryPlanDiff(data.plan))
+    )
+      throw new Error('Invalid registry fixture')
+    return data
+  })
+  const [tab, show] = useState<Tab>(
+    !live && scenario === 'Retired binding' ? 'History' : 'Bindings',
+  )
+  const [edit, open] = useState<Edit | null>(null)
+  const [action, confirm] = useState<Action | null>(null)
+  const [busy, working] = useState(live)
+  const [error, fail] = useState('')
+  const [message, tell] = useState('')
+  const [requestKey, key] = useState('')
+  const close = () => {
+    open(null)
+    confirm(null)
+  }
+
+  async function run(job: () => Promise<void>) {
+    working(true)
+    fail('')
+    tell('')
+    close()
+    try {
+      await job()
+    } catch (e) {
+      if (controller.signal.aborted) return
+      const problem = e instanceof RegistryError ? e : new RegistryError(503)
+      if (problem.status === 401 || problem.status === 403) set(null)
+      else
+        set(
+          (old) =>
+            old && {
+              ...old,
+              plan:
+                problem.diff?.baseRevision === old.snapshot.revision
+                  ? problem.diff
+                  : null,
+            },
+        )
+      fail(problem.message)
+    } finally {
+      working(false)
+    }
+  }
+  async function load() {
+    const snapshot = await api.load()
+    const draft = proposal(snapshot)
+    set({ snapshot, draft, plan: null })
+    const plan = await api.plan(draft)
+    set({ snapshot, draft, plan })
+    key(crypto.randomUUID())
+  }
+  useEffect(() => {
+    if (live) void run(load)
+    return () => controller.abort()
+  }, [live])
+  const heading = (
+    <div className="rg-heading rg-title">
+      <div>
+        <h1>
+          Team registry{' '}
+          {model && <small>Revision {model.snapshot.revision}</small>}
+        </h1>
+        <p>
+          {live
+            ? 'Live changes affect future runs.'
+            : 'Offline preview · Changes stay in this view.'}
+        </p>
+      </div>
+      <button className="btn" disabled={busy} onClick={reload}>
+        <RotateCcw />
+        {live ? 'Reload' : 'Reset'}
+      </button>
+    </div>
+  )
+  const status = (
+    <>
+      {heading}
+      {error && (
+        <p role="alert" className="notice">
+          {error}
+        </p>
+      )}
+      {busy && <p role="status">Checking registry…</p>}
+      {message && (
+        <p role="status" className="notice">
+          {message}
+        </p>
+      )}
+    </>
+  )
+  if (!model) return status
+  const { snapshot, draft, plan } = model
+  const dirty = !same(draft, proposal(snapshot))
+  const current = draft.bindings.filter((b) => b.status !== 'retired')
+  const retired = draft.bindings.filter((b) => b.status === 'retired')
+  const views = {
+    Bindings: current,
+    Projects: draft.projects,
+    Profiles: draft.profiles,
+    History: retired,
+  }
+  const project = (id: string) => draft.projects.find((x) => x.id === id)
+  const profile = (id: string) => draft.profiles.find((x) => x.id === id)
+  const blocked = (b: ProjectBindingConfig) =>
+    plan?.items.some(
+      (item) =>
+        item.id === b.bindingId && item.classification === 'blocked_isolation',
+    ) || b.status === 'blocked_isolation'
+  const previews =
+    plan?.effectivePreviews ??
+    (!live && !dirty ? planUnchangedReapplyFixture().effectivePreviews : [])
+
+  function stage(next: RegistryPlanRequest) {
+    set({ snapshot, draft: next, plan: null })
+    close()
+    fail('')
+    tell('Draft staged. Run a plan to review the changes.')
+  }
+  function dryRun() {
+    void run(async () => {
+      const diff = live
+        ? await api.plan(draft)
+        : (plan ?? fixturePlan(snapshot, draft))
+      set({ snapshot, draft, plan: diff })
+      key(crypto.randomUUID())
+    })
+  }
+  function finish(next: RegistrySnapshot) {
+    const config = proposal(next)
+    set({ snapshot: next, draft: config, plan: fixturePlan(next, config) })
+  }
+  function apply() {
+    if (busy || !applyEnabled(plan) || plan.baseRevision !== snapshot.revision)
+      return
+    void run(async () => {
+      if (live) {
+        const result = await api.apply(
+          { ...draft, idempotencyKey: requestKey },
+          plan,
+        )
+        await load()
+        tell(
+          result.noOp
+            ? 'No-op: revision unchanged'
+            : 'Registry updated. Active runs keep their pinned revision.',
+        )
+      } else {
+        finish(updatedFixture(snapshot, draft))
+        tell('Applied in fixture preview only.')
+      }
+    })
+  }
+  function decide(decision: Decision) {
+    if (!action || dirty || busy) return
+    const id = action.binding.bindingId
+    void run(async () => {
+      if (live) {
+        const common = {
+          expectedRevision: snapshot.revision,
+          idempotencyKey: crypto.randomUUID(),
+        }
+        if (decision.kind === 'retire')
+          await api.retire(id, { ...common, reason: decision.reason })
+        else
+          await api.promote(id, {
+            ...common,
+            evidenceSummary: decision.evidenceSummary,
+            missedDefects: decision.missedDefects,
+            falsePositives: decision.falsePositives,
+          })
+        await load()
+      } else {
+        const bindings = draft.bindings.map((b): ProjectBindingConfig =>
+          b.bindingId !== id
+            ? b
+            : decision.kind === 'retire'
+              ? {
+                  ...b,
+                  status: 'retired',
+                  retiredAt: new Date().toISOString(),
+                  retirementReason: decision.reason,
+                }
+              : { ...b, reviewMode: 'active' },
+        )
+        finish(updatedFixture(snapshot, { ...draft, bindings }))
+      }
+      if (decision.kind === 'retire') show('History')
+      tell(
+        decision.kind === 'retire'
+          ? 'Binding retired. History preserved.'
+          : 'Reviewer promoted with owner approval.',
+      )
+    })
+  }
+  return (
+    <>
+      {status}
+      <div className="rg-layout">
+        <section className="rg-box rg-list">
+          <div className="rg-tabs">
+            {tabs.map((t) => (
+              <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>
+                {t} <small>{views[t].length}</small>
+              </button>
+            ))}
+          </div>
+          {tab !== 'History' && (
+            <div className="rg-heading">
+              <h2>
+                {tab === 'Bindings'
+                  ? 'Project bindings'
+                  : tab === 'Projects'
+                    ? 'Projects'
+                    : 'Shared profiles'}
+              </h2>
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() =>
+                  open({
+                    kind:
+                      tab === 'Bindings'
+                        ? 'binding'
+                        : tab === 'Projects'
+                          ? 'project'
+                          : 'profile',
+                  })
+                }
+              >
+                <Plus />
+                New{' '}
+                {tab === 'Bindings'
+                  ? 'binding'
+                  : tab === 'Projects'
+                    ? 'project'
+                    : 'profile'}
+              </button>
+            </div>
+          )}
+          {tab === 'Projects' &&
+            draft.projects.map((p) => (
+              <button
+                disabled={busy}
+                key={p.id}
+                className="rg-record"
+                onClick={() => open({ kind: 'project', item: p })}
+              >
+                <span>
+                  <b>{p.name}</b>
+                  <small>
+                    {p.id} · Revision {p.revision}
+                  </small>
+                  <small>
+                    Autonomy {p.autonomyLevel} · {title(p.riskTier)} risk · $
+                    {p.limits.maxSpendUsd} cap
+                  </small>
+                </span>
+                <ChevronRight />
+              </button>
+            ))}
+          {tab === 'Profiles' &&
+            draft.profiles.map((p, i) => (
+              <button
+                disabled={busy}
+                key={p.id}
+                className="rg-record"
+                onClick={() => open({ kind: 'profile', item: p })}
+              >
+                <span className="avatar">
+                  <Pixel look={i + 1} />
+                </span>
+                <span>
+                  <b>{p.name}</b> · {title(p.defaultRole)}
+                  <small>
+                    {title(p.preset)} · Personality v{p.personality.version} ·{' '}
+                    {p.skills.length} skills
+                  </small>
+                  <small>
+                    {p.maxConcurrentRuns} concurrent · {p.reservedReviewPercent}
+                    % review reserve
+                  </small>
+                </span>
+                <ChevronRight />
+              </button>
+            ))}
+          {tab === 'Bindings' &&
+            current.map((b) => (
+              <article key={b.bindingId} className="rg-binding">
+                <button
+                  disabled={busy}
+                  className="rg-record"
+                  onClick={() => open({ kind: 'binding', item: b })}
+                >
+                  <span className="avatar">
+                    <Pixel
+                      look={
+                        draft.profiles.findIndex((p) => p.id === b.profileId) +
+                        1
+                      }
+                    />
+                  </span>
+                  <span>
+                    <b>{profile(b.profileId)?.name}</b> ·{' '}
+                    {project(b.projectId)?.name}
+                    <small>
+                      {title(b.role)} · {b.flavour.label} · v{b.flavour.version}
+                    </small>
+                    <small>{b.damAgentId}</small>
+                  </span>
+                  <ChevronRight />
+                </button>
+                <div className="rg-line">
+                  {blocked(b) ? (
+                    <span className="rg-tag bad">Blocked isolation</span>
+                  ) : !same(
+                      b,
+                      snapshot.bindings.find(
+                        (old) => old.bindingId === b.bindingId,
+                      ),
+                    ) ? (
+                    <span className="rg-tag update">Draft</span>
+                  ) : (
+                    <span className="rg-tag ok">Active</span>
+                  )}
+                  <span className="rg-tag">{title(b.reviewMode)} review</span>
+                  {!dirty && (
+                    <>
+                      {b.reviewMode === 'shadow' && !blocked(b) && (
+                        <button
+                          disabled={busy}
+                          onClick={() =>
+                            confirm({ kind: 'promote', binding: b })
+                          }
+                        >
+                          Promote
+                        </button>
+                      )}
+                      <button
+                        disabled={busy}
+                        onClick={() => confirm({ kind: 'retire', binding: b })}
+                      >
+                        Retire
+                      </button>
+                    </>
+                  )}
+                </div>
+              </article>
+            ))}
+          {tab === 'History' && (
+            <>
+              <h2>Retired bindings</h2>
+              {retired.map((b) => (
+                <article key={b.bindingId} className="rg-history">
+                  <h3>
+                    {profile(b.profileId)?.name} · {project(b.projectId)?.name}{' '}
+                    <span className="rg-tag">Retired</span>
+                  </h3>
+                  <small>
+                    {b.bindingId} · Pinned r{b.pinnedRevision}
+                  </small>
+                  <p>{b.retirementReason}</p>
+                  <time>{b.retiredAt}</time>
+                </article>
+              ))}
+            </>
+          )}
+          {!views[tab].length && (
+            <p className="empty">
+              No {tab === 'History' ? 'retired bindings' : tab.toLowerCase()}.
+            </p>
+          )}
+        </section>
+        <div className="rg-review">
+          <Comparison plan={plan} busy={busy} dryRun={dryRun} apply={apply} />
+          <Policies draft={draft} previews={previews} />
+        </div>
+      </div>
+      {edit && <Editor {...{ edit, draft, snapshot, stage, close }} />}
+      {action && <DecisionForm {...action} decide={decide} close={close} />}
+    </>
+  )
+}

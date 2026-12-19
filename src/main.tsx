@@ -32,6 +32,7 @@ import {
   rooms,
 } from './office/presentation.tsx'
 import { Observer, SourceSwitcher, type Mode } from './office/Observer.tsx'
+import { Registry } from './registry/Registry.tsx'
 import {
   sample,
   stages,
@@ -135,6 +136,7 @@ function assignments(a: Agent, work: Work[]) {
   )
 }
 function App() {
+  const [registry, showRegistry] = useState(false)
   const [mode, setMode] = useState<Mode>('simulation')
   const sourceInput = useRef<HTMLSelectElement>(null)
   const previousMode = useRef(mode)
@@ -174,19 +176,25 @@ function App() {
     }
   }, [s])
   useEffect(() => {
-    if (mode !== 'simulation') return
+    if (registry || mode !== 'simulation') return
     const t = setInterval(() => clock(Date.now()), 3000)
     return () => clearInterval(t)
-  }, [mode])
+  }, [mode, registry])
   useEffect(() => {
-    if (mode !== 'simulation' || s.paused) return
+    if (registry || mode !== 'simulation' || s.paused) return
     const t = setInterval(() => mutate(tick), 18000 / speed)
     return () => clearInterval(t)
-  }, [mode, speed, s.paused])
+  }, [registry, mode, speed, s.paused])
   useEffect(() => {
     warn('')
     choose(p || s.projects[0])
   }, [modal, p])
+  if (registry) return <Registry back={() => showRegistry(false)} />
+  const registryEntry = (
+    <button className="btn registry-entry" onClick={() => showRegistry(true)}>
+      Registry
+    </button>
+  )
   const source = (
     <SourceSwitcher
       inputRef={sourceInput}
@@ -198,7 +206,18 @@ function App() {
     />
   )
   if (mode !== 'simulation')
-    return <Observer key={mode} mode={mode} source={source} />
+    return (
+      <Observer
+        key={mode}
+        mode={mode}
+        source={
+          <>
+            {source}
+            {registryEntry}
+          </>
+        }
+      />
+    )
   const agents = s.agents.filter((a) => inProject(a, p))
   const work = s.work.filter((w) => !p || w.project === p)
   const reviews = work.filter(isReview)
@@ -878,6 +897,7 @@ function App() {
           })}
         </nav>
         <div className="row actions">
+          {registryEntry}
           <button
             title="How Watchhouse works"
             aria-label="How Watchhouse works"

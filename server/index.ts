@@ -11,10 +11,26 @@ import {
 import { loadBindingsConfigFromFile } from './dam/bindings-loader.ts'
 import { createDamCliAdapter, type DamAdapterLogEvent } from './dam/cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
+import {
+  RegistryConflictError,
+  RegistryNotFoundError,
+  RegistryPolicyError,
+  createRegistryService,
+  type RegistryService,
+} from './registry/service.ts'
+import {
+  RegistryRequestError,
+  validateApplyRequest,
+  validatePlanRequest,
+  validatePromoteReviewerRequest,
+  validateRetireRequest,
+} from './registry/validation.ts'
+import { openRegistryStore } from './store/sqlite-store.ts'
 
 export type OfficeServerOptions = {
   poller: DamPoller
   sessionManager: SessionManager
+  registry?: RegistryService
   host?: string
   port?: number
   allowedOrigins?: ReadonlySet<string>
@@ -49,6 +65,92 @@ function getPathname(req: IncomingMessage): string {
   return qIdx === -1 ? raw : raw.slice(0, qIdx)
 }
 
+const MAX_JSON_BODY_BYTES = 256 * 1024
+const RETIRE_ROUTE_RE = /^\/api\/v1\/registry\/bindings\/([^/]+)\/retire$/
+const PROMOTE_ROUTE_RE = /^\/api\/v1\/registry\/bindings\/([^/]+)\/promote-reviewer$/
+
+class PayloadTooLargeError extends Error {
+  readonly statusCode = 413
+}
+
+function readJsonBody(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    let done = false
+
+    req.on('data', (chunk: Buffer) => {
+      if (done) return
+      totalBytes += chunk.length
+      if (totalBytes > maxBytes) {
+        done = true
+        reject(new PayloadTooLargeError('Request payload exceeds maximum allowed size'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+
+    req.on('end', () => {
+      if (done) return
+      done = true
+      const raw = Buffer.concat(chunks).toString('utf8')
+      if (raw.trim().length === 0) {
+        reject(new RegistryRequestError('Request body must not be empty'))
+        return
+      }
+      try {
+        resolve(JSON.parse(raw))
+      } catch {
+        reject(new RegistryRequestError('Request body must be valid JSON'))
+      }
+    })
+
+    req.on('error', () => {
+      if (done) return
+      done = true
+      reject(new RegistryRequestError('Failed to read request body'))
+    })
+  })
+}
+
+function decodeBindingId(raw: string): string {
+  try {
+    const decoded = decodeURIComponent(raw)
+    if (!decoded || decoded.includes('/') || decoded.includes('\0')) {
+      throw new RegistryRequestError('Invalid bindingId parameter')
+    }
+    return decoded
+  } catch (err) {
+    if (err instanceof RegistryRequestError) throw err
+    throw new RegistryRequestError('Invalid bindingId parameter')
+  }
+}
+
+function sendRegistryError(res: ServerResponse, err: unknown): void {
+  if (err instanceof PayloadTooLargeError) {
+    sendJson(res, 413, { error: 'payload_too_large' })
+    return
+  }
+  if (err instanceof RegistryRequestError) {
+    sendJson(res, 400, { error: 'invalid_request' })
+    return
+  }
+  if (err instanceof RegistryNotFoundError) {
+    sendJson(res, 404, { error: 'not_found' })
+    return
+  }
+  if (err instanceof RegistryConflictError) {
+    sendJson(res, 409, { error: 'conflict' })
+    return
+  }
+  if (err instanceof RegistryPolicyError) {
+    sendJson(res, 422, err.diff ? { error: 'policy_violation', diff: err.diff } : { error: 'policy_violation' })
+    return
+  }
+  sendJson(res, 503, { error: 'unavailable' })
+}
+
 export function createOfficeServer(options: OfficeServerOptions): OfficeServerHandle {
   const host = options.host ?? '127.0.0.1'
   if (!isLoopbackBindHost(host)) {
@@ -59,7 +161,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
   let allowedOrigins =
     options.allowedOrigins ?? buildDefaultAllowedOrigins(activePort)
 
-  const server = createServer((req, res) => {
+  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const address = server.address()
     const currentPort =
       address && typeof address === 'object' ? address.port : activePort
@@ -123,7 +225,139 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (pathname === '/api/v1/registry') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.registry) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        sendJson(res, 200, options.registry.getSnapshot())
+      } catch (err) {
+        sendRegistryError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/registry/plan') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.registry) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validatePlanRequest(body)
+        sendJson(res, 200, options.registry.plan(parsed))
+      } catch (err) {
+        sendRegistryError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/registry/apply') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.registry) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateApplyRequest(body)
+        sendJson(res, 200, options.registry.apply(parsed, session.ownerId))
+      } catch (err) {
+        sendRegistryError(res, err)
+      }
+      return
+    }
+
+    const retireMatch = RETIRE_ROUTE_RE.exec(pathname)
+    if (retireMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.registry) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const bindingId = decodeBindingId(retireMatch[1])
+        const body = await readJsonBody(req)
+        const parsed = validateRetireRequest(body)
+        sendJson(res, 200, options.registry.retireBinding(bindingId, parsed, session.ownerId))
+      } catch (err) {
+        sendRegistryError(res, err)
+      }
+      return
+    }
+
+    const promoteMatch = PROMOTE_ROUTE_RE.exec(pathname)
+    if (promoteMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.registry) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const bindingId = decodeBindingId(promoteMatch[1])
+        const body = await readJsonBody(req)
+        const parsed = validatePromoteReviewerRequest(body)
+        sendJson(res, 200, options.registry.promoteReviewer(bindingId, parsed, session.ownerId))
+      } catch (err) {
+        sendRegistryError(res, err)
+      }
+      return
+    }
+
     sendJson(res, 404, { error: 'not_found' })
+  }
+
+  const server = createServer((req, res) => {
+    void handleRequest(req, res).catch(() => {
+      if (!res.headersSent) {
+        sendJson(res, 503, { error: 'unavailable' })
+      } else {
+        res.end()
+      }
+    })
   })
 
   return {
@@ -240,6 +474,14 @@ async function main(): Promise<void> {
     logger: logRedacted,
   })
 
+  const registryStore = openRegistryStore({
+    dbPath: process.env.WATCHHOUSE_DB_PATH?.trim() || 'watchhouse.local.sqlite',
+  })
+  const registry = createRegistryService({
+    store: registryStore,
+    getDiscoveredAgents: () => poller.getDiscoveredAgents(),
+  })
+
   const sessionManager = createSessionManager({
     bootstrapSecret,
     ownerId: process.env.WATCHHOUSE_OWNER_ID?.trim() || 'local-owner',
@@ -248,6 +490,7 @@ async function main(): Promise<void> {
   const officeServer = createOfficeServer({
     poller,
     sessionManager,
+    registry,
     host: bindHost,
     port,
     allowedOrigins: buildDefaultAllowedOrigins(port, devPort),
@@ -274,6 +517,7 @@ async function main(): Promise<void> {
   const shutdown = async (): Promise<void> => {
     poller.stop()
     await officeServer.close()
+    registryStore.close()
     process.exit(0)
   }
 

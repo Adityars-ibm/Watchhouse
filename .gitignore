@@ -12,3 +12,6 @@ dist/
 # Local untracked bindings configuration
 bindings.local.json
 *.bindings.local.json
+
+# Local SQLite database files
+*.sqlite*
