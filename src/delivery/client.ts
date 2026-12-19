@@ -1,0 +1,148 @@
+import type { DeliverySnapshot } from '../../contracts/delivery-v1.ts'
+import { validateDeliverySnapshot } from './validation.ts'
+
+export class DeliveryApiError extends Error {
+  readonly status: number
+  constructor(status: number) {
+    super(
+      status === 401
+        ? 'Owner session required.'
+        : status === 403
+          ? 'Access denied. Check your project permissions.'
+          : status === 409
+            ? 'Delivery state changed. Refresh before trying again.'
+            : status === 422
+              ? 'Request rejected by delivery gate invariants.'
+              : status === 200
+                ? 'Invalid governed delivery response from Watchhouse.'
+                : 'Live delivery unavailable. Check server connection and retry.',
+    )
+    this.status = status
+  }
+}
+
+export function createDeliveryClient(fetchImpl: typeof fetch = fetch) {
+  async function send(
+    path: string,
+    signal: AbortSignal,
+    options?: { body?: unknown; authorization?: string },
+  ): Promise<Response> {
+    const body = options?.body
+    const authorization = options?.authorization
+    const method = body !== undefined || authorization ? 'POST' : 'GET'
+    const headers: Record<string, string> = {}
+    if (authorization) headers.Authorization = authorization
+    else if (body !== undefined) headers['Content-Type'] = 'application/json'
+
+    let response: Response
+    try {
+      response = await fetchImpl(path, {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+        method,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      })
+    } catch {
+      throw new DeliveryApiError(503)
+    }
+    if (!response.ok) throw new DeliveryApiError(response.status)
+    return response
+  }
+
+  async function json(response: Response): Promise<unknown> {
+    try {
+      return await response.json()
+    } catch {
+      throw new DeliveryApiError(200)
+    }
+  }
+
+  return {
+    async load(
+      signal: AbortSignal,
+      projectId?: string,
+    ): Promise<DeliverySnapshot> {
+      const qs = projectId
+        ? `?projectId=${encodeURIComponent(projectId)}`
+        : ''
+      const data = await json(await send(`/api/v1/delivery${qs}`, signal))
+      if (!validateDeliverySnapshot(data, 'live')) {
+        throw new DeliveryApiError(200)
+      }
+      return data
+    },
+
+    async createTrace(body: Record<string, unknown>, signal: AbortSignal) {
+      return json(await send('/api/v1/delivery/traces', signal, { body }))
+    },
+
+    async registerPr(body: Record<string, unknown>, signal: AbortSignal) {
+      return json(await send('/api/v1/delivery/prs', signal, { body }))
+    },
+
+    async recordVerdict(
+      prId: string,
+      body: Record<string, unknown>,
+      signal: AbortSignal,
+    ) {
+      return json(
+        await send(
+          `/api/v1/delivery/prs/${encodeURIComponent(prId)}/verdicts`,
+          signal,
+          { body },
+        ),
+      )
+    },
+
+    async queueMerge(
+      prId: string,
+      body: Record<string, unknown>,
+      signal: AbortSignal,
+    ) {
+      return json(
+        await send(
+          `/api/v1/delivery/prs/${encodeURIComponent(prId)}/queue-merge`,
+          signal,
+          { body },
+        ),
+      )
+    },
+
+    async archiveTrace(
+      changeId: string,
+      body: Record<string, unknown>,
+      signal: AbortSignal,
+    ) {
+      return json(
+        await send(
+          `/api/v1/delivery/traces/${encodeURIComponent(changeId)}/archive`,
+          signal,
+          { body },
+        ),
+      )
+    },
+
+    async rollbackTrace(
+      changeId: string,
+      body: Record<string, unknown>,
+      signal: AbortSignal,
+    ) {
+      return json(
+        await send(
+          `/api/v1/delivery/traces/${encodeURIComponent(changeId)}/rollback`,
+          signal,
+          { body },
+        ),
+      )
+    },
+
+    async session(secret: string, signal: AbortSignal): Promise<void> {
+      await send('/api/v1/auth/session', signal, {
+        authorization: `Bearer ${secret}`,
+      })
+    },
+  }
+}

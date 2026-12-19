@@ -11,6 +11,20 @@ import {
 import { loadBindingsConfigFromFile } from './dam/bindings-loader.ts'
 import { createDamCliAdapter, type DamAdapterLogEvent } from './dam/cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
+import { createDeliveryService, type DeliveryService } from './delivery/service.ts'
+import {
+  DeliveryConflictError,
+  DeliveryForbiddenError,
+  DeliveryNotFoundError,
+  DeliveryPolicyError,
+  DeliveryRequestError,
+  validateArchiveTraceRequest,
+  validateCreateTraceRequest,
+  validateQueueMergeRequest,
+  validateRegisterPrRequest,
+  validateRollbackTraceRequest,
+  validateSubmitVerdictRequest,
+} from './delivery/validation.ts'
 import { createOwnerInboxService, type OwnerInboxService } from './inbox/service.ts'
 import {
   InboxConflictError,
@@ -45,6 +59,17 @@ import {
   validatePromoteReviewerRequest,
   validateRetireRequest,
 } from './registry/validation.ts'
+import { createResearchService, type ResearchService } from './research/service.ts'
+import {
+  ResearchConflictError,
+  ResearchForbiddenError,
+  ResearchNotFoundError,
+  ResearchPolicyError,
+  ResearchRequestError,
+  validateIngestSignalRequest,
+  validatePrecheckFeedRequest,
+  validateSendToPlanningRequest,
+} from './research/validation.ts'
 import { createRoomsService, type RoomsService } from './rooms/service.ts'
 import {
   RoomsConflictError,
@@ -75,7 +100,9 @@ import {
   validateProjectControlCommandRequest,
   validateRunCommandRequest,
 } from './runs/validation.ts'
+import { createDeliveryStore } from './store/delivery-store.ts'
 import { createMemoryInboxStore } from './store/memory-inbox-store.ts'
+import { createResearchStore } from './store/research-store.ts'
 import { createRoomsStore } from './store/rooms-store.ts'
 import { createRunControlStore } from './store/run-control-store.ts'
 import { openRegistryStore } from './store/sqlite-store.ts'
@@ -89,6 +116,8 @@ export type OfficeServerOptions = {
   memoryService?: MemoryService
   inboxService?: OwnerInboxService
   rooms?: RoomsService
+  delivery?: DeliveryService
+  research?: ResearchService
   host?: string
   port?: number
   allowedOrigins?: ReadonlySet<string>
@@ -136,6 +165,13 @@ const ROOMS_POSITIONS_RE = /^\/api\/v1\/rooms\/([^/]+)\/positions$/
 const ROOMS_REVEAL_RE = /^\/api\/v1\/rooms\/([^/]+)\/reveal$/
 const ROOMS_DECISION_RE = /^\/api\/v1\/rooms\/([^/]+)\/decision$/
 const ROOMS_DEMO_FEEDBACK_RE = /^\/api\/v1\/rooms\/([^/]+)\/demo-feedback$/
+const DELIVERY_PR_VERDICTS_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/verdicts$/
+const DELIVERY_PR_QUEUE_MERGE_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/queue-merge$/
+const DELIVERY_TRACE_ARCHIVE_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/archive$/
+const DELIVERY_TRACE_ROLLBACK_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/rollback$/
+const RESEARCH_FEED_PRECHECK_RE = /^\/api\/v1\/research\/feeds\/([^/]+)\/precheck$/
+const RESEARCH_PITCH_SEND_TO_PLANNING_RE =
+  /^\/api\/v1\/research\/pitches\/([^/]+)\/send-to-planning$/
 
 function getSearchParams(req: IncomingMessage): URLSearchParams {
   return new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
@@ -301,6 +337,8 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
     err instanceof MemoryRequestError ||
     err instanceof InboxRequestError ||
     err instanceof RoomsRequestError ||
+    err instanceof DeliveryRequestError ||
+    err instanceof ResearchRequestError ||
     err instanceof RegistryRequestError ||
     err instanceof RunControlRequestError
   ) {
@@ -310,7 +348,9 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
   if (
     err instanceof MemoryForbiddenError ||
     err instanceof InboxForbiddenError ||
-    err instanceof RoomsForbiddenError
+    err instanceof RoomsForbiddenError ||
+    err instanceof DeliveryForbiddenError ||
+    err instanceof ResearchForbiddenError
   ) {
     sendJson(res, 403, { error: 'forbidden' })
     return
@@ -318,7 +358,9 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
   if (
     err instanceof MemoryNotFoundError ||
     err instanceof InboxNotFoundError ||
-    err instanceof RoomsNotFoundError
+    err instanceof RoomsNotFoundError ||
+    err instanceof DeliveryNotFoundError ||
+    err instanceof ResearchNotFoundError
   ) {
     sendJson(res, 404, { error: 'not_found' })
     return
@@ -326,7 +368,9 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
   if (
     err instanceof MemoryConflictError ||
     err instanceof InboxConflictError ||
-    err instanceof RoomsConflictError
+    err instanceof RoomsConflictError ||
+    err instanceof DeliveryConflictError ||
+    err instanceof ResearchConflictError
   ) {
     sendJson(res, 409, { error: 'conflict' })
     return
@@ -334,7 +378,9 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
   if (
     err instanceof MemoryPolicyError ||
     err instanceof InboxPolicyError ||
-    err instanceof RoomsPolicyError
+    err instanceof RoomsPolicyError ||
+    err instanceof DeliveryPolicyError ||
+    err instanceof ResearchPolicyError
   ) {
     sendJson(res, 422, { error: 'policy_violation' })
     return
@@ -1066,6 +1112,292 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (pathname === '/api/v1/delivery') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const params = getSearchParams(req)
+        sendJson(
+          res,
+          200,
+          options.delivery.getSnapshot({
+            projectId: params.get('projectId'),
+          }),
+        )
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/delivery/traces') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateCreateTraceRequest(body)
+        sendJson(res, 200, options.delivery.createTrace(parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/delivery/prs') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateRegisterPrRequest(body)
+        sendJson(res, 200, options.delivery.registerPr(parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const deliveryVerdictsMatch = DELIVERY_PR_VERDICTS_RE.exec(pathname)
+    if (deliveryVerdictsMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const prId = decodePathParam(deliveryVerdictsMatch[1], 'prId')
+        const body = await readJsonBody(req)
+        const parsed = validateSubmitVerdictRequest(body)
+        sendJson(res, 200, options.delivery.submitVerdict(prId, parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const deliveryQueueMergeMatch = DELIVERY_PR_QUEUE_MERGE_RE.exec(pathname)
+    if (deliveryQueueMergeMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const prId = decodePathParam(deliveryQueueMergeMatch[1], 'prId')
+        const body = await readOptionalJsonBody(req)
+        const parsed = validateQueueMergeRequest(body)
+        sendJson(res, 200, options.delivery.queueMerge(prId, parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const deliveryArchiveMatch = DELIVERY_TRACE_ARCHIVE_RE.exec(pathname)
+    if (deliveryArchiveMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const changeId = decodePathParam(deliveryArchiveMatch[1], 'changeId')
+        const body = await readOptionalJsonBody(req)
+        const parsed = validateArchiveTraceRequest(body)
+        sendJson(res, 200, options.delivery.archiveTrace(changeId, parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const deliveryRollbackMatch = DELIVERY_TRACE_ROLLBACK_RE.exec(pathname)
+    if (deliveryRollbackMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const changeId = decodePathParam(deliveryRollbackMatch[1], 'changeId')
+        const body = await readOptionalJsonBody(req)
+        const parsed = validateRollbackTraceRequest(body)
+        sendJson(res, 200, options.delivery.rollbackTrace(changeId, parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/research') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.research) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const params = getSearchParams(req)
+        sendJson(
+          res,
+          200,
+          options.research.getSnapshot({
+            projectId: params.get('projectId'),
+          }),
+        )
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const researchPrecheckMatch = RESEARCH_FEED_PRECHECK_RE.exec(pathname)
+    if (researchPrecheckMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.research) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const feedId = decodePathParam(researchPrecheckMatch[1], 'feedId')
+        const body = await readJsonBody(req)
+        const parsed = validatePrecheckFeedRequest(body)
+        sendJson(res, 200, options.research.precheckFeed(feedId, parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/research/signals') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.research) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateIngestSignalRequest(body)
+        sendJson(res, 200, options.research.ingestSignal(parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const researchSendMatch = RESEARCH_PITCH_SEND_TO_PLANNING_RE.exec(pathname)
+    if (researchSendMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.research) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const pitchId = decodePathParam(researchSendMatch[1], 'pitchId')
+        const body = await readOptionalJsonBody(req)
+        const parsed = validateSendToPlanningRequest(body)
+        sendJson(res, 200, options.research.sendToPlanning(pitchId, parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
     sendJson(res, 404, { error: 'not_found' })
   }
 
@@ -1240,6 +1572,22 @@ async function main(): Promise<void> {
     registryStore,
     inboxStore: memoryInboxStore,
   })
+  const deliveryStore = createDeliveryStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
+  const delivery = createDeliveryService({
+    store: deliveryStore,
+    registryStore,
+  })
+  const researchStore = createResearchStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
+  const research = createResearchService({
+    store: researchStore,
+    registryStore,
+  })
 
   const sessionManager = createSessionManager({
     bootstrapSecret,
@@ -1255,6 +1603,8 @@ async function main(): Promise<void> {
     memoryService,
     inboxService,
     rooms,
+    delivery,
+    research,
     host: bindHost,
     port,
     allowedOrigins: buildDefaultAllowedOrigins(port, devPort),

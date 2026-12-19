@@ -37,6 +37,8 @@ import { Runs } from './runs/Runs.tsx'
 import { Memory } from './memory/Memory.tsx'
 import { Inbox } from './inbox/Inbox.tsx'
 import { Rooms } from './rooms/Rooms.tsx'
+import { Delivery } from './delivery/Delivery.tsx'
+import { Research } from './research/Research.tsx'
 import {
   sample,
   stages,
@@ -141,7 +143,7 @@ function assignments(a: Agent, work: Work[]) {
 }
 function App() {
   const [panel, showPanel] = useState<
-    'registry' | 'runs' | 'memory' | 'inbox' | 'rooms' | null
+    'registry' | 'runs' | 'memory' | 'inbox' | 'rooms' | 'delivery' | 'research' | null
   >(null)
   const [mode, setMode] = useState<Mode>('simulation')
   const sourceInput = useRef<HTMLSelectElement>(null)
@@ -200,6 +202,8 @@ function App() {
   if (panel === 'memory') return <Memory back={() => showPanel(null)} />
   if (panel === 'inbox') return <Inbox back={() => showPanel(null)} />
   if (panel === 'rooms') return <Rooms back={() => showPanel(null)} />
+  if (panel === 'delivery') return <Delivery back={() => showPanel(null)} />
+  if (panel === 'research') return <Research back={() => showPanel(null)} />
   const panelEntries = (
     <div className="panel-entries">
       <button
@@ -219,6 +223,12 @@ function App() {
       </button>
       <button className="btn" onClick={() => showPanel('rooms')}>
         Rooms
+      </button>
+      <button className="btn" onClick={() => showPanel('delivery')}>
+        Delivery
+      </button>
+      <button className="btn" onClick={() => showPanel('research')}>
+        Research
       </button>
     </div>
   )

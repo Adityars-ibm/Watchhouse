@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  deliveryFixture,
+  ineligibleVotesFixture,
+  multiPrArchiveFixture,
+  specNotApprovedFixture,
+  staleRevisionFixture,
+} from '../contracts/delivery-fixtures.ts'
+import {
+  createDeliveryClient,
+  DeliveryApiError,
+} from '../src/delivery/client.ts'
+import {
+  DELIVERY_FIXTURES,
+  loadDeliveryFixture,
+} from '../src/delivery/preview.ts'
+import {
+  countFreshEligibleApprovals,
+  filterDeliveryTraces,
+  ineligibleVerdictFlags,
+  isVerdictStale,
+  traceTimelineSteps,
+  validateDeliverySnapshot,
+  verdictMismatchFields,
+} from '../src/delivery/validation.ts'
+
+function clone(value) {
+  return structuredClone(value)
+}
+
+test('all 5 delivery fixtures validate as schemaVersion 1 fixture snapshots', () => {
+  const names = Object.keys(DELIVERY_FIXTURES)
+  assert.equal(names.length, 5)
+  for (const name of names) {
+    const snap = loadDeliveryFixture(name)
+    assert.equal(snap.schemaVersion, 1)
+    assert.equal(snap.source, 'fixture')
+    assert.equal(validateDeliverySnapshot(snap, 'fixture'), true)
+    assert.equal(validateDeliverySnapshot(snap, 'live'), false)
+  }
+})
+
+test('rejects wrong schemaVersion, source mismatch, and extra keys', () => {
+  const badVersion = clone(deliveryFixture())
+  badVersion.schemaVersion = 2
+  assert.equal(validateDeliverySnapshot(badVersion, 'fixture'), false)
+
+  const extraKey = clone(deliveryFixture())
+  extraKey.extraField = true
+  assert.equal(validateDeliverySnapshot(extraKey, 'fixture'), false)
+
+  const liveSource = { ...clone(deliveryFixture()), source: 'live' }
+  assert.equal(validateDeliverySnapshot(liveSource, 'fixture'), false)
+  assert.equal(validateDeliverySnapshot(liveSource, 'live'), true)
+})
+
+test('enforces eligible === false for shadow, contributor/alias, and non-independent votes', () => {
+  const snap = ineligibleVotesFixture()
+  assert.equal(validateDeliverySnapshot(snap, 'fixture'), true)
+  const cand = snap.candidates[0]
+  assert.equal(countFreshEligibleApprovals(cand), 0)
+  assert.deepEqual(ineligibleVerdictFlags(cand, cand.verdicts[0]), [
+    'Contributor / alias',
+    'Non-independent',
+  ])
+  assert.deepEqual(ineligibleVerdictFlags(cand, cand.verdicts[1]), [
+    'Shadow reviewer',
+  ])
+
+  const badContributor = clone(snap)
+  badContributor.candidates[0].verdicts[0].eligible = true
+  assert.equal(validateDeliverySnapshot(badContributor, 'fixture'), false)
+
+  const badShadow = clone(snap)
+  badShadow.candidates[0].verdicts[1].eligible = true
+  assert.equal(validateDeliverySnapshot(badShadow, 'fixture'), false)
+
+  const badNonIndependent = clone(deliveryFixture())
+  badNonIndependent.candidates[0].verdicts[0].isIndependent = false
+  badNonIndependent.candidates[0].verdicts[0].eligible = true
+  assert.equal(validateDeliverySnapshot(badNonIndependent, 'fixture'), false)
+})
+
+test('rejects stale revision approvals and reports mismatched revision fields', () => {
+  const stale = staleRevisionFixture()
+  assert.equal(validateDeliverySnapshot(stale, 'fixture'), true)
+  const cand = stale.candidates[0]
+  assert.equal(isVerdictStale(cand, cand.verdicts[0]), true)
+  assert.deepEqual(verdictMismatchFields(cand, cand.verdicts[0]), ['headSha'])
+  assert.equal(countFreshEligibleApprovals(cand), 0)
+
+  const badQueued = clone(stale)
+  badQueued.candidates[0].mergeQueueStatus = 'queued'
+  assert.equal(validateDeliverySnapshot(badQueued, 'fixture'), false)
+
+  const badPassed = clone(stale)
+  badPassed.candidates[0].peerReviewCheck = 'passed'
+  assert.equal(validateDeliverySnapshot(badPassed, 'fixture'), false)
+
+  const badCount = clone(stale)
+  badCount.candidates[0].eligibleApprovalCount = 2
+  assert.equal(validateDeliverySnapshot(badCount, 'fixture'), false)
+
+  const badSpecDigest = clone(deliveryFixture())
+  badSpecDigest.candidates[0].specDigest = 'sha256:spec-v2'
+  assert.equal(validateDeliverySnapshot(badSpecDigest, 'fixture'), false)
+})
+
+test('enforces spec-first gate, security veto, and multi-PR open parent issue invariants', () => {
+  const specBlocked = specNotApprovedFixture()
+  assert.equal(validateDeliverySnapshot(specBlocked, 'fixture'), true)
+  const specSteps = traceTimelineSteps(
+    specBlocked.traces[0],
+    specBlocked.candidates,
+  )
+  assert.equal(specSteps.find((s) => s.id === 'spec-pr')?.state, 'blocked')
+
+  const badImplBeforeSpec = clone(deliveryFixture())
+  badImplBeforeSpec.traces[0].specApproved = false
+  badImplBeforeSpec.traces[0].approvedSpecDigest = null
+  assert.equal(validateDeliverySnapshot(badImplBeforeSpec, 'fixture'), false)
+
+  const badVeto = clone(deliveryFixture())
+  badVeto.candidates[0].hasSecurityVeto = true
+  assert.equal(validateDeliverySnapshot(badVeto, 'fixture'), false)
+
+  const multi = multiPrArchiveFixture()
+  assert.equal(validateDeliverySnapshot(multi, 'fixture'), true)
+  assert.equal(multi.traces[0].parentIssueOpen, true)
+  assert.equal(multi.traces[0].archivedOnce, false)
+
+  const badPrematureArchive = clone(multi)
+  badPrematureArchive.traces[0].archivedOnce = true
+  badPrematureArchive.traces[0].archiveCommitSha = 'arch-123'
+  badPrematureArchive.traces[0].parentIssueOpen = false
+  assert.equal(validateDeliverySnapshot(badPrematureArchive, 'fixture'), false)
+})
+
+test('rejects non-fast-path candidate with requiredApprovals === 1', () => {
+  const bad = clone(deliveryFixture())
+  bad.candidates[0].requiredApprovals = 1
+  assert.equal(validateDeliverySnapshot(bad, 'fixture'), false)
+})
+
+test('filterDeliveryTraces filters by projectId', () => {
+  const snap = deliveryFixture()
+  assert.equal(filterDeliveryTraces(snap, '').length, 1)
+  assert.equal(filterDeliveryTraces(snap, 'atlas').length, 1)
+  assert.equal(filterDeliveryTraces(snap, 'beacon').length, 0)
+})
+
+test('delivery client uses same-origin no-store policy and rejects 401 and fixture leaks', async () => {
+  const calls = []
+  const liveSnap = { ...clone(deliveryFixture()), source: 'live' }
+  const client = createDeliveryClient(async (url, init) => {
+    calls.push({ url, init })
+    return new Response(JSON.stringify(liveSnap), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  })
+
+  const snap = await client.load(new AbortController().signal, 'atlas')
+  assert.equal(snap.source, 'live')
+  assert.equal(calls[0].url, '/api/v1/delivery?projectId=atlas')
+  assert.equal(calls[0].init.credentials, 'same-origin')
+  assert.equal(calls[0].init.cache, 'no-store')
+  assert.equal(calls[0].init.redirect, 'error')
+
+  const unauth = createDeliveryClient(
+    async () => new Response('Unauthorized', { status: 401 }),
+  )
+  await assert.rejects(
+    () => unauth.load(new AbortController().signal),
+    (err) =>
+      err instanceof DeliveryApiError &&
+      err.status === 401 &&
+      err.message === 'Owner session required.',
+  )
+
+  const fixtureLeak = createDeliveryClient(
+    async () => new Response(JSON.stringify(deliveryFixture()), { status: 200 }),
+  )
+  await assert.rejects(
+    () => fixtureLeak.load(new AbortController().signal),
+    (err) => err instanceof DeliveryApiError && err.status === 200,
+  )
+})
+
+test('delivery client hits documented mutation routes', async () => {
+  const calls = []
+  const client = createDeliveryClient(async (url, init) => {
+    calls.push({ url, method: init.method, headers: init.headers })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  })
+  const signal = new AbortController().signal
+  await client.session('s3cr3t', signal)
+  await client.createTrace({ changeId: 'chg-1' }, signal)
+  await client.registerPr({ prId: 'pr-1' }, signal)
+  await client.recordVerdict('pr/1', { verdict: 'approve' }, signal)
+  await client.queueMerge('pr-1', { headSha: 'abc' }, signal)
+  await client.archiveTrace('chg/1', {}, signal)
+  await client.rollbackTrace('chg-1', { reason: 'err' }, signal)
+
+  assert.equal(calls[0].url, '/api/v1/auth/session')
+  assert.equal(calls[0].headers.Authorization, 'Bearer s3cr3t')
+  assert.equal(calls[1].url, '/api/v1/delivery/traces')
+  assert.equal(calls[2].url, '/api/v1/delivery/prs')
+  assert.equal(calls[3].url, '/api/v1/delivery/prs/pr%2F1/verdicts')
+  assert.equal(calls[4].url, '/api/v1/delivery/prs/pr-1/queue-merge')
+  assert.equal(calls[5].url, '/api/v1/delivery/traces/chg%2F1/archive')
+  assert.equal(calls[6].url, '/api/v1/delivery/traces/chg-1/rollback')
+})

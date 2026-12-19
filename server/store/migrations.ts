@@ -471,6 +471,195 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 5,
+    name: '005_delivery_and_research',
+    sql: `
+      CREATE TABLE IF NOT EXISTS delivery_traces (
+        change_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        decision_id TEXT NOT NULL,
+        parent_issue_id TEXT NOT NULL UNIQUE,
+        parent_issue_open INTEGER NOT NULL DEFAULT 1 CHECK (parent_issue_open IN (0, 1)),
+        stage TEXT NOT NULL CHECK (stage IN ('spec_pr', 'implementation_pr', 'merge_queue', 'archived', 'rolled_back')),
+        risk_tier TEXT NOT NULL CHECK (risk_tier IN ('low', 'medium', 'high')),
+        autonomy_level INTEGER NOT NULL CHECK (autonomy_level BETWEEN 0 AND 4),
+        spec_approved INTEGER NOT NULL DEFAULT 0 CHECK (spec_approved IN (0, 1)),
+        approved_spec_digest TEXT,
+        pr_ids_json TEXT NOT NULL,
+        implementation_prs_merged INTEGER NOT NULL DEFAULT 0 CHECK (implementation_prs_merged >= 0),
+        implementation_prs_total INTEGER NOT NULL DEFAULT 0 CHECK (implementation_prs_total >= 0),
+        archive_commit_sha TEXT,
+        archived_once INTEGER NOT NULL DEFAULT 0 CHECK (archived_once IN (0, 1)),
+        release_receipt_id TEXT,
+        rollback_receipt_id TEXT,
+        shadow_comparison_mode INTEGER NOT NULL DEFAULT 0 CHECK (shadow_comparison_mode IN (0, 1)),
+        spec_drift_detected INTEGER NOT NULL DEFAULT 0 CHECK (spec_drift_detected IN (0, 1)),
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_delivery_traces_project
+        ON delivery_traces (project_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS delivery_prs (
+        pr_id TEXT PRIMARY KEY,
+        change_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('spec', 'implementation', 'fast_path')),
+        title TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        base_sha TEXT NOT NULL,
+        spec_digest TEXT NOT NULL,
+        policy_version TEXT NOT NULL,
+        ci_passed INTEGER NOT NULL DEFAULT 0 CHECK (ci_passed IN (0, 1)),
+        peer_review_check TEXT NOT NULL CHECK (peer_review_check IN ('pending', 'passed', 'failed')),
+        required_approvals INTEGER NOT NULL CHECK (required_approvals IN (1, 2)),
+        eligible_approval_count INTEGER NOT NULL DEFAULT 0,
+        unresolved_blockers_json TEXT NOT NULL,
+        has_security_veto INTEGER NOT NULL DEFAULT 0 CHECK (has_security_veto IN (0, 1)),
+        owner_decision_satisfied INTEGER NOT NULL DEFAULT 0 CHECK (owner_decision_satisfied IN (0, 1)),
+        merge_queue_status TEXT NOT NULL CHECK (merge_queue_status IN ('not_queued', 'blocked', 'queued', 'merged', 'rejected')),
+        stale_reason TEXT,
+        merged_commit_sha TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_delivery_prs_change
+        ON delivery_prs (change_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS delivery_verdicts (
+        verdict_id TEXT PRIMARY KEY,
+        pr_id TEXT NOT NULL,
+        reviewer_id TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('qa', 'backend', 'ui', 'security', 'architect', 'manager', 'research')),
+        is_independent INTEGER NOT NULL CHECK (is_independent IN (0, 1)),
+        is_shadow INTEGER NOT NULL CHECK (is_shadow IN (0, 1)),
+        is_contributor_or_alias INTEGER NOT NULL CHECK (is_contributor_or_alias IN (0, 1)),
+        verdict TEXT NOT NULL CHECK (verdict IN ('approve', 'request_changes', 'veto')),
+        head_sha TEXT NOT NULL,
+        base_sha TEXT NOT NULL,
+        spec_digest TEXT NOT NULL,
+        policy_version TEXT NOT NULL,
+        scope_checked TEXT NOT NULL,
+        omissions_json TEXT NOT NULL,
+        eligible INTEGER NOT NULL CHECK (eligible IN (0, 1)),
+        ineligibility_reason TEXT,
+        recorded_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_delivery_verdicts_pr
+        ON delivery_verdicts (pr_id, recorded_at ASC);
+
+      CREATE TABLE IF NOT EXISTS delivery_receipts (
+        receipt_id TEXT PRIMARY KEY,
+        change_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('shadow_verdict', 'queued_merge', 'merged', 'archived', 'rolled_back')),
+        candidate_sha TEXT NOT NULL,
+        spec_digest TEXT NOT NULL,
+        actor TEXT NOT NULL CHECK (actor IN ('merge_service', 'owner')),
+        summary TEXT NOT NULL,
+        recorded_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_delivery_receipts_change
+        ON delivery_receipts (change_id, recorded_at DESC);
+
+      CREATE TABLE IF NOT EXISTS delivery_idempotency (
+        idempotency_key TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS research_feeds (
+        feed_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK (source_kind IN ('rss', 'repo_releases', 'metrics', 'manual')),
+        schedule_owner TEXT NOT NULL,
+        autonomy_required INTEGER NOT NULL CHECK (autonomy_required IN (1, 4)),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        last_content_hash TEXT,
+        last_checked_at TEXT,
+        quiet_no_change INTEGER NOT NULL DEFAULT 0 CHECK (quiet_no_change IN (0, 1)),
+        runs_submitted INTEGER NOT NULL DEFAULT 0 CHECK (runs_submitted >= 0)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_research_feeds_project
+        ON research_feeds (project_id);
+
+      CREATE TABLE IF NOT EXISTS research_pitches (
+        pitch_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        normalized_signal_key TEXT NOT NULL,
+        reach REAL NOT NULL,
+        impact REAL NOT NULL,
+        confidence REAL NOT NULL,
+        effort REAL NOT NULL CHECK (effort > 0),
+        score REAL NOT NULL,
+        unblocks_existing_work INTEGER NOT NULL DEFAULT 0 CHECK (unblocks_existing_work IN (0, 1)),
+        assumptions_json TEXT NOT NULL,
+        counterevidence_json TEXT NOT NULL,
+        reversible_experiment TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('shortlisted', 'backlog_overflow', 'sent_to_planning', 'declined', 'reconsideration')),
+        linked_decision_id TEXT,
+        corroborating_sources_json TEXT NOT NULL,
+        untrusted_external INTEGER NOT NULL DEFAULT 1 CHECK (untrusted_external = 1),
+        direct_implementation_blocked INTEGER NOT NULL DEFAULT 1 CHECK (direct_implementation_blocked = 1),
+        week_key TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (project_id, normalized_signal_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_research_pitches_project_status
+        ON research_pitches (project_id, status, week_key);
+
+      CREATE TABLE IF NOT EXISTS research_budgets (
+        project_id TEXT NOT NULL,
+        week_key TEXT NOT NULL,
+        open_cap INTEGER NOT NULL DEFAULT 3 CHECK (open_cap >= 0),
+        weekly_cap INTEGER NOT NULL DEFAULT 3 CHECK (weekly_cap >= 0),
+        spend_usd REAL NOT NULL DEFAULT 0 CHECK (spend_usd >= 0),
+        spend_cap_usd REAL NOT NULL DEFAULT 10 CHECK (spend_cap_usd >= 0),
+        tokens_used INTEGER NOT NULL DEFAULT 0 CHECK (tokens_used >= 0),
+        token_cap INTEGER NOT NULL DEFAULT 250000 CHECK (token_cap >= 0),
+        agent_spend_usd REAL NOT NULL DEFAULT 0 CHECK (agent_spend_usd >= 0),
+        agent_spend_cap_usd REAL NOT NULL DEFAULT 10 CHECK (agent_spend_cap_usd >= 0),
+        agent_tokens_used INTEGER NOT NULL DEFAULT 0 CHECK (agent_tokens_used >= 0),
+        agent_token_cap INTEGER NOT NULL DEFAULT 250000 CHECK (agent_token_cap >= 0),
+        PRIMARY KEY (project_id, week_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS research_scorecards (
+        agent_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        evaluated_examples INTEGER NOT NULL DEFAULT 0 CHECK (evaluated_examples >= 0),
+        useful_findings INTEGER NOT NULL DEFAULT 0 CHECK (useful_findings >= 0),
+        missed_defects INTEGER NOT NULL DEFAULT 0 CHECK (missed_defects >= 0),
+        false_positives INTEGER NOT NULL DEFAULT 0 CHECK (false_positives >= 0),
+        cost_per_finding_usd REAL NOT NULL DEFAULT 0 CHECK (cost_per_finding_usd >= 0),
+        advisory_only INTEGER NOT NULL DEFAULT 1 CHECK (advisory_only = 1 AND auto_promotion_allowed = 0),
+        auto_promotion_allowed INTEGER NOT NULL DEFAULT 0 CHECK (auto_promotion_allowed = 0),
+        PRIMARY KEY (agent_id, project_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_research_scorecards_project
+        ON research_scorecards (project_id);
+
+      CREATE TABLE IF NOT EXISTS research_idempotency (
+        idempotency_key TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync, clock: () => number = Date.now): void {
