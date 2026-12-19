@@ -370,6 +370,107 @@ const MIGRATIONS: Migration[] = [
         WHERE resume_dispatched = 1;
     `,
   },
+  {
+    version: 4,
+    name: '004_design_rooms',
+    sql: `
+      CREATE TABLE IF NOT EXISTS design_rooms (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        work_ref TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('planning', 'architecture', 'demo', 'retrospective')),
+        title TEXT NOT NULL,
+        question TEXT NOT NULL,
+        presenter_id TEXT NOT NULL,
+        presenter_evidence_json TEXT NOT NULL,
+        required_roles_json TEXT NOT NULL,
+        challenger_id TEXT NOT NULL,
+        deadline_at TEXT NOT NULL,
+        outcome_rule TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('blind_round_1', 'revealed_round_1', 'rebuttal_round_2', 'decided', 'deadlocked_escalated')),
+        round INTEGER NOT NULL CHECK (round IN (1, 2)),
+        escalated_inbox_request_id TEXT,
+        implementation_paused_for_spec INTEGER NOT NULL DEFAULT 0,
+        spec_amendment_requested INTEGER NOT NULL DEFAULT 0,
+        requires_re_demo INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_design_rooms_project
+        ON design_rooms (project_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS room_positions (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        round INTEGER NOT NULL CHECK (round IN (1, 2)),
+        participant_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        is_challenger INTEGER NOT NULL DEFAULT 0,
+        stance TEXT NOT NULL CHECK (stance IN ('accept', 'revise', 'defer', 'decline', 'veto')),
+        severity TEXT NOT NULL CHECK (severity IN ('info', 'concern', 'blocker')),
+        summary TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        proposed_action TEXT,
+        submitted_at TEXT NOT NULL,
+        UNIQUE (room_id, round, participant_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_room_positions_room_round
+        ON room_positions (room_id, round, submitted_at ASC);
+
+      CREATE TABLE IF NOT EXISTS room_demo_feedback (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        author_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('blocker', 'task', 'follow_up', 'declined', 'scope_change')),
+        summary TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        reopens_spec_gate INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_room_demo_feedback_room
+        ON room_demo_feedback (room_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS room_decisions (
+        decision_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL UNIQUE,
+        outcome TEXT NOT NULL CHECK (outcome IN ('accept', 'revise', 'defer', 'decline')),
+        rationale TEXT NOT NULL,
+        dissent_json TEXT NOT NULL,
+        revisit_trigger TEXT,
+        decided_by TEXT NOT NULL,
+        decided_at TEXT NOT NULL,
+        action_items_json TEXT NOT NULL,
+        pr_vote_authority INTEGER NOT NULL DEFAULT 0 CHECK (pr_vote_authority = 0)
+      );
+
+      CREATE TABLE IF NOT EXISTS room_issue_intents (
+        intent_id TEXT PRIMARY KEY,
+        decision_id TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status = 'queued_for_08'),
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_room_issue_intents_project
+        ON room_issue_intents (project_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS room_idempotency_keys (
+        idempotency_key TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync, clock: () => number = Date.now): void {

@@ -45,6 +45,19 @@ import {
   validatePromoteReviewerRequest,
   validateRetireRequest,
 } from './registry/validation.ts'
+import { createRoomsService, type RoomsService } from './rooms/service.ts'
+import {
+  RoomsConflictError,
+  RoomsForbiddenError,
+  RoomsNotFoundError,
+  RoomsPolicyError,
+  RoomsRequestError,
+  validateCreateRoomRequest,
+  validateRecordDecisionRequest,
+  validateRevealRoundRequest,
+  validateSubmitDemoFeedbackRequest,
+  validateSubmitPositionRequest,
+} from './rooms/validation.ts'
 import { createDisabledRunProvider } from './runs/provider.ts'
 import {
   createRunSupervisor,
@@ -63,6 +76,7 @@ import {
   validateRunCommandRequest,
 } from './runs/validation.ts'
 import { createMemoryInboxStore } from './store/memory-inbox-store.ts'
+import { createRoomsStore } from './store/rooms-store.ts'
 import { createRunControlStore } from './store/run-control-store.ts'
 import { openRegistryStore } from './store/sqlite-store.ts'
 
@@ -74,6 +88,7 @@ export type OfficeServerOptions = {
   mcpHandoff?: McpHandoffService
   memoryService?: MemoryService
   inboxService?: OwnerInboxService
+  rooms?: RoomsService
   host?: string
   port?: number
   allowedOrigins?: ReadonlySet<string>
@@ -117,6 +132,10 @@ const MCP_BINDING_HANDOFF_RE = /^\/api\/v1\/mcp\/bindings\/([^/]+)\/handoff$/
 const MEMORY_PROMOTE_RE = /^\/api\/v1\/memory\/([^/]+)\/promote$/
 const INBOX_REPLY_RE = /^\/api\/v1\/inbox\/([^/]+)\/reply$/
 const INBOX_VERIFY_RE = /^\/api\/v1\/inbox\/([^/]+)\/verify$/
+const ROOMS_POSITIONS_RE = /^\/api\/v1\/rooms\/([^/]+)\/positions$/
+const ROOMS_REVEAL_RE = /^\/api\/v1\/rooms\/([^/]+)\/reveal$/
+const ROOMS_DECISION_RE = /^\/api\/v1\/rooms\/([^/]+)\/decision$/
+const ROOMS_DEMO_FEEDBACK_RE = /^\/api\/v1\/rooms\/([^/]+)\/demo-feedback$/
 
 function getSearchParams(req: IncomingMessage): URLSearchParams {
   return new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
@@ -163,6 +182,47 @@ function readJsonBody(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Pro
       if (done) return
       done = true
       reject(new RegistryRequestError('Failed to read request body'))
+    })
+  })
+}
+
+function readOptionalJsonBody(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    let done = false
+
+    req.on('data', (chunk: Buffer) => {
+      if (done) return
+      totalBytes += chunk.length
+      if (totalBytes > maxBytes) {
+        done = true
+        reject(new PayloadTooLargeError('Request payload exceeds maximum allowed size'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+
+    req.on('end', () => {
+      if (done) return
+      done = true
+      const raw = Buffer.concat(chunks).toString('utf8')
+      if (raw.trim().length === 0) {
+        resolve(undefined)
+        return
+      }
+      try {
+        resolve(JSON.parse(raw))
+      } catch {
+        reject(new RoomsRequestError('Request body must be valid JSON'))
+      }
+    })
+
+    req.on('error', () => {
+      if (done) return
+      done = true
+      reject(new RoomsRequestError('Failed to read request body'))
     })
   })
 }
@@ -240,25 +300,42 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
   if (
     err instanceof MemoryRequestError ||
     err instanceof InboxRequestError ||
+    err instanceof RoomsRequestError ||
     err instanceof RegistryRequestError ||
     err instanceof RunControlRequestError
   ) {
     sendJson(res, 400, { error: 'invalid_request' })
     return
   }
-  if (err instanceof MemoryForbiddenError || err instanceof InboxForbiddenError) {
+  if (
+    err instanceof MemoryForbiddenError ||
+    err instanceof InboxForbiddenError ||
+    err instanceof RoomsForbiddenError
+  ) {
     sendJson(res, 403, { error: 'forbidden' })
     return
   }
-  if (err instanceof MemoryNotFoundError || err instanceof InboxNotFoundError) {
+  if (
+    err instanceof MemoryNotFoundError ||
+    err instanceof InboxNotFoundError ||
+    err instanceof RoomsNotFoundError
+  ) {
     sendJson(res, 404, { error: 'not_found' })
     return
   }
-  if (err instanceof MemoryConflictError || err instanceof InboxConflictError) {
+  if (
+    err instanceof MemoryConflictError ||
+    err instanceof InboxConflictError ||
+    err instanceof RoomsConflictError
+  ) {
     sendJson(res, 409, { error: 'conflict' })
     return
   }
-  if (err instanceof MemoryPolicyError || err instanceof InboxPolicyError) {
+  if (
+    err instanceof MemoryPolicyError ||
+    err instanceof InboxPolicyError ||
+    err instanceof RoomsPolicyError
+  ) {
     sendJson(res, 422, { error: 'policy_violation' })
     return
   }
@@ -849,6 +926,146 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (pathname === '/api/v1/rooms') {
+      if (method !== 'GET' && method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.rooms) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        if (method === 'GET') {
+          const params = getSearchParams(req)
+          sendJson(
+            res,
+            200,
+            options.rooms.getSnapshot({
+              projectId: params.get('projectId'),
+              ownerId: session.ownerId,
+            }),
+          )
+        } else {
+          const body = await readJsonBody(req)
+          const parsed = validateCreateRoomRequest(body)
+          sendJson(res, 200, options.rooms.createRoom(parsed, session.ownerId))
+        }
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const roomsPositionsMatch = ROOMS_POSITIONS_RE.exec(pathname)
+    if (roomsPositionsMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.rooms) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const roomId = decodePathParam(roomsPositionsMatch[1], 'roomId')
+        const body = await readJsonBody(req)
+        const parsed = validateSubmitPositionRequest(body)
+        sendJson(res, 200, options.rooms.submitPosition(roomId, parsed, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const roomsRevealMatch = ROOMS_REVEAL_RE.exec(pathname)
+    if (roomsRevealMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.rooms) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const roomId = decodePathParam(roomsRevealMatch[1], 'roomId')
+        const body = await readOptionalJsonBody(req)
+        const parsed = validateRevealRoundRequest(body)
+        sendJson(res, 200, options.rooms.revealRound(roomId, parsed, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const roomsDecisionMatch = ROOMS_DECISION_RE.exec(pathname)
+    if (roomsDecisionMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.rooms) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const roomId = decodePathParam(roomsDecisionMatch[1], 'roomId')
+        const body = await readJsonBody(req)
+        const parsed = validateRecordDecisionRequest(body)
+        sendJson(res, 200, options.rooms.recordDecision(roomId, parsed, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const roomsDemoFeedbackMatch = ROOMS_DEMO_FEEDBACK_RE.exec(pathname)
+    if (roomsDemoFeedbackMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.rooms) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const roomId = decodePathParam(roomsDemoFeedbackMatch[1], 'roomId')
+        const body = await readJsonBody(req)
+        const parsed = validateSubmitDemoFeedbackRequest(body)
+        sendJson(res, 200, options.rooms.submitDemoFeedback(roomId, parsed, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
     sendJson(res, 404, { error: 'not_found' })
   }
 
@@ -1014,6 +1231,15 @@ async function main(): Promise<void> {
     runStore,
     store: memoryInboxStore,
   })
+  const roomsStore = createRoomsStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
+  const rooms = createRoomsService({
+    store: roomsStore,
+    registryStore,
+    inboxStore: memoryInboxStore,
+  })
 
   const sessionManager = createSessionManager({
     bootstrapSecret,
@@ -1028,6 +1254,7 @@ async function main(): Promise<void> {
     mcpHandoff,
     memoryService,
     inboxService,
+    rooms,
     host: bindHost,
     port,
     allowedOrigins: buildDefaultAllowedOrigins(port, devPort),
