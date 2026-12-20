@@ -22,6 +22,8 @@ type PanelName =
   | null
 
 function App() {
+  const [projectId, setProjectId] = useState('')
+  const [roomId, setRoomId] = useState('')
   const [panel, showPanel] = useState<PanelName>(null)
   const [mode, setMode] = useState<Mode>('live')
   const sourceInput = useRef<HTMLSelectElement>(null)
@@ -53,6 +55,7 @@ function App() {
   if (panel === 'memory')
     return (
       <Memory
+        initialProject={live ? projectId : undefined}
         back={() => showPanel(null)}
         live={live}
         onLiveChange={onLiveChange}
@@ -69,6 +72,7 @@ function App() {
   if (panel === 'rooms')
     return (
       <Rooms
+        initialRoom={live ? roomId : undefined}
         back={() => showPanel(null)}
         live={live}
         onLiveChange={onLiveChange}
@@ -85,6 +89,10 @@ function App() {
   if (panel === 'research')
     return (
       <Research
+        openRoom={(id) => {
+          setRoomId(id)
+          showPanel('rooms')
+        }}
         back={() => showPanel(null)}
         live={live}
         onLiveChange={onLiveChange}
@@ -108,7 +116,13 @@ function App() {
       <button className="btn" onClick={() => showPanel('inbox')}>
         Needs You
       </button>
-      <button className="btn" onClick={() => showPanel('rooms')}>
+      <button
+        className="btn"
+        onClick={() => {
+          setRoomId('')
+          showPanel('rooms')
+        }}
+      >
         Rooms
       </button>
       <button className="btn" onClick={() => showPanel('delivery')}>
@@ -123,14 +137,16 @@ function App() {
   return (
     <Observer
       key={mode}
+      project={live ? projectId : undefined}
+      onProject={setProjectId}
+      visit={(panel, id) => {
+        setRoomId(id ?? '')
+        showPanel(panel)
+      }}
       mode={mode}
       source={
         <>
-          <SourceSwitcher
-            inputRef={sourceInput}
-            mode={mode}
-            change={setMode}
-          />
+          <SourceSwitcher inputRef={sourceInput} mode={mode} change={setMode} />
           {panelEntries}
         </>
       }

@@ -1,4 +1,8 @@
+import { createOnboarding, projectAccess, type Onboarding } from './onboarding/service.ts'
+import { githubReader, IntakeError } from './onboarding/github.ts'
+import { effectiveBindings } from './onboarding/bindings.ts'
 import { randomBytes } from 'node:crypto'
+import { completeTeamWork } from './onboarding/work.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { pathToFileURL } from 'node:url'
 import {
@@ -8,7 +12,7 @@ import {
   validateLoopbackRequest,
   type SessionManager,
 } from './auth.ts'
-import { loadBindingsConfigFromFile } from './dam/bindings-loader.ts'
+import { loadStartupBindings } from './dam/bindings-loader.ts'
 import { createDamCliAdapter, type DamAdapterLogEvent } from './dam/cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
 import { createGitHubDeliveryAdapter } from './delivery/github-adapter.ts'
@@ -115,6 +119,7 @@ import { createRunControlStore } from './store/run-control-store.ts'
 import { openRegistryStore } from './store/sqlite-store.ts'
 
 export type OfficeServerOptions = {
+  onboarding?: Onboarding
   poller: DamPoller
   sessionManager: SessionManager
   registry?: RegistryService
@@ -285,6 +290,10 @@ function decodeBindingId(raw: string): string {
 }
 
 function sendRegistryError(res: ServerResponse, err: unknown): void {
+  if (err instanceof IntakeError) {
+    sendJson(res, err.status, { error: err.message })
+    return
+  }
   if (err instanceof PayloadTooLargeError) {
     sendJson(res, 413, { error: 'payload_too_large' })
     return
@@ -457,6 +466,37 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       }
       const { cookie } = options.sessionManager.issueSessionCookie()
       sendJson(res, 200, { ok: true }, { 'Set-Cookie': cookie })
+      return
+    }
+
+    if (pathname.startsWith('/api/v1/onboarding/')) {
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'Owner session required.' })
+        return
+      }
+      const action = pathname.slice('/api/v1/onboarding/'.length)
+      if (!options.onboarding) {
+        sendJson(res, 503, { error: 'Setup unavailable.' })
+        return
+      }
+      if (method !== (action === 'portfolio' ? 'GET' : 'POST')) {
+        sendJson(res, 405, { error: 'Method not allowed.' })
+        return
+      }
+      try {
+        const body = method === 'POST' ? await readJsonBody(req) : null
+        const result = await options.onboarding.handle(
+          session.ownerId,
+          action,
+          body,
+          () => options.sessionManager.authenticateRequest(req)?.ownerId === session.ownerId,
+        )
+        sendJson(res, 200, result)
+      } catch (err) {
+        if (err instanceof RunControlPolicyError) sendJson(res,422,{error:err.message})
+        else sendRegistryError(res, err)
+      }
       return
     }
 
@@ -1488,16 +1528,11 @@ async function main(): Promise<void> {
   const port = parsePositiveInt(process.env.WATCHHOUSE_API_PORT, 8787, 1, 65535)
   const devPort = parsePositiveInt(process.env.WATCHHOUSE_DEV_PORT, 5173, 1, 65535)
   const damServer = process.env.DAM_SERVER?.trim() ?? ''
-  if (!damServer) {
-    console.error('Missing DAM_SERVER (set in .env or environment).')
-    process.exit(1)
-  }
+  const ownerId = process.env.WATCHHOUSE_OWNER_ID?.trim() || 'local-owner'
 
-  const bindingsFile =
-    process.env.WATCHHOUSE_BINDINGS_FILE?.trim() || 'bindings.local.json'
-  const bindingsResult = await loadBindingsConfigFromFile(bindingsFile)
+  const bindingsResult = await loadStartupBindings(process.env.WATCHHOUSE_BINDINGS_FILE)
   if (!bindingsResult.ok) {
-    console.error(`Invalid bindings config (${bindingsFile}): ${bindingsResult.errors.join('; ')}`)
+    console.error(`Invalid bindings config: ${bindingsResult.errors.join('; ')}`)
     process.exit(1)
   }
 
@@ -1528,12 +1563,13 @@ async function main(): Promise<void> {
   const bootstrapSecret = envSecret || randomBytes(24).toString('base64url')
 
   const adapter = createDamCliAdapter({
-    serverUrl: damServer,
+    serverUrl: damServer || 'https://disabled.invalid',
     defaultTimeoutMs: commandTimeoutMs,
     logger: logRedacted,
   })
 
   const poller = createDamPoller({
+    disabled: !damServer,
     adapter,
     bindings: bindingsResult.value.bindings,
     pollIntervalMs,
@@ -1545,25 +1581,70 @@ async function main(): Promise<void> {
   const registryStore = openRegistryStore({
     dbPath: process.env.WATCHHOUSE_DB_PATH?.trim() || 'watchhouse.local.sqlite',
   })
-  const registry = createRegistryService({
+  const isOwnerAuthorizedForProject = projectAccess(registryStore, ownerId)
+  const baseRegistry = createRegistryService({
     store: registryStore,
     getDiscoveredAgents: () => poller.getDiscoveredAgents(),
   })
+  const bindingToAgentId: Record<string, string> = Object.create(null)
+  const mappings = () =>
+    effectiveBindings(bindingsResult.value.bindings, baseRegistry.getSnapshot(), ownerId)
+  function refreshMappings(entries: ReturnType<typeof mappings>) {
+    for (const id of Object.keys(bindingToAgentId)) delete bindingToAgentId[id]
+    for (const b of entries) bindingToAgentId[b.bindingId] = b.damAgentId ?? b.bindingId
+    poller.replaceBindings?.(entries)
+  }
+  refreshMappings(mappings())
+  function updateMappings<T>(apply: () => T) {
+    const { result, entries } = registryStore.transaction(() => {
+      const result = apply()
+      return { result, entries: mappings() }
+    })
+    refreshMappings(entries)
+    return result
+  }
+  const registry: RegistryService = {
+    ...baseRegistry,
+    apply: (request, actor) =>
+      updateMappings(() => {
+        const before = baseRegistry.getSnapshot()
+        const result = baseRegistry.apply(request, actor)
+        const snap = baseRegistry.getSnapshot()
+        for (const b of snap.bindings) {
+          if (b.status !== 'active' || b.pinnedRevision !== result.revision || !result.applied)
+            continue
+          const previous = before.bindings.find((existing) => existing.bindingId === b.bindingId)
+          if (
+            ['qa', 'security'].includes(b.role) &&
+            b.reviewMode !== 'shadow' &&
+            (!previous ||
+              previous.role !== b.role ||
+              previous.reviewMode !== 'active' ||
+              previous.damAgentId !== b.damAgentId ||
+              previous.projectId !== b.projectId ||
+              previous.profileId !== b.profileId)
+          ) {
+            throw new RegistryPolicyError('New reviewers must start in shadow mode')
+          }
+          const agent = snap.discoveredAgents.find((a) => a.damAgentId === b.damAgentId)
+          if (!agent || agent.disabled || agent.overBudget)
+            throw new RegistryPolicyError('DAM agent is unavailable')
+        }
+        return result
+      }),
+    retireBinding: (id, request, actor) =>
+      updateMappings(() => baseRegistry.retireBinding(id, request, actor)),
+  }
   const runStore = createRunControlStore({
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
-  const runControlEnabled = process.env.WATCHHOUSE_ENABLE_RUN_CONTROL === '1'
-  const liveDamRunEnabled =
-    runControlEnabled && process.env.WATCHHOUSE_LIVE_DAM_RUN === '1'
+  const runControlEnabled = !!damServer && process.env.WATCHHOUSE_ENABLE_RUN_CONTROL === '1'
+  const liveDamRunEnabled = runControlEnabled && process.env.WATCHHOUSE_LIVE_DAM_RUN === '1'
   const sandboxAgents = (process.env.WATCHHOUSE_SANDBOX_AGENTS ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
-  const bindingToAgentId: Record<string, string> = {}
-  for (const b of bindingsResult.value.bindings) {
-    bindingToAgentId[b.bindingId] = b.bindingId
-  }
   const runProvider =
     liveDamRunEnabled && sandboxAgents.length > 0
       ? createDamRunProvider({
@@ -1574,10 +1655,18 @@ async function main(): Promise<void> {
         })
       : createDisabledRunProvider()
   const enforceBudgetLimits = process.env.WATCHHOUSE_ENFORCE_BUDGETS === '1'
+  const memoryInboxStore = createMemoryInboxStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
   const runSupervisor = createRunSupervisor({
+    isOwnerAuthorizedForProject,
     registryStore,
     runStore,
+    inboxStore: memoryInboxStore,
     provider: runProvider,
+    onTeamResult: (run, context, text) =>
+      completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
     capabilities: runControlEnabled
       ? fullRunControlCapabilities()
       : observerOnlyCapabilities(),
@@ -1588,11 +1677,8 @@ async function main(): Promise<void> {
     runStore,
     enabled: runControlEnabled,
   })
-  const memoryInboxStore = createMemoryInboxStore({
-    db: registryStore.db,
-    transaction: registryStore.transaction,
-  })
   const memoryService = createMemoryService({
+    isOwnerAuthorizedForProject,
     registryStore,
     store: memoryInboxStore,
   })
@@ -1606,9 +1692,11 @@ async function main(): Promise<void> {
     transaction: registryStore.transaction,
   })
   const rooms = createRoomsService({
+    isOwnerAuthorizedForProject,
     store: roomsStore,
     registryStore,
     inboxStore: memoryInboxStore,
+    memoryStore: memoryInboxStore,
   })
   const deliveryStore = createDeliveryStore({
     db: registryStore.db,
@@ -1631,7 +1719,7 @@ async function main(): Promise<void> {
 
   const sessionManager = createSessionManager({
     bootstrapSecret,
-    ownerId: process.env.WATCHHOUSE_OWNER_ID?.trim() || 'local-owner',
+    ownerId,
   })
 
   const mcpTokens = parseMcpTokensEnv(process.env.WATCHHOUSE_MCP_TOKENS)
@@ -1640,12 +1728,43 @@ async function main(): Promise<void> {
       ? createWatchhouseMcpHandler({
           handoffService: mcpHandoff,
           roomsService: rooms,
+          ownerId,
+          canSubmitPosition: (principal, role) => {
+            const b = registryStore.getBinding(principal.bindingId)
+            return (
+              !!b && b.status === 'active' && b.projectId === principal.projectId && b.role === role
+            )
+          },
           deliveryService: delivery,
           tokens: mcpTokens,
         })
       : undefined
 
+  const onboarding = createOnboarding({
+    ownerId,
+    store: registryStore,
+    registry: baseRegistry,
+    memory: memoryService,
+    observing: !!damServer,
+    reader: githubReader(
+      (process.env.WATCHHOUSE_IMPORT_REPOS ?? '').split(',').map((n) => n.trim()),
+      process.env.WATCHHOUSE_IMPORT_TOKEN?.trim() ?? '',
+    ),
+    research,
+    planning: {
+      rooms,
+      useReply: (binding, project) => !mcpTokens.some(t => t.bindingId === binding && t.projectId === project),
+      supervisor: runSupervisor,
+      enabled: liveDamRunEnabled && sandboxAgents.length > 0,
+      enforced: enforceBudgetLimits,
+      participant: (binding, project, agent) =>
+        sandboxAgents.includes(agent) && bindingToAgentId[binding] === agent
+          ? mcpTokens.find((t) => t.bindingId === binding && t.projectId === project)?.participantId ?? agent
+          : undefined,
+    },
+  })
   const officeServer = createOfficeServer({
+    onboarding,
     poller,
     sessionManager,
     registry,
@@ -1668,28 +1787,32 @@ async function main(): Promise<void> {
   let drainTimer: ReturnType<typeof setInterval> | undefined
   let reconcileTimer: ReturnType<typeof setInterval> | undefined
   if (runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0) {
-    try {
-      const recovered = runSupervisor.recoverOrphanedWork('live-supervisor')
-      if (recovered.length > 0) {
-        console.log(
+    const recoverOrphans = (): void => {
+      try {
+        const recovered = runSupervisor.recoverOrphanedWork('live-supervisor')
+        if (recovered.length > 0) {
+          console.log(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              level: 'info',
+              event: 'run_worker_recovered',
+              count: recovered.length,
+            }),
+          )
+        }
+      } catch (error) {
+        console.error(
           JSON.stringify({
             ts: new Date().toISOString(),
-            level: 'info',
-            event: 'run_worker_recovered',
-            count: recovered.length,
+            level: 'error',
+            event: 'run_worker_recover_error',
+            error: error instanceof Error ? error.message : 'unknown',
           }),
         )
       }
-    } catch (error) {
-      console.error(
-        JSON.stringify({
-          ts: new Date().toISOString(),
-          level: 'error',
-          event: 'run_worker_recover_error',
-          error: error instanceof Error ? error.message : 'unknown',
-        }),
-      )
     }
+
+    recoverOrphans()
 
     let draining = false
     const drainQueue = async (): Promise<void> => {
@@ -1728,7 +1851,8 @@ async function main(): Promise<void> {
       if (reconciling) return
       reconciling = true
       try {
-        const snapshot = runSupervisor.getSnapshot()
+        recoverOrphans()
+        const snapshot = runSupervisor.getSnapshot(ownerId)
         const targets = snapshot.runs.filter(
           (run) =>
             (run.state === 'running' ||
@@ -1739,11 +1863,15 @@ async function main(): Promise<void> {
         )
         for (const run of targets) {
           try {
-            await runSupervisor.executeRunCommand(run.runId, {
-              command: 'reconcile',
-              reason: 'Periodic live run reconciliation',
-              idempotencyKey: `auto-reconcile-${run.runId}-${Date.now()}`,
-            })
+            await runSupervisor.executeRunCommand(
+              run.runId,
+              {
+                command: 'reconcile',
+                reason: 'Periodic live run reconciliation',
+                idempotencyKey: `auto-reconcile-${run.runId}-${Date.now()}`,
+              },
+              ownerId,
+            )
           } catch (error) {
             console.error(
               JSON.stringify({

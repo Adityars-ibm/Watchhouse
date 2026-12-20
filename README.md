@@ -12,7 +12,7 @@ All nine OpenSpec packages (`01`–`09`, Milestones A–F) are implemented, veri
 
 | Milestone | Packages | What Works Today |
 | --- | --- | --- |
-| A · Observe | `01 add-dam-observer`, `02 add-live-office` | Live read-only DAM CLI observer (`agent list`, `approval list --status pending`, `session list`), background parallel poller, strict prompt redaction, `HttpOnly; SameSite=Strict` owner session auth, Simulation / Fixture / Live Office UI |
+| A · Observe | `01 add-dam-observer`, `02 add-live-office` | Live read-only DAM CLI observer (`agent list`, `approval list --status pending`, `session list`), background parallel poller, strict prompt redaction, `HttpOnly; SameSite=Strict` owner session auth, Fixture and Live Office UI |
 | B · Configure | `03 add-team-registry` | SQLite store (`node:sqlite`), 4-layer persona overlays (Role → Personality → Preset → Flavour), dry-run drift diff, privilege-escalation rejection, cross-project isolation, retired binding history, Registry editor UI |
 | C · Operate | `04 add-run-control`, `05 add-team-memory`, `06 add-owner-inbox` | Fenced leases, crash-after-submit reconciliation, hybrid dollar + token budgets, scoped MCP handoff service, 4-layer memory with 30-day private expiry & code-vs-spec drift, Needs You inbox with verified resume |
 | D · Collaborate | `07 add-design-rooms` | Blind round-1 positions, two-round deadlock → inbox escalation, deduplicated planning issue intents (`queued_for_08`), demo scope-change reopening of spec gate, zero PR vote authority |
@@ -27,14 +27,30 @@ All nine OpenSpec packages (`01`–`09`, Milestones A–F) are implemented, veri
 
 Requires Node `22.15+` and npm.
 
-### 1. Offline UI (Simulation & Fixture Preview for All 8 Panels)
+### 1. Add your first project
 
-```sh
-npm ci
-npm run dev -- --host 127.0.0.1
-```
+Install dependencies with `npm ci`. Start `npm run server:live` and `npm run dev -- --host 127.0.0.1` in separate terminals. Open the Vite URL and sign in with the owner secret. If you haven't configured `WATCHHOUSE_OWNER_SECRET`, the API prints a temporary secret once at startup. The owner session is required for project setup.
 
-Open the URL Vite prints. Every view (**Office**, **Registry**, **Runs**, **Memory**, **Inbox**, **Rooms**, **Delivery**, **Research**) defaults safely to offline simulation or fixture preview with zero credentials required.
+- **Start from an idea** saves a name and a first goal in Observe mode. No DAM server, GitHub connection or bindings file is required. A missing default bindings file means no file-based assignments. An explicitly configured missing or malformed file stops startup.
+- **Import from GitHub** requires a server-side `WATCHHOUSE_IMPORT_TOKEN` with read-only access to selected repositories and a comma-separated `WATCHHOUSE_IMPORT_REPOS` allowlist such as `example/atlas,example/docs`. Grant metadata and contents read access, plus optional issues read access. Restart the API after editing the server environment. Keep these settings separate from the delivery adapter and never put credentials in Vite variables.
+- **Authorize read-only scan** reads the default branch at a pinned revision. The scanner inspects paths, root package metadata, OpenSpec files and a sample of issue metadata. It never runs tests or executes repository code. Review assumptions, correct them or leave them open. Flag a conflict only when the linked specification is approved. Confirm **Add project** to save. Temporary previews expire after 15 minutes.
+- **Portfolio → Add project** starts another intake. Select an existing idea and choose **Connect repository** to attach code without changing its brief or team. **View report** opens project Memory with source links and review history.
+
+### Team and first planning meeting
+
+In **Meet your team**, create profiles or assign existing ones to separate discovered DAM agents with verifiable isolation. Review the desk preview, stage permissions and run a Registry plan before applying. You can skip team setup. **Observe** never dispatches agents.
+
+### Run a team from the browser
+
+The local server needs a signed-in DAM client, `DAM_SERVER`, `WATCHHOUSE_ENABLE_RUN_CONTROL=1`, `WATCHHOUSE_LIVE_DAM_RUN=1`, `WATCHHOUSE_ENFORCE_BUDGETS=1` and a comma-separated `WATCHHOUSE_SANDBOX_AGENTS` allowlist. This is server configuration. The owner does not need to issue terminal commands for each assignment. With no matching MCP principal, the server collects the final answer from the original DAM session. Existing project-scoped MCP participants continue to submit positions through MCP.
+
+1. In **Meet your team**, expand **Set up a team from discovered agents** on an unassigned Observe project. Choose a manager, a researcher and a builder. Add other specialists as needed. Verify each agent’s workspace and credential isolation, enter a non-secret evidence reference and stage the team. Review **Run plan** before **Apply**. The starter grants Develop access with two concurrent slots. Blank spend and token caps mean uncapped. Registry represents these as zero. Positive caps are enforced using reservations and provider usage.
+2. Choose **Research → New research pitch**. Record sources, assumptions, risks, experiment and scoring estimates. Save, review the planning team and start planning. Alternatively use **First meeting** on the project brief. Both routes queue two real runs. Opening an existing pending or accepted pitch resumes its room.
+3. In **Rooms**, reveal both responses and record your rationale. Only accepting a plan queues an issue request. A veto blocks acceptance. Check **Runs** for interrupted or unknown submissions before retrying.
+4. In the accepted room, choose an agent to **Draft spec**. Read the returned spec and choose **Approve spec for prototype**. Choose a builder and **Build prototype**. Download the proposed patch or request independent review from another agent and profile. The room retains each version and its source. Treat the patch as untrusted until inspected and tested.
+5. This workflow ends with a reviewed prototype. Local approval does not authorize a PR, issue creation, merge or deployment. The separate delivery gates still apply. No generated code runs on the Watchhouse host.
+
+See the [onboarding API contract](contracts/ONBOARDING-README.md) and [verification notes](docs/onboarding/README.md).
 
 ### 2. Live Read-Only Backend (Paired with DAM + Local SQLite)
 
@@ -117,18 +133,6 @@ All three real adapters are implemented behind safe opt-in env flags so default 
    Enable with `WATCHHOUSE_MCP_TOKENS='[{"token":"...","bindingId":"...","participantId":"...","projectId":"..."}]'`. Exposes `POST /api/v1/mcp/rpc` with timing-safe per-agent bearer scoping for `watchhouse_submit_handoff`, `watchhouse_submit_room_position`, and `watchhouse_submit_pr_verdict`.
 
 *(Optional)* Replace the default pass verifier in `server/index.ts` for `server/inbox/` with real read-only provider health checks (e.g., GitHub App token validity / DAM auth status) so **Needs You** verifies external dependencies live.
-
----
-
-## Try the Offline Simulation
-
-The **Office → Simulation** tab runs a scripted office entirely in this browser (`watchhouse:v1` in `localStorage`) with no real issues, PRs, agent runs, or tokens:
-
-1. Click **Pause** to stop automatic steps. Choose **New idea**, pick a project and a developer, then start research.
-2. Present the idea, create the issue, read the planning responses, open the spec PR, and run one peer review.
-3. Request changes, submit a revision (observing approval slots reset), run two peer reviews, and merge the spec.
-4. Present the prototype, record feedback, open the code PR, review it twice, and merge.
-5. Open **Agents → Add agent** to test multi-project assignments, or switch to **Registry**, **Runs**, **Memory**, **Inbox**, **Rooms**, **Delivery**, and **Research** to explore every package against deterministic fixtures.
 
 ---
 

@@ -203,8 +203,8 @@ export function Policies({
               </div>
               <h4>Effective limits</h4>
               <div className="rg-limits">
-                <b>${limits.maxSpendUsd}</b> ·{' '}
-                {limits.maxTokens.toLocaleString('en-US')} tokens ·{' '}
+                <b>{limits.maxSpendUsd ? '$'+limits.maxSpendUsd : 'No spend cap'}</b> ·{' '}
+                {limits.maxTokens ? limits.maxTokens.toLocaleString('en-US')+' tokens' : 'No token cap'} ·{' '}
                 {limits.maxConcurrentRuns} concurrent
               </div>
               <h4>Allowed actions</h4>

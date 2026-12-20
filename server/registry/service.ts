@@ -191,12 +191,17 @@ function sanitizeDiscoveredAgent(
   raw: DiscoveredDamAgent,
   activeDamToProject: Map<string, string>,
 ): DiscoveredDamAgent {
+  const state =
+    typeof raw.state === 'string' && raw.state.trim().length > 0
+      ? raw.state.trim()
+      : undefined
   return {
     damAgentId: String(raw.damAgentId),
     displayLabel: String(raw.displayLabel),
     alreadyBoundToProjectId: activeDamToProject.get(raw.damAgentId) ?? raw.alreadyBoundToProjectId ?? null,
     disabled: Boolean(raw.disabled),
     overBudget: Boolean(raw.overBudget),
+    ...(state !== undefined ? { state } : {}),
   }
 }
 
@@ -270,7 +275,7 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
           id: project.id,
           classification: missingCreds ? 'missing_access' : 'create',
           summary: missingCreds
-            ? `Project "${project.name}" has no credentialRefs configured.`
+            ? `Project "${project.name}" has no credentialRefs configured (optional for sandbox/local pilots).`
             : `Create project "${project.name}" (rev ${project.revision}).`,
           before: null,
           after: projectToDiffSummary(project),
@@ -285,7 +290,7 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
             kind: 'project',
             id: project.id,
             classification: 'missing_access',
-            summary: `Project "${project.name}" has no credentialRefs configured.`,
+            summary: `Project "${project.name}" has no credentialRefs configured (optional for sandbox/local pilots).`,
             before: projectToDiffSummary(before),
             after: projectToDiffSummary(project),
           })
@@ -307,7 +312,7 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
           classification: project.credentialRefs.length === 0 ? 'missing_access' : 'update',
           summary:
             project.credentialRefs.length === 0
-              ? `Project "${project.name}" updated without credentialRefs.`
+              ? `Project "${project.name}" updated without credentialRefs (optional for sandbox/local pilots).`
               : `Update project "${project.name}" (rev ${before.revision} -> ${project.revision}).`,
           before: projectToDiffSummary(before),
           after: projectToDiffSummary(project),
@@ -484,7 +489,15 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
     }
 
     const canApply = policyResult.violations.length === 0
-    const hasChanges = items.some((item) => item.classification !== 'unchanged')
+    const hasChanges = items.some(
+      (item) =>
+        item.classification !== 'unchanged' &&
+        !(
+          item.classification === 'missing_access' &&
+          item.kind === 'project' &&
+          stableStringify(item.before) === stableStringify(item.after)
+        ),
+    )
     const baseRevision = current.revision
     const targetRevision = hasChanges ? baseRevision + 1 : baseRevision
 

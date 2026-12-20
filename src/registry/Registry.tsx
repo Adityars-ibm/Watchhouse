@@ -387,8 +387,7 @@ function Workspace({
                     {p.id} · Revision {p.revision}
                   </small>
                   <small>
-                    Autonomy {p.autonomyLevel} · {title(p.riskTier)} risk · $
-                    {p.limits.maxSpendUsd} cap
+                    Autonomy {p.autonomyLevel} · {title(p.riskTier)} risk · {p.limits.maxSpendUsd ? '$'+p.limits.maxSpendUsd+' cap' : 'No spend cap'}
                   </small>
                 </span>
                 <ChevronRight />

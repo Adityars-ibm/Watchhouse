@@ -1,3 +1,4 @@
+import { NewPitch, PlanPitch } from '../onboarding/Workflow.tsx'
 import { useEffect, useRef, useState } from 'react'
 import {
   AlertOctagon,
@@ -96,8 +97,7 @@ function BudgetCard({
   projectName: string
 }) {
   const atCap = isBudgetAtCap(budget)
-  const openTone =
-    budget.openPitches >= budget.openCap ? 'danger' : 'default'
+  const openTone = budget.openPitches >= budget.openCap ? 'danger' : 'default'
   const weeklyTone =
     budget.weeklyPitches >= budget.weeklyCap ? 'danger' : 'default'
   const spendPct = usagePercent(budget.spendUsd, budget.spendCapUsd)
@@ -108,9 +108,7 @@ function BudgetCard({
     tokenPct >= 100 ? 'danger' : tokenPct >= 80 ? 'warn' : 'default'
 
   return (
-    <article
-      className={'research-budget-card' + (atCap ? ' at-cap' : '')}
-    >
+    <article className={'research-budget-card' + (atCap ? ' at-cap' : '')}>
       <div className="research-line spread">
         <div className="research-line">
           <span className="research-chip">{projectName}</span>
@@ -254,7 +252,10 @@ function PitchCard({ pitch }: { pitch: ResearchPitch }) {
             </span>
           )}
         </div>
-        <div className="research-score" aria-label={`RICE score ${pitch.score}`}>
+        <div
+          className="research-score"
+          aria-label={`RICE score ${pitch.score}`}
+        >
           <span>RICE</span>
           <strong>{pitch.score}</strong>
         </div>
@@ -316,7 +317,9 @@ function PitchCard({ pitch }: { pitch: ResearchPitch }) {
         </div>
         <div>
           <dt>Confidence</dt>
-          <dd className="research-mono">{Math.round(pitch.confidence * 100)}%</dd>
+          <dd className="research-mono">
+            {Math.round(pitch.confidence * 100)}%
+          </dd>
         </div>
         <div>
           <dt>Effort</dt>
@@ -410,7 +413,9 @@ function ScorecardCard({
         </div>
         <div>
           <dt>Cost / finding</dt>
-          <dd className="research-mono">${card.costPerFindingUsd.toFixed(2)}</dd>
+          <dd className="research-mono">
+            ${card.costPerFindingUsd.toFixed(2)}
+          </dd>
         </div>
       </dl>
 
@@ -423,10 +428,12 @@ function ScorecardCard({
 }
 
 function ResearchWorkspace({
+  openRoom,
   live,
   fixtureName,
 }: {
   live: boolean
+  openRoom?: (id: string) => void
   fixtureName: ResearchFixtureName
 }) {
   const [client] = useState(() => createResearchClient())
@@ -487,9 +494,7 @@ function ResearchWorkspace({
     (data?.projects ?? []).map((p) => [p.id, p.name]),
   )
   const view = data ? filterResearchSnapshot(data, projectFilter) : null
-  const quietCount = view
-    ? view.feeds.filter((f) => f.quietNoChange).length
-    : 0
+  const quietCount = view ? view.feeds.filter((f) => f.quietNoChange).length : 0
   const overflowCount = view
     ? view.pitches.filter((p) => p.status === 'backlog_overflow').length
     : 0
@@ -557,11 +562,7 @@ function ResearchWorkspace({
               ))}
             </select>
           )}
-          <button
-            className="btn"
-            disabled={busy}
-            onClick={() => void load()}
-          >
+          <button className="btn" disabled={busy} onClick={() => void load()}>
             <RefreshCw aria-hidden="true" />
             {live ? 'Refresh' : 'Reset preview'}
           </button>
@@ -626,7 +627,17 @@ function ResearchWorkspace({
 
       {view && (
         <>
-          <section className="research-section" aria-label="Hybrid budget usage">
+          {live && data && data.projects.length > 0 && (
+            <NewPitch
+              projects={data.projects}
+              selected={projectFilter}
+              refresh={() => void load()}
+            />
+          )}
+          <section
+            className="research-section"
+            aria-label="Hybrid budget usage"
+          >
             <div className="research-line spread">
               <h2>
                 <Gauge aria-hidden="true" />
@@ -653,7 +664,10 @@ function ResearchWorkspace({
             )}
           </section>
 
-          <section className="research-section" aria-label="Feed precheck status">
+          <section
+            className="research-section"
+            aria-label="Feed precheck status"
+          >
             <div className="research-line spread">
               <h2>
                 <Radio aria-hidden="true" />
@@ -700,7 +714,14 @@ function ResearchWorkspace({
             ) : (
               <div className="research-pitches-list">
                 {view.pitches.map((pitch) => (
-                  <PitchCard key={pitch.pitchId} pitch={pitch} />
+                  <div key={pitch.pitchId}>
+                    <PitchCard pitch={pitch} />
+                    {live &&
+                      openRoom &&
+                      pitch.status !== 'backlog_overflow' && (
+                        <PlanPitch pitch={pitch} open={openRoom} />
+                      )}
+                  </div>
                 ))}
               </div>
             )}
@@ -742,10 +763,12 @@ function ResearchWorkspace({
 }
 
 export function Research({
+  openRoom,
   back,
   live: controlledLive,
   onLiveChange,
 }: {
+  openRoom?: (id: string) => void
   back: () => void
   live?: boolean
   onLiveChange?: (live: boolean) => void
@@ -776,6 +799,7 @@ export function Research({
       }
     >
       <ResearchWorkspace
+        openRoom={openRoom}
         key={live ? 'live' : scenario}
         live={live}
         fixtureName={scenario}

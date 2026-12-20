@@ -53,12 +53,17 @@ test('rejects malformed nested data, orphaned bindings and unsafe discovery', ()
     (s) => (s.bindings[0].isolation.verified = 1),
     (s) => (s.bindings[0].flavour.maxTokens = -1),
     (s) => (s.discoveredAgents[0].prompt = 'hidden'),
+    (s) => (s.discoveredAgents[0].state = 123),
+    (s) => (s.discoveredAgents[0].state = null),
     (s) => s.bindings.push(s.bindings[0]),
   ]) {
     const s = structuredClone(registryFixture())
     edit(s)
     assert.equal(isRegistrySnapshot(s, 'fixture'), false, String(edit))
   }
+  const withState = structuredClone(registryFixture())
+  withState.discoveredAgents[0].state = 'running'
+  assert.ok(isRegistrySnapshot(withState, 'fixture'))
 })
 test('credentials must be provider references, including in drafts and nested diff records', () => {
   for (const patch of [

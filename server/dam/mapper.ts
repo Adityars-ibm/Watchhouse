@@ -177,14 +177,15 @@ export function mapProjectObservations(options: MapProjectOptions): ProjectView 
   for (const binding of bindings) {
     if (binding.projectId !== projectId) continue
 
-    const damAgent = agentsById.get(binding.bindingId)
+    const damAgent = agentsById.get(binding.damAgentId ?? binding.bindingId)
     if (!damAgent) {
       // Bound agent not present in authorized provider inventory: omit cleanly.
       continue
     }
 
     const room = binding.defaultRoom ?? null
-    const agentApprovals = pendingApprovalsByAgent.get(binding.bindingId) ?? []
+    const agentApprovals =
+      pendingApprovalsByAgent.get(binding.damAgentId ?? binding.bindingId) ?? []
     const agentBlocker =
       damAgent.disabled === true
         ? 'Agent disabled'
@@ -194,7 +195,7 @@ export function mapProjectObservations(options: MapProjectOptions): ProjectView 
             ? sanitizeApprovalBlocker(agentApprovals[0])
             : null
 
-    const rawSessions = sessionsByAgentId.get(binding.bindingId) ?? []
+    const rawSessions = sessionsByAgentId.get(binding.damAgentId ?? binding.bindingId) ?? []
     const runsByKey = new Map<string, RunView>()
 
     for (const rawSession of rawSessions) {

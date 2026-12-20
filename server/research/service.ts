@@ -348,7 +348,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
 
           const updated: StoredResearchPitch = {
             ...existing,
-            status: 'reconsideration',
+            status: existing.linkedDecisionId || input.linkedDecisionId ? 'reconsideration' : existing.status,
             linkedDecisionId: existing.linkedDecisionId ?? input.linkedDecisionId,
             corroboratingSources: mergedSources,
             counterevidence: mergedCounterevidence,

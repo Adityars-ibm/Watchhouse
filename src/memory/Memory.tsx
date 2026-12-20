@@ -1,3 +1,4 @@
+import { ReviewHistory } from '../onboarding/Report.tsx'
 import { useEffect, useState } from 'react'
 import {
   BookOpen,
@@ -304,7 +305,15 @@ function Results({
   )
 }
 
-function Browser({ live, scenario }: { live: boolean; scenario: string }) {
+function Browser({
+  live,
+  scenario,
+  initialProject,
+}: {
+  live: boolean
+  scenario: string
+  initialProject?: string
+}) {
   const [fixture] = useState(() =>
     live ? null : { data: fixtures[scenario](), receivedAt: Date.now() },
   )
@@ -343,7 +352,12 @@ function Browser({ live, scenario }: { live: boolean; scenario: string }) {
         if (!scope.projectId && 'projects' in data) {
           setProjects(data.projects)
           if (data.projects.length) {
-            setScope({ ...scope, projectId: data.projects[0].id })
+            setScope({
+              ...scope,
+              projectId:
+                data.projects.find((p) => p.id === initialProject)?.id ??
+                data.projects[0].id,
+            })
             return
           }
         }
@@ -363,6 +377,17 @@ function Browser({ live, scenario }: { live: boolean; scenario: string }) {
   }, [scope, fixture])
   return (
     <div className="mem-browser">
+      {live && result && !scope.recall && scope.projectId && (
+        <ReviewHistory
+          key={scope.projectId}
+          projectId={scope.projectId}
+          onDenied={() => {
+            setResult(null)
+            setProjects([])
+            setError('Owner session required.')
+          }}
+        />
+      )}
       <div className="mem-controls">
         {projects.length > 0 && (
           <>
@@ -462,10 +487,12 @@ function Browser({ live, scenario }: { live: boolean; scenario: string }) {
   )
 }
 export function Memory({
+  initialProject,
   back,
   live: controlledLive,
   onLiveChange,
 }: {
+  initialProject?: string
   back: () => void
   live?: boolean
   onLiveChange?: (live: boolean) => void
@@ -490,7 +517,12 @@ export function Memory({
       onScenario={setScenario}
       subtitle="Review handoffs, decisions and evidence for one project at a time."
     >
-      <Browser key={live ? 'live' : scenario} live={live} scenario={scenario} />
+      <Browser
+        initialProject={initialProject}
+        key={live ? 'live' : scenario}
+        live={live}
+        scenario={scenario}
+      />
     </Panel>
   )
 }

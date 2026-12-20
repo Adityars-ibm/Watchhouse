@@ -13,6 +13,7 @@ import type {
   SubmitPositionRequest,
 } from '../../contracts/rooms-v1.ts'
 import { hashRequestPayload } from '../registry/validation.ts'
+import { sanitizeSummary } from '../runs/validation.ts'
 import type { MemoryInboxStore } from '../store/memory-inbox-store.ts'
 import type { RoomsStore, StoredDesignRoom } from '../store/rooms-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
@@ -29,6 +30,7 @@ export type RoomsServiceOptions = {
   store: RoomsStore
   registryStore?: RegistryStore
   inboxStore?: MemoryInboxStore
+  memoryStore?: Pick<MemoryInboxStore, 'upsertMemoryRecord'>
   clock?: () => number
   isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   getProjectName?: (projectId: string) => string | null
@@ -111,6 +113,7 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
     store,
     registryStore,
     inboxStore,
+    memoryStore,
     clock = Date.now,
     isOwnerAuthorizedForProject = () => true,
     getProjectName,
@@ -783,6 +786,43 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
         prVoteAuthority: false,
       }
       store.insertDecision(room.id, decision)
+
+      if (memoryStore) {
+        memoryStore.upsertMemoryRecord({
+          id: `mem-dec-${decision.decisionId}`,
+          layer: 'project_decision',
+          kind: 'decision',
+          projectId: room.projectId,
+          bindingId: null,
+          assignmentId: null,
+          title: sanitizeSummary(`[${decision.outcome}] ${room.title}`, 160),
+          summary: sanitizeSummary(
+            `Decision ${decision.decisionId} (${decision.outcome}): ${decision.rationale}`,
+            400,
+          ),
+          confidence: 'high',
+          trustStatus: 'reviewed',
+          policyWriteBlocked: false,
+          sources: [
+            {
+              kind: 'owner_review',
+              label: `Room ${room.id} (${room.kind}) decision ${decision.decisionId}`,
+              uri: null,
+              recordedAt: nowIso,
+            },
+          ],
+          verifiedProgress: [],
+          failedOptions: [],
+          openQuestions: [],
+          nextCheck: decision.revisitTrigger,
+          supersedesId: null,
+          supersededById: null,
+          createdAt: nowIso,
+          expiresAt: null,
+          reviewedBy: ownerId,
+          reviewedAt: nowIso,
+        })
+      }
 
       let issueIntent: IssueIntentRecord | null = null
       if (room.kind === 'planning' && decision.outcome === 'accept') {

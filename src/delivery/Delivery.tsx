@@ -1,15 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   AlertOctagon,
   AlertTriangle,
   Archive,
   CheckCircle2,
+  ChevronRight,
   Clock3,
   Eye,
   GitMerge,
   GitPullRequest,
   Layers,
   LockKeyhole,
+  Plus,
   ReceiptText,
   RefreshCw,
   RotateCcw,
@@ -26,6 +28,7 @@ import type {
 } from '../../contracts/delivery-v1.ts'
 import { Panel } from '../memory/Panel.tsx'
 import { createDeliveryClient, DeliveryApiError } from './client.ts'
+import './delivery.css'
 import {
   DELIVERY_FIXTURES,
   loadDeliveryFixture,
@@ -43,6 +46,852 @@ import {
   traceTimelineSteps,
   verdictMismatchFields,
 } from './validation.ts'
+
+const CUSTOM_PROJECT_OPTION = '__custom__'
+
+function makeIdempotencyKey(): string {
+  return crypto.randomUUID()
+}
+
+type DeliveryClient = ReturnType<typeof createDeliveryClient>
+
+type MutationRunner = (
+  operation: (signal: AbortSignal) => Promise<void>,
+  options?: {
+    notice?: string
+    nextProjectId?: string
+    selectChangeId?: string
+    onError?: (message: string) => void
+  },
+) => Promise<boolean>
+
+type ProjectOption = DeliverySnapshot['projects'][number]
+
+function NewTraceForm({
+  client,
+  projects,
+  defaultProjectId,
+  busy,
+  runMutation,
+}: {
+  client: DeliveryClient
+  projects: ProjectOption[]
+  defaultProjectId: string
+  busy: boolean
+  runMutation: MutationRunner
+}) {
+  const detailsRef = useRef<HTMLDetailsElement>(null)
+  const initialSelection =
+    projects.length > 0
+      ? projects.some((p) => p.id === defaultProjectId)
+        ? defaultProjectId
+        : projects[0].id
+      : CUSTOM_PROJECT_OPTION
+
+  const [projectChoice, setProjectChoice] = useState(initialSelection)
+  const [customProjectId, setCustomProjectId] = useState('')
+  const [projectName, setProjectName] = useState('')
+  const [changeId, setChangeId] = useState('')
+  const [title, setTitle] = useState('')
+  const [decisionId, setDecisionId] = useState('')
+  const [parentIssueId, setParentIssueId] = useState('')
+  const [riskTier, setRiskTier] = useState<'low' | 'medium' | 'high'>('low')
+  const [autonomyLevel, setAutonomyLevel] = useState<0 | 1 | 2 | 3 | 4>(3)
+  const [implementationPrsTotal, setImplementationPrsTotal] = useState('1')
+  const [specApproved, setSpecApproved] = useState(false)
+  const [approvedSpecDigest, setApprovedSpecDigest] = useState('')
+  const [shadowComparisonMode, setShadowComparisonMode] = useState(false)
+  const [formError, setFormError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (projects.length === 0) return
+    if (projectChoice === CUSTOM_PROJECT_OPTION) return
+    if (!projects.some((p) => p.id === projectChoice)) {
+      setProjectChoice(
+        projects.some((p) => p.id === defaultProjectId)
+          ? defaultProjectId
+          : projects[0].id,
+      )
+    }
+  }, [projects, defaultProjectId, projectChoice])
+
+  const useCustomProject =
+    projects.length === 0 || projectChoice === CUSTOM_PROJECT_OPTION
+  const selectedProject = !useCustomProject
+    ? projects.find((p) => p.id === projectChoice)
+    : undefined
+
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    if (busy) return
+    setFormError(null)
+
+    const trimmedProjectId = (
+      useCustomProject ? customProjectId : projectChoice
+    ).trim()
+    const trimmedProjectName = projectName.trim()
+    const trimmedChangeId = changeId.trim()
+    const trimmedTitle = title.trim()
+    const trimmedDecisionId = decisionId.trim()
+    const trimmedParentIssueId = parentIssueId.trim()
+    const trimmedDigest = approvedSpecDigest.trim()
+    const parsedImplTotal = Number(implementationPrsTotal)
+
+    if (!trimmedProjectId || trimmedProjectId.length > 120) {
+      setFormError('Project ID must be between 1 and 120 characters.')
+      return
+    }
+    if (trimmedProjectName.length > 120) {
+      setFormError('Project name must be at most 120 characters.')
+      return
+    }
+    if (!trimmedChangeId || trimmedChangeId.length > 120) {
+      setFormError('Change ID must be between 1 and 120 characters.')
+      return
+    }
+    if (!trimmedTitle || trimmedTitle.length > 240) {
+      setFormError('Title must be between 1 and 240 characters.')
+      return
+    }
+    if (!trimmedDecisionId || trimmedDecisionId.length > 120) {
+      setFormError('Decision ID must be between 1 and 120 characters.')
+      return
+    }
+    if (!trimmedParentIssueId || trimmedParentIssueId.length > 120) {
+      setFormError('Parent issue ID must be between 1 and 120 characters.')
+      return
+    }
+    if (
+      !Number.isInteger(parsedImplTotal) ||
+      parsedImplTotal < 0 ||
+      parsedImplTotal > 100
+    ) {
+      setFormError(
+        'Implementation PRs total must be an integer between 0 and 100.',
+      )
+      return
+    }
+    if (specApproved && (!trimmedDigest || trimmedDigest.length > 200)) {
+      setFormError(
+        'Approved spec digest (1–200 characters) is required when Spec approved is checked.',
+      )
+      return
+    }
+
+    const payload: Record<string, unknown> = {
+      changeId: trimmedChangeId,
+      projectId: trimmedProjectId,
+      title: trimmedTitle,
+      decisionId: trimmedDecisionId,
+      parentIssueId: trimmedParentIssueId,
+      riskTier,
+      autonomyLevel,
+      specApproved,
+      approvedSpecDigest: specApproved ? trimmedDigest : null,
+      implementationPrsTotal: parsedImplTotal,
+      shadowComparisonMode,
+      idempotencyKey: makeIdempotencyKey(),
+    }
+    const resolvedName =
+      trimmedProjectName || selectedProject?.name || undefined
+    if (resolvedName) {
+      payload.projectName = resolvedName
+    }
+
+    const ok = await runMutation(
+      async (signal) => {
+        await client.createTrace(payload, signal)
+      },
+      {
+        notice: `Created delivery trace ${trimmedChangeId}.`,
+        selectChangeId: trimmedChangeId,
+        nextProjectId:
+          defaultProjectId && defaultProjectId !== trimmedProjectId
+            ? ''
+            : defaultProjectId,
+        onError: setFormError,
+      },
+    )
+    if (ok) {
+      setChangeId('')
+      setTitle('')
+      setDecisionId('')
+      setParentIssueId('')
+      setProjectName('')
+      setRiskTier('low')
+      setAutonomyLevel(3)
+      setImplementationPrsTotal('1')
+      setSpecApproved(false)
+      setApprovedSpecDigest('')
+      setShadowComparisonMode(false)
+      if (useCustomProject) setCustomProjectId('')
+      if (detailsRef.current) detailsRef.current.open = false
+    }
+  }
+
+  return (
+    <details ref={detailsRef} className="delivery-details">
+      <summary>
+        <Plus aria-hidden="true" />
+        <span>New delivery trace</span>
+        <ChevronRight className="delivery-summary-chevron" aria-hidden="true" />
+      </summary>
+      <form className="delivery-form" onSubmit={(e) => void handleSubmit(e)}>
+        {formError && (
+          <div className="delivery-banner delivery-banner-danger" role="alert">
+            <AlertOctagon aria-hidden="true" />
+            <div>
+              <strong>Could not create delivery trace</strong>
+              <p>{formError}</p>
+            </div>
+          </div>
+        )}
+        <div className="delivery-form-grid">
+          {projects.length > 0 && (
+            <label className="delivery-field">
+              <span>Project</span>
+              <select
+                value={projectChoice}
+                disabled={busy}
+                onChange={(e) => setProjectChoice(e.target.value)}
+              >
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.id})
+                  </option>
+                ))}
+                <option value={CUSTOM_PROJECT_OPTION}>
+                  Other project ID…
+                </option>
+              </select>
+            </label>
+          )}
+          {useCustomProject && (
+            <label className="delivery-field">
+              <span>Project ID *</span>
+              <input
+                type="text"
+                required
+                maxLength={120}
+                disabled={busy}
+                value={customProjectId}
+                onChange={(e) => setCustomProjectId(e.target.value)}
+                placeholder="e.g. atlas"
+              />
+            </label>
+          )}
+          <label className="delivery-field">
+            <span>Project name (optional)</span>
+            <input
+              type="text"
+              maxLength={120}
+              disabled={busy}
+              value={projectName}
+              onChange={(e) => setProjectName(e.target.value)}
+              placeholder={selectedProject?.name ?? 'Defaults to registry name'}
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Change ID *</span>
+            <input
+              type="text"
+              required
+              maxLength={120}
+              disabled={busy}
+              value={changeId}
+              onChange={(e) => setChangeId(e.target.value)}
+              placeholder="e.g. add-audit-export"
+            />
+          </label>
+          <label className="delivery-field delivery-field-wide">
+            <span>Title *</span>
+            <input
+              type="text"
+              required
+              maxLength={240}
+              disabled={busy}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Describe the governed change"
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Decision ID *</span>
+            <input
+              type="text"
+              required
+              maxLength={120}
+              disabled={busy}
+              value={decisionId}
+              onChange={(e) => setDecisionId(e.target.value)}
+              placeholder="e.g. dec-1042"
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Parent issue ID *</span>
+            <input
+              type="text"
+              required
+              maxLength={120}
+              disabled={busy}
+              value={parentIssueId}
+              onChange={(e) => setParentIssueId(e.target.value)}
+              placeholder="e.g. ISS-42"
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Risk tier</span>
+            <select
+              value={riskTier}
+              disabled={busy}
+              onChange={(e) =>
+                setRiskTier(e.target.value as 'low' | 'medium' | 'high')
+              }
+            >
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
+          </label>
+          <label className="delivery-field">
+            <span>Autonomy level</span>
+            <select
+              value={autonomyLevel}
+              disabled={busy}
+              onChange={(e) =>
+                setAutonomyLevel(Number(e.target.value) as 0 | 1 | 2 | 3 | 4)
+              }
+            >
+              <option value={0}>L0</option>
+              <option value={1}>L1</option>
+              <option value={2}>L2</option>
+              <option value={3}>L3</option>
+              <option value={4}>L4</option>
+            </select>
+          </label>
+          <label className="delivery-field">
+            <span>Implementation PRs total</span>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              required
+              disabled={busy}
+              value={implementationPrsTotal}
+              onChange={(e) => setImplementationPrsTotal(e.target.value)}
+            />
+          </label>
+          <label className="delivery-field">
+            <span>
+              Approved spec digest{specApproved ? ' *' : ' (if approved)'}
+            </span>
+            <input
+              type="text"
+              maxLength={200}
+              required={specApproved}
+              disabled={busy || !specApproved}
+              value={approvedSpecDigest}
+              onChange={(e) => setApprovedSpecDigest(e.target.value)}
+              placeholder="sha256:spec-v1"
+            />
+          </label>
+        </div>
+        <div className="delivery-check-row">
+          <label className="delivery-check">
+            <input
+              type="checkbox"
+              checked={specApproved}
+              disabled={busy}
+              onChange={(e) => setSpecApproved(e.target.checked)}
+            />
+            <span>Spec already approved (G1 merged)</span>
+          </label>
+          <label className="delivery-check">
+            <input
+              type="checkbox"
+              checked={shadowComparisonMode}
+              disabled={busy}
+              onChange={(e) => setShadowComparisonMode(e.target.checked)}
+            />
+            <span>Shadow comparison mode</span>
+          </label>
+        </div>
+        <div className="delivery-form-actions">
+          <button type="submit" className="btn primary" disabled={busy}>
+            <Plus aria-hidden="true" />
+            Create trace
+          </button>
+        </div>
+      </form>
+    </details>
+  )
+}
+
+function RegisterPrForm({
+  client,
+  trace,
+  busy,
+  runMutation,
+}: {
+  client: DeliveryClient
+  trace: DeliveryTraceRecord
+  busy: boolean
+  runMutation: MutationRunner
+}) {
+  const detailsRef = useRef<HTMLDetailsElement>(null)
+  const defaultKind: PullRequestCandidate['kind'] = trace.specApproved
+    ? 'implementation'
+    : 'spec'
+
+  const [prId, setPrId] = useState('')
+  const [kind, setKind] = useState<PullRequestCandidate['kind']>(defaultKind)
+  const [title, setTitle] = useState('')
+  const [headSha, setHeadSha] = useState('')
+  const [baseSha, setBaseSha] = useState('')
+  const [specDigest, setSpecDigest] = useState(trace.approvedSpecDigest ?? '')
+  const [policyVersion, setPolicyVersion] = useState('v1')
+  const [ciPassed, setCiPassed] = useState(false)
+  const [ownerDecisionSatisfied, setOwnerDecisionSatisfied] = useState(true)
+  const [nonFunctionalLowRisk, setNonFunctionalLowRisk] = useState(
+    trace.riskTier === 'low',
+  )
+  const [formError, setFormError] = useState<string | null>(null)
+
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    if (busy) return
+    setFormError(null)
+
+    const trimmedPrId = prId.trim()
+    const trimmedTitle = title.trim()
+    const trimmedHeadSha = headSha.trim()
+    const trimmedBaseSha = baseSha.trim()
+    const trimmedDigest = specDigest.trim()
+    const trimmedPolicy = policyVersion.trim()
+
+    if (!trimmedPrId || trimmedPrId.length > 120) {
+      setFormError('PR ID must be between 1 and 120 characters.')
+      return
+    }
+    if (!trimmedTitle || trimmedTitle.length > 240) {
+      setFormError('Title must be between 1 and 240 characters.')
+      return
+    }
+    if (!trimmedHeadSha || trimmedHeadSha.length > 120) {
+      setFormError('Head SHA must be between 1 and 120 characters.')
+      return
+    }
+    if (!trimmedBaseSha || trimmedBaseSha.length > 120) {
+      setFormError('Base SHA must be between 1 and 120 characters.')
+      return
+    }
+    if (!trimmedDigest || trimmedDigest.length > 200) {
+      setFormError('Spec digest must be between 1 and 200 characters.')
+      return
+    }
+    if (!trimmedPolicy || trimmedPolicy.length > 60) {
+      setFormError('Policy version must be between 1 and 60 characters.')
+      return
+    }
+
+    const payload: Record<string, unknown> = {
+      prId: trimmedPrId,
+      changeId: trace.changeId,
+      projectId: trace.projectId,
+      kind,
+      title: trimmedTitle,
+      headSha: trimmedHeadSha,
+      baseSha: trimmedBaseSha,
+      specDigest: trimmedDigest,
+      policyVersion: trimmedPolicy,
+      ciPassed,
+      ownerDecisionSatisfied,
+      idempotencyKey: makeIdempotencyKey(),
+    }
+    if (kind === 'fast_path') {
+      payload.nonFunctionalLowRisk = nonFunctionalLowRisk
+    }
+
+    const ok = await runMutation(
+      async (signal) => {
+        await client.registerPr(payload, signal)
+      },
+      {
+        notice: `Registered PR candidate ${trimmedPrId} on ${trace.changeId}.`,
+        selectChangeId: trace.changeId,
+        onError: setFormError,
+      },
+    )
+    if (ok) {
+      setPrId('')
+      setTitle('')
+      setHeadSha('')
+      setBaseSha('')
+      setSpecDigest(trace.approvedSpecDigest ?? '')
+      setPolicyVersion('v1')
+      setCiPassed(false)
+      setOwnerDecisionSatisfied(true)
+      setNonFunctionalLowRisk(trace.riskTier === 'low')
+      if (detailsRef.current) detailsRef.current.open = false
+    }
+  }
+
+  return (
+    <details
+      ref={detailsRef}
+      className="delivery-details delivery-details-nested"
+    >
+      <summary>
+        <GitPullRequest aria-hidden="true" />
+        <span>Register PR candidate</span>
+        <ChevronRight className="delivery-summary-chevron" aria-hidden="true" />
+      </summary>
+      <form className="delivery-form" onSubmit={(e) => void handleSubmit(e)}>
+        {formError && (
+          <div className="delivery-banner delivery-banner-danger" role="alert">
+            <AlertOctagon aria-hidden="true" />
+            <div>
+              <strong>Could not register PR candidate</strong>
+              <p>{formError}</p>
+            </div>
+          </div>
+        )}
+        {!trace.specApproved && kind === 'implementation' && (
+          <p className="delivery-hint delivery-hint-warn">
+            Spec-first gate: backend rejects implementation PRs until the G1
+            spec PR is approved and merged.
+          </p>
+        )}
+        {kind === 'fast_path' && trace.riskTier !== 'low' && (
+          <p className="delivery-hint delivery-hint-warn">
+            Fast-path single approval is only allowed for non-functional
+            low-risk changes (current trace risk tier: {trace.riskTier}).
+          </p>
+        )}
+        <div className="delivery-form-grid">
+          <label className="delivery-field">
+            <span>PR ID *</span>
+            <input
+              type="text"
+              required
+              maxLength={120}
+              disabled={busy}
+              value={prId}
+              onChange={(e) => setPrId(e.target.value)}
+              placeholder="e.g. PR-108"
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Kind *</span>
+            <select
+              value={kind}
+              disabled={busy}
+              onChange={(e) =>
+                setKind(e.target.value as PullRequestCandidate['kind'])
+              }
+            >
+              <option value="spec">Spec PR (G1)</option>
+              <option value="implementation">Implementation PR (G2)</option>
+              <option value="fast_path">Fast-path PR</option>
+            </select>
+          </label>
+          <label className="delivery-field delivery-field-wide">
+            <span>Title *</span>
+            <input
+              type="text"
+              required
+              maxLength={240}
+              disabled={busy}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Pull request title"
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Head SHA *</span>
+            <input
+              type="text"
+              required
+              maxLength={120}
+              disabled={busy}
+              value={headSha}
+              onChange={(e) => setHeadSha(e.target.value)}
+              placeholder="e.g. a1b2c3d"
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Base SHA *</span>
+            <input
+              type="text"
+              required
+              maxLength={120}
+              disabled={busy}
+              value={baseSha}
+              onChange={(e) => setBaseSha(e.target.value)}
+              placeholder="e.g. 9f8e7d6"
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Spec digest *</span>
+            <input
+              type="text"
+              required
+              maxLength={200}
+              disabled={busy}
+              value={specDigest}
+              onChange={(e) => setSpecDigest(e.target.value)}
+              placeholder={trace.approvedSpecDigest ?? 'sha256:spec-v1'}
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Policy version *</span>
+            <input
+              type="text"
+              required
+              maxLength={60}
+              disabled={busy}
+              value={policyVersion}
+              onChange={(e) => setPolicyVersion(e.target.value)}
+              placeholder="v1"
+            />
+          </label>
+        </div>
+        <div className="delivery-check-row">
+          <label className="delivery-check">
+            <input
+              type="checkbox"
+              checked={ciPassed}
+              disabled={busy}
+              onChange={(e) => setCiPassed(e.target.checked)}
+            />
+            <span>CI passed</span>
+          </label>
+          <label className="delivery-check">
+            <input
+              type="checkbox"
+              checked={ownerDecisionSatisfied}
+              disabled={busy}
+              onChange={(e) => setOwnerDecisionSatisfied(e.target.checked)}
+            />
+            <span>Owner decision satisfied</span>
+          </label>
+          {kind === 'fast_path' && (
+            <label className="delivery-check">
+              <input
+                type="checkbox"
+                checked={nonFunctionalLowRisk}
+                disabled={busy}
+                onChange={(e) => setNonFunctionalLowRisk(e.target.checked)}
+              />
+              <span>Non-functional low-risk</span>
+            </label>
+          )}
+        </div>
+        <div className="delivery-form-actions">
+          <button type="submit" className="btn primary" disabled={busy}>
+            <GitPullRequest aria-hidden="true" />
+            Register PR
+          </button>
+        </div>
+      </form>
+    </details>
+  )
+}
+
+function TraceActions({
+  client,
+  trace,
+  busy,
+  runMutation,
+}: {
+  client: DeliveryClient
+  trace: DeliveryTraceRecord
+  busy: boolean
+  runMutation: MutationRunner
+}) {
+  const [archiveActor, setArchiveActor] = useState<'merge_service' | 'owner'>(
+    'merge_service',
+  )
+  const [archiveSummary, setArchiveSummary] = useState('')
+  const [rollbackActor, setRollbackActor] = useState<'owner' | 'merge_service'>(
+    'owner',
+  )
+  const [candidateSha, setCandidateSha] = useState(trace.archiveCommitSha ?? '')
+  const [rollbackReason, setRollbackReason] = useState('')
+
+  async function handleArchive(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    if (busy || trace.archivedOnce) return
+    const payload: Record<string, unknown> = {
+      actor: archiveActor,
+      idempotencyKey: makeIdempotencyKey(),
+    }
+    const trimmedSummary = archiveSummary.trim()
+    if (trimmedSummary) {
+      payload.summary = trimmedSummary
+    }
+    const ok = await runMutation(
+      async (signal) => {
+        await client.archiveTrace(trace.changeId, payload, signal)
+      },
+      {
+        notice: `Archived delivery trace ${trace.changeId}.`,
+        selectChangeId: trace.changeId,
+      },
+    )
+    if (ok) {
+      setArchiveSummary('')
+    }
+  }
+
+  async function handleRollback(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    if (busy) return
+    const payload: Record<string, unknown> = {
+      actor: rollbackActor,
+      idempotencyKey: makeIdempotencyKey(),
+    }
+    const trimmedSha = candidateSha.trim()
+    const trimmedReason = rollbackReason.trim()
+    if (trimmedSha) {
+      payload.candidateSha = trimmedSha
+    }
+    if (trimmedReason) {
+      payload.reason = trimmedReason
+    }
+    const ok = await runMutation(
+      async (signal) => {
+        await client.rollbackTrace(trace.changeId, payload, signal)
+      },
+      {
+        notice: `Recorded rollback for delivery trace ${trace.changeId}.`,
+        selectChangeId: trace.changeId,
+      },
+    )
+    if (ok) {
+      setRollbackReason('')
+    }
+  }
+
+  const readyToArchive =
+    trace.specApproved &&
+    trace.implementationPrsMerged >= trace.implementationPrsTotal &&
+    !trace.archivedOnce
+
+  return (
+    <div className="delivery-trace-actions">
+      <form
+        className="delivery-action-card"
+        onSubmit={(e) => void handleArchive(e)}
+      >
+        <h4>
+          <Archive aria-hidden="true" />
+          Archive trace
+        </h4>
+        <p className="delivery-hint">
+          {trace.archivedOnce
+            ? 'Already archived once (idempotent final commit recorded).'
+            : readyToArchive
+              ? 'Ready for single final archive commit.'
+              : `Requires approved spec and all implementation PRs merged (${trace.implementationPrsMerged}/${trace.implementationPrsTotal}).`}
+        </p>
+        <label className="delivery-field">
+          <span>Actor</span>
+          <select
+            value={archiveActor}
+            disabled={busy || trace.archivedOnce}
+            onChange={(e) =>
+              setArchiveActor(e.target.value as 'merge_service' | 'owner')
+            }
+          >
+            <option value="merge_service">merge_service</option>
+            <option value="owner">owner</option>
+          </select>
+        </label>
+        <label className="delivery-field">
+          <span>Summary (optional)</span>
+          <input
+            type="text"
+            maxLength={400}
+            disabled={busy || trace.archivedOnce}
+            value={archiveSummary}
+            onChange={(e) => setArchiveSummary(e.target.value)}
+            placeholder="Final archive commit summary"
+          />
+        </label>
+        <div className="delivery-form-actions">
+          <button
+            type="submit"
+            className="btn delivery-btn-compact"
+            disabled={busy || trace.archivedOnce}
+          >
+            <Archive aria-hidden="true" />
+            {trace.archivedOnce ? 'Archived' : 'Archive trace'}
+          </button>
+        </div>
+      </form>
+
+      <form
+        className="delivery-action-card delivery-action-card-danger"
+        onSubmit={(e) => void handleRollback(e)}
+      >
+        <h4>
+          <RotateCcw aria-hidden="true" />
+          Rollback trace
+        </h4>
+        <p className="delivery-hint">
+          Records a rollback receipt and transitions this trace to rolled back.
+        </p>
+        <label className="delivery-field">
+          <span>Actor</span>
+          <select
+            value={rollbackActor}
+            disabled={busy}
+            onChange={(e) =>
+              setRollbackActor(e.target.value as 'owner' | 'merge_service')
+            }
+          >
+            <option value="owner">owner</option>
+            <option value="merge_service">merge_service</option>
+          </select>
+        </label>
+        <label className="delivery-field">
+          <span>Candidate SHA (optional)</span>
+          <input
+            type="text"
+            maxLength={120}
+            disabled={busy}
+            value={candidateSha}
+            onChange={(e) => setCandidateSha(e.target.value)}
+            placeholder={trace.archiveCommitSha ?? `head-${trace.changeId}`}
+          />
+        </label>
+        <label className="delivery-field">
+          <span>Reason (optional)</span>
+          <input
+            type="text"
+            maxLength={400}
+            disabled={busy}
+            value={rollbackReason}
+            onChange={(e) => setRollbackReason(e.target.value)}
+            placeholder="Why this change is being rolled back"
+          />
+        </label>
+        <div className="delivery-form-actions">
+          <button
+            type="submit"
+            className="btn delivery-btn-compact delivery-btn-danger"
+            disabled={busy}
+          >
+            <RotateCcw aria-hidden="true" />
+            Rollback
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}
 
 const utcFormat = new Intl.DateTimeFormat('en-GB', {
   day: 'numeric',
@@ -167,7 +1016,17 @@ function VerdictRow({
   )
 }
 
-function CandidateCard({ candidate }: { candidate: PullRequestCandidate }) {
+function CandidateCard({
+  candidate,
+  live,
+  busy,
+  onQueueMerge,
+}: {
+  candidate: PullRequestCandidate
+  live: boolean
+  busy: boolean
+  onQueueMerge?: (candidate: PullRequestCandidate, mergeNow: boolean) => void
+}) {
   const hasStaleVerdict = candidate.verdicts.some((v) =>
     isVerdictStale(candidate, v),
   )
@@ -289,6 +1148,38 @@ function CandidateCard({ candidate }: { candidate: PullRequestCandidate }) {
           </div>
         )}
       </div>
+
+      {live && onQueueMerge && (
+        <div className="delivery-candidate-actions">
+          <span className="muted">
+            {candidate.mergeQueueStatus === 'merged'
+              ? candidate.mergedCommitSha
+                ? `Merged at ${candidate.mergedCommitSha}`
+                : 'Already merged'
+              : `Bound to ${candidate.headSha} · ${candidate.specDigest}`}
+          </span>
+          <div className="delivery-line">
+            <button
+              type="button"
+              className="btn delivery-btn-compact"
+              disabled={busy || candidate.mergeQueueStatus === 'merged'}
+              onClick={() => onQueueMerge(candidate, false)}
+            >
+              <GitMerge aria-hidden="true" />
+              Queue merge
+            </button>
+            <button
+              type="button"
+              className="btn primary delivery-btn-compact"
+              disabled={busy || candidate.mergeQueueStatus === 'merged'}
+              onClick={() => onQueueMerge(candidate, true)}
+            >
+              <GitMerge aria-hidden="true" />
+              Merge now
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   )
 }
@@ -297,10 +1188,22 @@ function TraceDetail({
   trace,
   candidates,
   receipts,
+  live,
+  client,
+  busy,
+  actionError,
+  actionNotice,
+  runMutation,
 }: {
   trace: DeliveryTraceRecord
   candidates: PullRequestCandidate[]
   receipts: DeliveryReceipt[]
+  live: boolean
+  client: DeliveryClient
+  busy: boolean
+  actionError: string | null
+  actionNotice: string | null
+  runMutation: MutationRunner
 }) {
   const steps = traceTimelineSteps(trace, candidates)
   const multiPrOpen =
@@ -462,8 +1365,84 @@ function TraceDetail({
         </div>
       )}
 
+      {live && actionError && (
+        <div className="delivery-banner delivery-banner-danger" role="alert">
+          <AlertOctagon aria-hidden="true" />
+          <div>
+            <strong>Delivery action rejected</strong>
+            <p>{actionError}</p>
+          </div>
+        </div>
+      )}
+
+      {live && actionNotice && (
+        <div className="delivery-banner delivery-banner-good" role="status">
+          <CheckCircle2 aria-hidden="true" />
+          <div>
+            <strong>{actionNotice}</strong>
+          </div>
+        </div>
+      )}
+
+      {live && (
+        <section className="delivery-section" aria-label="Live delivery actions">
+          <div className="delivery-line spread">
+            <h3>
+              <GitMerge aria-hidden="true" />
+              Live delivery actions
+            </h3>
+            <span className="muted">
+              Server-enforced delivery gate invariants
+            </span>
+          </div>
+          <RegisterPrForm
+            client={client}
+            trace={trace}
+            busy={busy}
+            runMutation={runMutation}
+          />
+          <TraceActions
+            client={client}
+            trace={trace}
+            busy={busy}
+            runMutation={runMutation}
+          />
+        </section>
+      )}
+
       {candidates.map((candidate) => (
-        <CandidateCard key={candidate.prId} candidate={candidate} />
+        <CandidateCard
+          key={candidate.prId}
+          candidate={candidate}
+          live={live}
+          busy={busy}
+          onQueueMerge={
+            live
+              ? (cand, mergeNow) => {
+                  const payload: Record<string, unknown> = {
+                    actor: 'merge_service',
+                    mergeNow,
+                    headSha: cand.headSha,
+                    baseSha: cand.baseSha,
+                    specDigest: cand.specDigest,
+                    policyVersion: cand.policyVersion,
+                    idempotencyKey: makeIdempotencyKey(),
+                  }
+                  void runMutation(
+                    async (signal) => {
+                      await client.queueMerge(cand.prId, payload, signal)
+                    },
+                    {
+                      notice: mergeNow
+                        ? `Merged ${cand.prId} (or recorded shadow verdict if shadow mode is enabled).`
+                        : `Queued merge for ${cand.prId}.`,
+                      selectChangeId: trace.changeId,
+                    },
+                  )
+                }
+              : undefined
+          }
+        />
       ))}
 
       <section className="delivery-section" aria-label="Delivery receipts">
@@ -531,9 +1510,13 @@ function DeliveryWorkspace({
   )
   const [error, setError] = useState<DeliveryApiError | null>(null)
   const [busy, setBusy] = useState(false)
+  const [actionBusy, setActionBusy] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionNotice, setActionNotice] = useState<string | null>(null)
   const [projectFilter, setProjectFilter] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const current = useRef<AbortController | null>(null)
+  const mutationController = useRef<AbortController | null>(null)
 
   async function load(
     operation?: (signal: AbortSignal) => Promise<void>,
@@ -571,14 +1554,66 @@ function DeliveryWorkspace({
     }
   }
 
+  const runMutation: MutationRunner = async (operation, options) => {
+    if (!live) return false
+    mutationController.current?.abort()
+    const controller = new AbortController()
+    mutationController.current = controller
+    const { signal } = controller
+    setActionBusy(true)
+    setActionError(null)
+    setActionNotice(null)
+    try {
+      await operation(signal)
+      if (signal.aborted) return false
+      const targetProject =
+        options?.nextProjectId !== undefined
+          ? options.nextProjectId
+          : projectFilter
+      if (options?.nextProjectId !== undefined && options.nextProjectId !== projectFilter) {
+        setProjectFilter(options.nextProjectId)
+      }
+      if (options?.selectChangeId) {
+        setSelectedId(options.selectChangeId)
+      }
+      if (options?.notice) {
+        setActionNotice(options.notice)
+      }
+      await load(undefined, targetProject)
+      return true
+    } catch (err) {
+      if (signal.aborted) return false
+      const apiErr =
+        err instanceof DeliveryApiError ? err : new DeliveryApiError(503)
+      if (apiErr.status === 401) {
+        setError(apiErr)
+      }
+      if (options?.onError) {
+        options.onError(apiErr.message)
+      } else {
+        setActionError(apiErr.message)
+      }
+      return false
+    } finally {
+      if (!signal.aborted) {
+        mutationController.current = null
+        setActionBusy(false)
+      }
+    }
+  }
+
   useEffect(() => {
     if (!live) return
     void load()
     return () => {
       current.current?.abort()
       current.current = null
+      mutationController.current?.abort()
+      mutationController.current = null
     }
   }, [live])
+
+  const anyBusy = busy || actionBusy
 
   const traces = data ? filterDeliveryTraces(data, projectFilter) : []
   const activeTrace =
@@ -649,6 +1684,8 @@ function DeliveryWorkspace({
                 const next = e.target.value
                 setProjectFilter(next)
                 setSelectedId('')
+                setActionError(null)
+                setActionNotice(null)
                 if (live) void load(undefined, next)
               }}
             >
@@ -662,8 +1699,12 @@ function DeliveryWorkspace({
           )}
           <button
             className="btn"
-            disabled={busy}
-            onClick={() => void load()}
+            disabled={anyBusy}
+            onClick={() => {
+              setActionError(null)
+              setActionNotice(null)
+              void load()
+            }}
           >
             <RefreshCw aria-hidden="true" />
             {live ? 'Refresh' : 'Reset preview'}
@@ -692,7 +1733,7 @@ function DeliveryWorkspace({
           autoComplete="off"
           onSubmit={(e) => {
             e.preventDefault()
-            if (busy) return
+            if (anyBusy) return
             const input = e.currentTarget.querySelector('input')
             if (!input) return
             const secret = input.value
@@ -727,6 +1768,35 @@ function DeliveryWorkspace({
         </form>
       )}
 
+      {live && error?.status !== 401 && (
+        <NewTraceForm
+          client={client}
+          projects={data?.projects ?? []}
+          defaultProjectId={projectFilter}
+          busy={anyBusy}
+          runMutation={runMutation}
+        />
+      )}
+
+      {live && actionNotice && (!data || traces.length === 0) && (
+        <div className="delivery-banner delivery-banner-good" role="status">
+          <CheckCircle2 aria-hidden="true" />
+          <div>
+            <strong>{actionNotice}</strong>
+          </div>
+        </div>
+      )}
+
+      {live && actionError && (!data || traces.length === 0) && (
+        <div className="delivery-banner delivery-banner-danger" role="alert">
+          <AlertOctagon aria-hidden="true" />
+          <div>
+            <strong>Delivery action rejected</strong>
+            <p>{actionError}</p>
+          </div>
+        </div>
+      )}
+
       {data && traces.length === 0 && (
         <p className="delivery-empty delivery-card">
           No delivery traces match the current filter.
@@ -749,7 +1819,11 @@ function DeliveryWorkspace({
                     'delivery-trace-item' + (selected ? ' active' : '')
                   }
                   aria-current={selected ? 'true' : undefined}
-                  onClick={() => setSelectedId(trace.changeId)}
+                  onClick={() => {
+                    setSelectedId(trace.changeId)
+                    setActionError(null)
+                    setActionNotice(null)
+                  }}
                 >
                   <div className="delivery-line spread">
                     <span className="delivery-chip">{trace.projectName}</span>
@@ -785,9 +1859,16 @@ function DeliveryWorkspace({
 
           {activeTrace && (
             <TraceDetail
+              key={activeTrace.changeId}
               trace={activeTrace}
               candidates={activeCandidates}
               receipts={activeReceipts}
+              live={live}
+              client={client}
+              busy={anyBusy}
+              actionError={actionError}
+              actionNotice={actionNotice}
+              runMutation={runMutation}
             />
           )}
         </div>

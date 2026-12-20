@@ -131,6 +131,14 @@ function asNonEmptyString(value: unknown, field: string, maxLen = 512): string {
   return cleaned
 }
 
+function identifier(value: unknown, field: string) {
+  if (typeof value !== 'string' || !value || value.length > 128 ||
+      value === '.' || value === '..' || /[\s\x00-\x1f\x7f/\\?#]/.test(value)) {
+    throw new RoomsRequestError(field + ' must be a stable identifier, not a display name')
+  }
+  return value
+}
+
 function asOptionalString(value: unknown, field: string, maxLen = 512): string | null {
   if (value === undefined || value === null) return null
   if (typeof value !== 'string') {
@@ -202,15 +210,15 @@ export function validateCreateRoomRequest(raw: unknown): CreateRoomRequest {
     }
   }
   return {
-    projectId: asNonEmptyString(raw.projectId, 'projectId', 128),
-    workRef: asNonEmptyString(raw.workRef, 'workRef', 128),
+    projectId: identifier(raw.projectId, 'projectId'),
+    workRef: identifier(raw.workRef, 'workRef'),
     kind,
     title: asNonEmptyString(raw.title, 'title', 240),
     question: asNonEmptyString(raw.question, 'question', 512),
-    presenterId: asNonEmptyString(raw.presenterId, 'presenterId', 128),
+    presenterId: identifier(raw.presenterId, 'presenterId'),
     presenterEvidence: validateEvidenceLinks(raw.presenterEvidence, 'presenterEvidence'),
     requiredRoles,
-    challengerId: asNonEmptyString(raw.challengerId, 'challengerId', 128),
+    challengerId: identifier(raw.challengerId, 'challengerId'),
     deadlineAt: asIsoTimestamp(raw.deadlineAt, 'deadlineAt'),
     outcomeRule: asNonEmptyString(raw.outcomeRule, 'outcomeRule', 512),
     idempotencyKey: asNonEmptyString(raw.idempotencyKey, 'idempotencyKey', 128),
@@ -241,7 +249,7 @@ export function validateSubmitPositionRequest(raw: unknown): SubmitPositionReque
   }
   return {
     round: raw.round,
-    participantId: asNonEmptyString(raw.participantId, 'participantId', 128),
+    participantId: identifier(raw.participantId, 'participantId'),
     role: asNonEmptyString(raw.role, 'role', 64),
     stance,
     severity,
@@ -359,7 +367,7 @@ export function validateSubmitDemoFeedbackRequest(raw: unknown): SubmitDemoFeedb
     )
   }
   return {
-    authorId: asNonEmptyString(raw.authorId, 'authorId', 128),
+    authorId: identifier(raw.authorId, 'authorId'),
     role: asNonEmptyString(raw.role, 'role', 64),
     kind,
     summary: asNonEmptyString(raw.summary, 'summary', 512),

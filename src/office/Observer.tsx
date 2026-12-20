@@ -1,4 +1,13 @@
-import { useEffect, useState, type ReactNode, type Ref } from 'react'
+import { onboardingClient, SetupError } from '../onboarding/client.ts'
+import {
+  ProjectHome,
+  Setup,
+  Welcome,
+  type Entry,
+  type Destination,
+} from '../onboarding/Setup.tsx'
+import type { Portfolio } from '../../contracts/onboarding-v1.ts'
+import { useRef, useEffect, useState, type ReactNode, type Ref } from 'react'
 import {
   Activity,
   ChevronDown,
@@ -31,7 +40,7 @@ import {
 import { Dialog, OfficeFloor, Pixel, rooms } from './presentation.tsx'
 
 const modes = {
-  live: 'Live read-only',
+  live: 'Live office',
   fixture: 'Fixture preview',
 }
 export type Mode = keyof typeof modes
@@ -87,7 +96,13 @@ type Selection =
 export function Observer({
   mode,
   source,
+  project: controlled,
+  onProject,
+  visit,
 }: {
+  project?: string
+  onProject?: (id: string) => void
+  visit: (d: Destination, id?: string) => void
   mode: 'live' | 'fixture'
   source: ReactNode
 }) {
@@ -96,7 +111,20 @@ export function Observer({
     mode === 'live' ? { status: 'loading', receipt: null } : preview('Default'),
   )
   const [now, clock] = useState(Date.now)
-  const [project, filter] = useState('')
+  const [localProject, localFilter] = useState('')
+  const project = controlled ?? localProject
+  const filter = controlled === undefined ? localFilter : onProject!
+  const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
+  const [setup, setSetup] = useState<Entry | null>(null)
+  const [attach, setAttach] = useState(false)
+  const [generation, refresh] = useState(0)
+  const [portfolioFailed, setFailed] = useState(false)
+  const picker = useRef<HTMLSelectElement>(null)
+  const pending = useRef('')
+  const revoked = useRef(false)
+  const officeClientRef = useRef<ReturnType<typeof createOfficeClient> | null>(
+    null,
+  )
   const [selection, select] = useState<Selection>(null)
   const [sessionEpoch, setSessionEpoch] = useState(0)
   const [authBusy, setAuthBusy] = useState(false)
@@ -107,17 +135,88 @@ export function Observer({
   }, [])
   useEffect(() => {
     if (mode !== 'live') return
-    const client = createOfficeClient({ onChange: update })
+    revoked.current = false
+    const client = createOfficeClient({
+      onChange: (next) => {
+        if (next.status === 'denied') deny()
+        else if (!revoked.current) update(next)
+      },
+    })
+    officeClientRef.current = client
     const changed = () => client.setVisible(!document.hidden)
     document.addEventListener('visibilitychange', changed)
     client.start(!document.hidden)
     return () => {
       document.removeEventListener('visibilitychange', changed)
+      officeClientRef.current = null
       client.stop()
     }
   }, [mode, sessionEpoch])
   const { receipt, status } = state
-  const available = receipt?.snapshot.projects ?? []
+  function deny() {
+    revoked.current = true
+    pending.current = ''
+    setPortfolio(null)
+    setSetup(null)
+    filter('')
+    select(null)
+    update({ status: 'denied', receipt: null })
+  }
+  useEffect(() => {
+    if (mode !== 'live' || status === 'denied' || status === 'loading') return
+    const controller = new AbortController()
+    onboardingClient(controller.signal)
+      .portfolio()
+      .then((data) => {
+        if (controller.signal.aborted || revoked.current) return
+        setPortfolio(data)
+        setFailed(false)
+        if (
+          pending.current &&
+          data.projects.some((p) => p.id === pending.current)
+        ) {
+          filter(pending.current)
+          pending.current = ''
+          requestAnimationFrame(() => picker.current?.focus())
+        }
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || revoked.current) return
+        if (
+          error instanceof SetupError &&
+          (error.status === 401 || error.status === 403)
+        ) {
+          deny()
+          return
+        }
+        setFailed(true)
+      })
+    return () => controller.abort()
+  }, [mode, status, generation, receipt?.receivedAtMs])
+  const observed = receipt?.snapshot.projects ?? []
+  const homes = portfolio?.projects ?? []
+  const available = [
+    ...observed,
+    ...homes.filter((p) => !observed.some((o) => o.id === p.id)),
+  ]
+  const home = homes.find((p) => p.id === project)
+  function open(entry: Entry, existing = false) {
+    setAttach(existing)
+    setSetup(entry)
+  }
+  function reload() {
+    refresh((n) => n + 1)
+  }
+  function finish(id?: string) {
+    if (id) pending.current = id
+    setSetup(null)
+    reload()
+    if (mode === 'live' && !document.hidden && officeClientRef.current) {
+      officeClientRef.current.setVisible(false)
+      officeClientRef.current.setVisible(true)
+    }
+    if (!id) requestAnimationFrame(() => picker.current?.focus())
+  }
   const current = available.find((p) => p.id === project)
   const offline = status === 'disconnected' || status === 'invalid'
   const view =
@@ -129,7 +228,7 @@ export function Observer({
       ? profiles.find((p) => p.profileId === selection.id)
       : null
   // Reconcile selections before paint. Never carry a removed ID into a later receipt.
-  if (project && !current) {
+  if (project && !current && (portfolio || mode === 'fixture')) {
     filter('')
     select(null)
   } else if (
@@ -156,10 +255,15 @@ export function Observer({
             <span>{current?.name ?? 'Portfolio'}</span>
             <ChevronDown />
             <select
+              ref={picker}
               aria-label="Select project"
               value={project}
               onChange={(e) => {
                 close()
+                if (e.target.selectedOptions[0]?.hasAttribute('data-add')) {
+                  open('choose')
+                  return
+                }
                 filter(e.target.value)
               }}
             >
@@ -169,6 +273,11 @@ export function Observer({
                   {p.name}
                 </option>
               ))}
+              {portfolio && (
+                <option value="__add__" data-add="">
+                  ＋ Add project
+                </option>
+              )}
             </select>
           </div>
         )}
@@ -198,8 +307,13 @@ export function Observer({
             <h1>{mode === 'live' ? 'Live office' : 'Office preview'}</h1>
             <span className="count">
               <Eye />
-              Read only
+              Observation
             </span>
+            {portfolio && available.length > 0 && (
+              <button className="btn" onClick={() => open('choose')}>
+                Add project
+              </button>
+            )}
           </div>
           {view && (
             <div className="row totals">
@@ -229,7 +343,7 @@ export function Observer({
             <p role="alert" className="notice row">
               <ShieldAlert />
               {authError ||
-                'Owner session required. Enter the local owner secret to view Live read-only.'}
+                'Sign in with the local owner secret to see your portfolio or add a project.'}
             </p>
             {mode === 'live' && (
               <form
@@ -296,12 +410,60 @@ export function Observer({
             </span>
           </div>
         )}
+        {mode === 'live' && portfolioFailed && (
+          <div role="alert" className="notice row">
+            Portfolio unavailable.{' '}
+            <button className="btn" onClick={reload}>
+              Retry
+            </button>
+          </div>
+        )}
+        {portfolio &&
+          !portfolioFailed &&
+          status === 'connected' &&
+          !available.length && (
+            <Welcome open={open} connected={!!portfolio.repositories.length} />
+          )}
+        {portfolio && home && (
+          <ProjectHome
+            home={home}
+            observing={portfolio.observing}
+            open={(entry) => open(entry, true)}
+            visit={visit}
+          />
+        )}
+        {portfolio && !project && homes.length > 0 && (
+          <div className="intake intake-home">
+            <h2>Your projects</h2>
+            <div className="intake-actions">
+              {homes.map((p) => (
+                <button key={p.id} className="btn" onClick={() => filter(p.id)}>
+                  {p.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {setup && portfolio && (!attach || home) && (
+          <Setup
+            entry={setup}
+            home={attach ? home : undefined}
+            data={portfolio}
+            close={() => finish()}
+            saved={finish}
+            denied={deny}
+            visit={visit}
+            refresh={reload}
+          />
+        )}
         {view &&
           (!view.projects.length ? (
-            <p className="notice row" role="status">
-              <FolderKanban />
-              No projects to display.
-            </p>
+            mode === 'live' ? null : (
+              <p className="notice row" role="status">
+                <FolderKanban />
+                No projects to display.
+              </p>
+            )
           ) : (
             <div className="office-grid">
               <div className="office-sidebar">

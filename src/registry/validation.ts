@@ -186,6 +186,7 @@ const agent = shape({
   alreadyBoundToProjectId: nullable(id),
   disabled: bool,
   overBudget: bool,
+  state: optional((v) => typeof v === 'string'),
 })
 const config = {
   projects: array(project),

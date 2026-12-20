@@ -220,7 +220,7 @@ function ProjectForm({
           value={item?.riskTier}
         />
       </div>
-      <h3>Project limits</h3>
+      <h3>Project limits</h3><p>Zero means no cap for spend or tokens.</p>
       <div className="rg-pair">
         <Field
           name="maxSpendUsd"

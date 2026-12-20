@@ -25,6 +25,7 @@ export type PollerLogEvent = {
 export type PollerLogger = (event: PollerLogEvent) => void
 
 export type DamPollerOptions = {
+  disabled?: boolean
   adapter: DamCliAdapter
   bindings: BindingEntry[]
   pollIntervalMs?: number
@@ -49,6 +50,7 @@ export type PollerHealth = {
 }
 
 export type DamPoller = {
+  replaceBindings?(entries: BindingEntry[]): void
   start(): void
   stop(): void
   pollOnce(): Promise<void>
@@ -161,7 +163,6 @@ function toUnavailable(previous: ProjectView | undefined, group: ProjectGroup): 
 export function createDamPoller(options: DamPollerOptions): DamPoller {
   const {
     adapter,
-    bindings,
     pollIntervalMs = 8_000,
     commandTimeoutMs = 10_000,
     sessionConcurrency = 4,
@@ -169,13 +170,12 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
     logger = defaultLogger,
   } = options
 
-  const projectGroups = groupBindingsByProject(bindings)
-  const bindingToProjectId = new Map<string, string>()
-  for (const binding of bindings) {
-    if (!bindingToProjectId.has(binding.bindingId)) {
-      bindingToProjectId.set(binding.bindingId, binding.projectId)
-    }
-  }
+  let bindings = options.bindings
+  let projectGroups = groupBindingsByProject(bindings)
+  const agentId = (b: BindingEntry) => b.damAgentId ?? b.bindingId
+  const index = () => new Map(bindings.map((b) => [agentId(b), b.projectId]))
+  let bindingToProjectId = index()
+  let generation = 0
   const cache = new Map<string, ProjectView>()
   let discoveredAgents: DiscoveredDamAgent[] = []
 
@@ -183,11 +183,13 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
   let activePoll: Promise<void> | null = null
   let activeAbort: AbortController | null = null
   let pollerRunning = false
-  let hasCompletedPoll = false
+  let hasCompletedPoll = !!options.disabled
   let lastPollAt: string | null = null
   let lastPollDurationMs: number | null = null
 
   async function executePollCycle(): Promise<void> {
+    if (options.disabled) return
+    const current = generation
     const startMs = clock()
     const abort = new AbortController()
     activeAbort = abort
@@ -198,6 +200,7 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
         adapter.listPendingApprovals({ timeoutMs: commandTimeoutMs, signal: abort.signal }),
       ])
 
+      if (current !== generation) return
       if (agentsResult.status === 'rejected' || approvalsResult.status === 'rejected') {
         const failedReason =
           agentsResult.status === 'rejected'
@@ -244,6 +247,10 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
       for (const agent of agents) {
         if (agent && typeof agent.id === 'string' && agent.id.length > 0) {
           presentAgentIds.add(agent.id)
+          const agentState =
+            typeof agent.state === 'string' && agent.state.trim().length > 0
+              ? agent.state.trim()
+              : undefined
           nextDiscovered.push({
             damAgentId: agent.id,
             displayLabel:
@@ -253,6 +260,7 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
             alreadyBoundToProjectId: bindingToProjectId.get(agent.id) ?? null,
             disabled: Boolean(agent.disabled),
             overBudget: Boolean(agent.overBudget),
+            ...(agentState !== undefined ? { state: agentState } : {}),
           })
         }
       }
@@ -260,11 +268,7 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
 
       // Only query sessions for bound agents that are actually in the inventory.
       const boundAgentIdsToPoll = Array.from(
-        new Set(
-          bindings
-            .map((b) => b.bindingId)
-            .filter((id) => presentAgentIds.has(id)),
-        ),
+        new Set(bindings.map(agentId).filter((id) => presentAgentIds.has(id))),
       )
 
       const sessionResults = await runWithConcurrency(
@@ -277,6 +281,7 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
           }),
       )
 
+      if (current !== generation) return
       const sessionsByAgentId = new Map<string, RawDamSession[]>()
       const sessionErrorByAgentId = new Map<string, DamAdapterErrorCode>()
 
@@ -293,7 +298,7 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
 
       for (const group of projectGroups) {
         const groupErrors = group.bindings
-          .map((b) => sessionErrorByAgentId.get(b.bindingId))
+          .map((b) => sessionErrorByAgentId.get(agentId(b)))
           .filter((code): code is DamAdapterErrorCode => code !== undefined)
 
         if (groupErrors.some((code) => isAuthError(code))) {
@@ -361,8 +366,27 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
   }
 
   return {
+    replaceBindings(entries) {
+      if (JSON.stringify(entries) === JSON.stringify(bindings)) return
+      generation++
+      bindings = entries
+      projectGroups = groupBindingsByProject(bindings)
+      bindingToProjectId = index()
+      cache.clear()
+      discoveredAgents = []
+      activeAbort?.abort()
+      if (pollerRunning && !options.disabled) {
+        if (activePoll) {
+          void activePoll.then(() => {
+            if (pollerRunning && !options.disabled) void pollOnce()
+          })
+        } else {
+          void pollOnce()
+        }
+      }
+    },
     start(): void {
-      if (pollerRunning) return
+      if (pollerRunning || options.disabled) return
       pollerRunning = true
       void adapter.getCliVersion()
       void pollOnce()

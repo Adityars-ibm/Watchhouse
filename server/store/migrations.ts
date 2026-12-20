@@ -660,6 +660,33 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 6,
+    name: 'project_onboarding',
+    sql: `
+      CREATE TABLE project_intake (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id),
+        owner_id TEXT NOT NULL, goal TEXT NOT NULL, repository_id TEXT,
+        review_json TEXT, room_id TEXT,
+        UNIQUE(owner_id, repository_id)
+      );
+      CREATE TABLE onboarding_receipts (
+        owner_id TEXT NOT NULL, operation TEXT NOT NULL, request_key TEXT NOT NULL,
+        payload_hash TEXT NOT NULL, result_id TEXT NOT NULL,
+        PRIMARY KEY(owner_id, operation, request_key)
+      );
+    `,
+  },
+  {
+    version: 7,
+    name: 'team_work',
+    sql: `CREATE TABLE team_work (
+      run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, room_id TEXT NOT NULL,
+      stage TEXT NOT NULL, agent_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+      source_run TEXT, output TEXT, approved INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX team_room ON team_work(project_id,room_id);`,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync, clock: () => number = Date.now): void {

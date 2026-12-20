@@ -56,6 +56,8 @@ export type McpTokenPrincipal = {
 }
 
 export type WatchhouseMcpHandlerOptions = {
+  ownerId?: string
+  canSubmitPosition?: (principal: McpTokenPrincipal, role: string) => boolean
   handoffService?: McpHandoffService
   roomsService?: RoomsService
   deliveryService?: DeliveryService
@@ -657,7 +659,30 @@ export function createWatchhouseMcpHandler(
           ...args,
           participantId: principal.participantId,
         })
-        const result = roomsService.submitPosition(roomId, payload)
+        const room = roomsService
+          .getSnapshot({
+            projectId: principal.projectId,
+            ownerId: options.ownerId,
+          })
+          .rooms.find((r) => r.id === roomId && r.projectId === principal.projectId)
+        if (
+          !room ||
+          (principal.role && principal.role !== payload.role) ||
+          (room.workRef === 'intake-' + room.projectId &&
+            (!options.canSubmitPosition?.(principal, payload.role) ||
+              (payload.role === 'manager' ? room.presenterId : room.challengerId) !==
+                principal.participantId))
+        ) {
+          sendJsonRpcError(
+            res,
+            403,
+            id,
+            JSON_RPC_FORBIDDEN,
+            'Forbidden: room or role outside participant scope',
+          )
+          return
+        }
+        const result = roomsService.submitPosition(roomId, payload, options.ownerId)
         // Blind round-1 invariant: return only submission metadata and room phase,
         // never echoing other participants' positions or raw submission text.
         sendToolResult(res, id, {

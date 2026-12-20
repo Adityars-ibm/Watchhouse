@@ -220,3 +220,70 @@ test('poller marks only the failing project unavailable on single-agent session 
   assert.equal(betaSnap.projects[0].observedAt, null)
   assert.deepEqual(betaSnap.projects[0].agents, [])
 })
+
+test('poller populates optional agent state and triggers immediate poll on replaceBindings when running', async () => {
+  let listCalls = 0
+  const adapter = {
+    async listAgents() {
+      listCalls += 1
+      return [
+        { id: 'agent-alpha-1', name: 'Dammy', state: ' running ' },
+        { id: 'agent-beta-1', name: 'Nova', state: 'hibernated' },
+        { id: 'agent-unknown-1', name: 'Echo', state: '   ' },
+        { id: 'agent-missing-1', name: 'Ghost' },
+      ]
+    },
+    async listPendingApprovals() {
+      return []
+    },
+    async listSessions() {
+      return []
+    },
+    async getCliVersion() {
+      return '0.3.5'
+    },
+    getDetectedVersions() {
+      return { cliVersion: '0.3.5', serverVersion: '0.3.7' }
+    },
+  }
+
+  const poller = createDamPoller({
+    adapter,
+    bindings: [BINDINGS[0]],
+    pollIntervalMs: 60_000,
+  })
+  try {
+    poller.start()
+    await poller.pollOnce()
+    const discovered = poller.getDiscoveredAgents()
+    assert.equal(discovered.find((a) => a.damAgentId === 'agent-alpha-1')?.state, 'running')
+    assert.equal(discovered.find((a) => a.damAgentId === 'agent-beta-1')?.state, 'hibernated')
+    assert.equal('state' in discovered.find((a) => a.damAgentId === 'agent-unknown-1'), false)
+    assert.equal('state' in discovered.find((a) => a.damAgentId === 'agent-missing-1'), false)
+    assert.equal(listCalls, 1)
+
+    poller.replaceBindings(BINDINGS)
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(listCalls, 2)
+    assert.equal(poller.getSnapshotForOwner('owner-2').projects[0].agents.length, 1)
+  } finally {
+    poller.stop()
+  }
+
+  let disabledCalls = 0
+  const disabledPoller = createDamPoller({
+    disabled: true,
+    adapter: {
+      ...adapter,
+      async listAgents() {
+        disabledCalls += 1
+        return []
+      },
+    },
+    bindings: [BINDINGS[0]],
+  })
+  disabledPoller.start()
+  disabledPoller.replaceBindings(BINDINGS)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(disabledCalls, 0)
+})

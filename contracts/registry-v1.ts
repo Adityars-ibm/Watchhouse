@@ -140,6 +140,7 @@ export type DiscoveredDamAgent = {
   alreadyBoundToProjectId: string | null
   disabled: boolean
   overBudget: boolean
+  state?: string
 }
 
 export type PolicyViolation = {

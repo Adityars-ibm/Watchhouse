@@ -20,6 +20,7 @@ export type RoomId =
   | 'review'
 
 export type BindingEntry = {
+  damAgentId?: string
   projectId: string
   projectName: string
   profileId: string
@@ -244,6 +245,18 @@ export async function validateBindingsConfig(
     }
   }
   return validateBindingsConfigFallback(input)
+}
+
+// A missing default file is valid on a fresh install. An explicit path must resolve.
+export async function loadStartupBindings(
+  configuredPath?: string,
+  defaultPath = 'bindings.local.json',
+): Promise<ValidationResult<BindingsConfig>> {
+  const path = configuredPath?.trim()
+  if (!path && !existsSync(defaultPath)) {
+    return { ok: true, value: { schemaVersion: 1, bindings: [] } }
+  }
+  return loadBindingsConfigFromFile(path || defaultPath)
 }
 
 export async function loadBindingsConfigFromFile(

@@ -1002,3 +1002,142 @@ test('HTTP validation, auth, origin, 404, 409, and 422 error responses', async (
     await ctx.close()
   }
 })
+
+test('recordDecision writes a project_decision memory record once when memoryStore is provided', () => {
+  const now = Date.parse('2026-12-19T13:00:00Z')
+  const clock = () => now
+  const registryStore = openRegistryStore({ dbPath: ':memory:', clock })
+  try {
+    const inboxStore = createMemoryInboxStore({
+      db: registryStore.db,
+      transaction: registryStore.transaction,
+      clock,
+    })
+    const roomsStore = createRoomsStore({
+      db: registryStore.db,
+      transaction: registryStore.transaction,
+      clock,
+    })
+    const roomsWithMemory = createRoomsService({
+      store: roomsStore,
+      registryStore,
+      inboxStore,
+      memoryStore: inboxStore,
+      clock,
+      getProjectName: () => 'Watchhouse',
+    })
+    const roomsWithoutMemory = createRoomsService({
+      store: roomsStore,
+      registryStore,
+      inboxStore,
+      clock,
+      getProjectName: () => 'Watchhouse',
+    })
+
+    const created = roomsWithMemory.createRoom({
+      projectId: 'proj-alpha',
+      workRef: 'spec-mem-1',
+      kind: 'planning',
+      title: 'Cache invalidation policy',
+      question: 'Use write-through or TTL expiry?',
+      presenterId: 'lead',
+      presenterEvidence: [],
+      requiredRoles: ['qa'],
+      challengerId: 'qa-1',
+      deadlineAt: new Date(now + 3_600_000).toISOString(),
+      outcomeRule: 'explicit_owner',
+      idempotencyKey: 'mem-room-create-1',
+    })
+    roomsWithMemory.submitPosition(created.room.id, {
+      round: 1,
+      participantId: 'qa-1',
+      role: 'qa',
+      stance: 'accept',
+      severity: 'info',
+      summary: 'TTL expiry is simple and observable',
+      evidence: [],
+      idempotencyKey: 'mem-pos-1',
+    })
+    roomsWithMemory.revealRound(created.room.id, { idempotencyKey: 'mem-rev-1' })
+
+    const decided = roomsWithMemory.recordDecision(
+      created.room.id,
+      {
+        outcome: 'accept',
+        rationale: 'Adopt 5-minute TTL with manual purge endpoint',
+        dissent: [],
+        revisitTrigger: 'P95 stale reads > 1%',
+        actionItems: ['Add purge route'],
+        idempotencyKey: 'mem-dec-1',
+      },
+      'owner-1',
+    )
+    assert.equal(decided.noOp, false)
+    assert.ok(decided.decision)
+
+    const records = inboxStore.listMemoryRecords()
+    assert.equal(records.length, 1)
+    const rec = records[0]
+    assert.equal(rec.layer, 'project_decision')
+    assert.equal(rec.kind, 'decision')
+    assert.equal(rec.projectId, 'proj-alpha')
+    assert.equal(rec.trustStatus, 'reviewed')
+    assert.equal(rec.reviewedBy, 'owner-1')
+    assert.ok(rec.title.includes('Cache invalidation policy'))
+    assert.ok(rec.summary.includes(decided.decision.decisionId))
+    assert.ok(rec.summary.includes('5-minute TTL'))
+    assert.ok(rec.sources.some((s) => s.label.includes(created.room.id)))
+
+    // Deduplicated repeat acceptance must not insert a second memory record
+    const replay = roomsWithMemory.recordDecision(
+      created.room.id,
+      {
+        outcome: 'accept',
+        rationale: 'Adopt 5-minute TTL with manual purge endpoint',
+        dissent: [],
+        actionItems: ['Add purge route'],
+        idempotencyKey: 'mem-dec-2',
+      },
+      'owner-1',
+    )
+    assert.equal(replay.noOp, true)
+    assert.equal(inboxStore.listMemoryRecords().length, 1)
+
+    // Omitting memoryStore does not write any new memory record
+    const room2 = roomsWithoutMemory.createRoom({
+      projectId: 'proj-alpha',
+      workRef: 'spec-mem-2',
+      kind: 'planning',
+      title: 'No memory store room',
+      question: 'Should we skip memory write?',
+      presenterId: 'lead',
+      presenterEvidence: [],
+      requiredRoles: ['qa'],
+      challengerId: 'qa-1',
+      deadlineAt: new Date(now + 3_600_000).toISOString(),
+      outcomeRule: 'explicit_owner',
+      idempotencyKey: 'mem-room-create-2',
+    })
+    roomsWithoutMemory.submitPosition(room2.room.id, {
+      round: 1,
+      participantId: 'qa-1',
+      role: 'qa',
+      stance: 'accept',
+      severity: 'info',
+      summary: 'Looks good',
+      evidence: [],
+      idempotencyKey: 'mem-pos-2',
+    })
+    roomsWithoutMemory.revealRound(room2.room.id, { idempotencyKey: 'mem-rev-2' })
+    roomsWithoutMemory.recordDecision(room2.room.id, {
+      outcome: 'accept',
+      rationale: 'Approved without memoryStore',
+      dissent: [],
+      actionItems: [],
+      idempotencyKey: 'mem-dec-3',
+    })
+    assert.equal(inboxStore.listMemoryRecords().length, 1)
+  } finally {
+    registryStore.close()
+  }
+})

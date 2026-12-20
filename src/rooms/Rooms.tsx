@@ -1,3 +1,4 @@
+import { TeamWork } from '../onboarding/Workflow.tsx'
 import { useEffect, useRef, useState } from 'react'
 import {
   AlertOctagon,
@@ -296,10 +297,7 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
   const showDemoSection = room.kind === 'demo' || room.demoFeedback.length > 0
 
   return (
-    <article
-      className="rooms-detail"
-      aria-labelledby={`room-title-${room.id}`}
-    >
+    <article className="rooms-detail" aria-labelledby={`room-title-${room.id}`}>
       <div className="rooms-detail-head">
         <div className="rooms-line spread">
           <div className="rooms-line">
@@ -420,7 +418,10 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
         </div>
       )}
 
-      <section className="rooms-section" aria-label="Independent submission status">
+      <section
+        className="rooms-section"
+        aria-label="Independent submission status"
+      >
         <div className="rooms-line spread">
           <h3>
             <UserCheck aria-hidden="true" />
@@ -486,8 +487,8 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
           <div className="rooms-sealed">
             <LockKeyhole aria-hidden="true" />
             <p>
-              No position content is rendered during Blind Round 1.
-              Independent responses unlock together at reveal.
+              No position content is rendered during Blind Round 1. Independent
+              responses unlock together at reveal.
             </p>
           </div>
         ) : totalRevealed === 0 ? (
@@ -546,10 +547,12 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
 }
 
 function RoomsWorkspace({
+  initialRoom,
   live,
   fixtureName,
 }: {
   live: boolean
+  initialRoom?: string
   fixtureName: RoomFixtureName
 }) {
   const [client] = useState(() => createRoomsClient())
@@ -560,7 +563,7 @@ function RoomsWorkspace({
   const [busy, setBusy] = useState(false)
   const [projectFilter, setProjectFilter] = useState('')
   const [kindFilter, setKindFilter] = useState<MeetingRoomKind | 'all'>('all')
-  const [selectedId, setSelectedId] = useState('')
+  const [selectedId, setSelectedId] = useState(initialRoom ?? '')
   const current = useRef<AbortController | null>(null)
 
   async function load(
@@ -587,8 +590,7 @@ function RoomsWorkspace({
       setError(null)
     } catch (err) {
       if (signal.aborted) return
-      const apiErr =
-        err instanceof RoomsApiError ? err : new RoomsApiError(503)
+      const apiErr = err instanceof RoomsApiError ? err : new RoomsApiError(503)
       setData(null)
       setError(apiErr)
     } finally {
@@ -611,6 +613,12 @@ function RoomsWorkspace({
   const filtered = data ? filterRooms(data, projectFilter, kindFilter) : []
   const activeRoom =
     filtered.find((r) => r.id === selectedId) ?? filtered[0] ?? null
+  useEffect(() => {
+    if (!live || busy || !activeRoom || !isBlindRound(activeRoom) ||
+        !activeRoom.submissionStatuses.some(s=>!s.submitted)) return
+    const timer = setTimeout(()=>void load(), 5000)
+    return ()=>clearTimeout(timer)
+  }, [live,busy,activeRoom,projectFilter])
   const uniqueSnapshotIntents = data
     ? deduplicatedIntents(data.issueIntents)
     : []
@@ -627,8 +635,7 @@ function RoomsWorkspace({
             <>
               <span className="rooms-stat-pill">
                 <Sparkles aria-hidden="true" />
-                {data.rooms.length}{' '}
-                {data.rooms.length === 1 ? 'room' : 'rooms'}
+                {data.rooms.length} {data.rooms.length === 1 ? 'room' : 'rooms'}
               </span>
               {blindCount > 0 && (
                 <span className="rooms-stat-pill rooms-stat-blind">
@@ -674,11 +681,7 @@ function RoomsWorkspace({
               ))}
             </select>
           )}
-          <button
-            className="btn"
-            disabled={busy}
-            onClick={() => void load()}
-          >
+          <button className="btn" disabled={busy} onClick={() => void load()}>
             <RefreshCw aria-hidden="true" />
             {live ? 'Refresh' : 'Reset preview'}
           </button>
@@ -699,7 +702,13 @@ function RoomsWorkspace({
               setSelectedId('')
             }}
           >
-            All ({data.rooms.filter((r) => !projectFilter || r.projectId === projectFilter).length})
+            All (
+            {
+              data.rooms.filter(
+                (r) => !projectFilter || r.projectId === projectFilter,
+              ).length
+            }
+            )
           </button>
           {ROOM_KINDS.map((kind) => {
             const count = filterRooms(data, projectFilter, kind).length
@@ -791,9 +800,7 @@ function RoomsWorkspace({
               return (
                 <button
                   key={room.id}
-                  className={
-                    'rooms-agenda-item' + (selected ? ' active' : '')
-                  }
+                  className={'rooms-agenda-item' + (selected ? ' active' : '')}
                   aria-current={selected ? 'true' : undefined}
                   onClick={() => setSelectedId(room.id)}
                 >
@@ -816,7 +823,9 @@ function RoomsWorkspace({
                       {sub.submitted}/{sub.total} responded
                     </small>
                     {room.implementationPausedForSpec ? (
-                      <small className="rooms-flag-scope">Paused for spec</small>
+                      <small className="rooms-flag-scope">
+                        Paused for spec
+                      </small>
                     ) : room.escalatedInboxRequestId ? (
                       <small className="rooms-flag-danger">Escalated</small>
                     ) : room.issueIntents.length > 0 ? (
@@ -831,7 +840,124 @@ function RoomsWorkspace({
               )
             })}
           </aside>
-          {activeRoom && <RoomDetail room={activeRoom} />}
+          {activeRoom && (
+            <div className="rooms-stack">
+              <RoomDetail room={activeRoom} />
+              {live &&
+                activeRoom.kind === 'planning' &&
+                activeRoom.decision?.outcome === 'accept' && (
+                  <TeamWork key={activeRoom.id} room={activeRoom} />
+                )}
+              {live &&
+                activeRoom.kind === 'planning' &&
+                !activeRoom.decision &&
+                !isDeadlocked(activeRoom) && (
+                  <section className="rooms-card">
+                    {isBlindRound(activeRoom) ? (
+                      <button
+                        className="btn"
+                        disabled={
+                          busy ||
+                          activeRoom.submissionStatuses.some(
+                            (s) => !s.submitted,
+                          )
+                        }
+                        onClick={() =>
+                          void load(async (signal) => {
+                            await client.reveal(activeRoom.id, signal)
+                          })
+                        }
+                      >
+                        Reveal responses
+                      </button>
+                    ) : (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault()
+                          const form = new FormData(e.currentTarget)
+                          const choice = (
+                            e.nativeEvent as SubmitEvent
+                          ).submitter?.getAttribute('value')
+                          if (
+                            choice !== 'accept' &&
+                            choice !== 'revise' &&
+                            choice !== 'defer' &&
+                            choice !== 'decline'
+                          )
+                            return
+                          const outcome = choice
+                          const rationale = String(
+                            form.get('reason') ?? '',
+                          ).trim()
+                          if (!rationale) return
+                          void load(async (signal) => {
+                            await client.recordDecision(
+                              activeRoom.id,
+                              {
+                                outcome,
+                                rationale,
+                                dissent: activeRoom.revealedPositions
+                                  .filter((p) => p.stance !== 'accept')
+                                  .map((p) => p.summary),
+                                issueTitle:
+                                  activeRoom.title === 'First planning meeting'
+                                    ? activeRoom.question.slice(0, 200)
+                                    : activeRoom.title,
+                                issueSummary: activeRoom.question.slice(0, 500),
+                                actionItems:
+                                  outcome === 'revise'
+                                    ? [
+                                        {
+                                          owner: activeRoom.presenterId,
+                                          summary: rationale,
+                                          dueCondition:
+                                            'Before reconsideration',
+                                        },
+                                      ]
+                                    : [],
+                                idempotencyKey: crypto.randomUUID(),
+                              },
+                              signal,
+                            )
+                          })
+                        }}
+                      >
+                        <label>
+                          Decision rationale
+                          <input name="reason" required maxLength={500} />
+                        </label>
+                        <div className="rooms-line">
+                          <button
+                            className="btn"
+                            disabled={busy}
+                            value="revise"
+                          >
+                            Request more evidence
+                          </button>
+                          <button
+                            className="btn primary"
+                            disabled={busy || hasUnresolvedVeto(activeRoom)}
+                            value="accept"
+                          >
+                            Accept plan
+                          </button>
+                          <button
+                            className="btn"
+                            disabled={busy}
+                            value="decline"
+                          >
+                            Decline
+                          </button>
+                          <button className="btn" disabled={busy} value="defer">
+                            Defer planning
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </section>
+                )}
+            </div>
+          )}
         </div>
       )}
 
@@ -862,10 +988,12 @@ function RoomsWorkspace({
 }
 
 export function Rooms({
+  initialRoom,
   back,
   live: controlledLive,
   onLiveChange,
 }: {
+  initialRoom?: string
   back: () => void
   live?: boolean
   onLiveChange?: (live: boolean) => void
@@ -895,6 +1023,7 @@ export function Rooms({
       }
     >
       <RoomsWorkspace
+        initialRoom={initialRoom}
         key={live ? 'live' : scenario}
         live={live}
         fixtureName={scenario}

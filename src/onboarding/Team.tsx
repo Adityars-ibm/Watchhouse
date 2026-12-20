@@ -1,0 +1,228 @@
+import { StarterTeam } from './StarterTeam.tsx'
+import { useEffect, useState } from 'react'
+import type { Home } from '../../contracts/onboarding-v1.ts'
+import type {
+  RegistryPlanRequest,
+  RegistrySnapshot,
+  RegistryPlanDiff,
+} from '../../contracts/registry-v1.ts'
+import { registryClient, RegistryError } from '../registry/client.ts'
+import { Editor, title, type Edit } from '../registry/Editors.tsx'
+import { Comparison, Policies } from '../registry/Comparison.tsx'
+import { Pixel } from '../office/presentation.tsx'
+
+export function Team({
+  home,
+  close,
+  registry,
+  denied,
+}: {
+  home: Home
+  close: () => void
+  registry: () => void
+  denied: () => void
+}) {
+  const [controller] = useState(() => new AbortController())
+  const [api] = useState(() => registryClient(controller.signal))
+  const [snapshot, load] = useState<RegistrySnapshot>()
+  const [draft, stage] = useState<RegistryPlanRequest>()
+  const [edit, open] = useState<Edit>()
+  const [plan, preview] = useState<RegistryPlanDiff | null>(null)
+  const [key, setKey] = useState('')
+  const [error, fail] = useState('')
+  const [busy, work] = useState(false)
+  async function run(fn: () => Promise<void>) {
+    fail('')
+    work(true)
+    try {
+      await fn()
+    } catch (err) {
+      if (controller.signal.aborted) return
+      if (
+        err instanceof RegistryError &&
+        (err.status === 401 || err.status === 403)
+      ) {
+        denied()
+        return
+      }
+      if (err instanceof RegistryError && err.diff) preview(err.diff)
+      fail(
+        err instanceof RegistryError
+          ? err.message
+          : 'Unable to load team settings.',
+      )
+    } finally {
+      work(false)
+    }
+  }
+  useEffect(() => {
+    void run(async () => {
+      const snap = await api.load()
+      const { revision, projects, profiles, bindings } = snap
+      load(snap)
+      stage({
+        expectedRevision: revision,
+        projects: [...projects].sort(
+          (a, b) => Number(b.id === home.id) - Number(a.id === home.id),
+        ),
+        profiles,
+        bindings,
+      })
+    })
+    return () => controller.abort()
+  }, [])
+  const project = draft?.projects.find((p) => p.id === home.id)
+  const desk =
+    draft?.bindings.filter(
+      (b) => b.projectId === home.id && b.status === 'active',
+    ) ?? []
+  const ui = /front.?end|interface|react|design|mobile/i.test(
+    home.goal +
+      ' ' +
+      home.review?.report.findings.find((f) => f.category === 'Dependencies')
+        ?.text,
+  )
+  const roles = [
+    'Manager',
+    'Research',
+    'Architect',
+    ui ? 'UI' : 'Backend',
+    'QA',
+  ]
+  return (
+    <div className="registry intake-team">
+      <p>Suggested roles for {home.name}</p>
+      <b>{roles.join(' · ')}</b>
+      <p>
+        Start planning with a manager and researcher. Each needs an isolated DAM
+        agent. New reviewers start in shadow mode.
+      </p>
+      {error && <p role="alert">{error}</p>}
+      {busy && <p role="status">Checking Registry…</p>}
+      {snapshot && draft && project && (
+        <>
+          {!desk.length && !key && (
+            <StarterTeam
+              project={project}
+              agents={snapshot.discoveredAgents}
+              draft={draft}
+              stage={(next) => {
+                stage(next)
+                preview(null)
+                setKey(crypto.randomUUID())
+              }}
+            />
+          )}
+          <h3>Desk preview · {desk.length} assigned</h3>
+          {desk.map((b, i) => (
+            <button
+              className="intake-desk"
+              disabled={busy}
+              key={b.bindingId}
+              onClick={() => open({ kind: 'binding', item: b })}
+            >
+              <Pixel look={i % 10} />
+              <span>
+                {draft.profiles.find((p) => p.id === b.profileId)?.name} ·{' '}
+                {title(b.role)}
+                <small>
+                  {b.flavour.label} · {b.reviewMode}
+                </small>
+              </span>
+            </button>
+          ))}
+          {!snapshot.discoveredAgents.length && (
+            <p>No agents discovered. Connect DAM before assigning profiles.</p>
+          )}
+          <div className="intake-actions">
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() => open({ kind: 'profile' })}
+            >
+              New profile
+            </button>
+            <button
+              className="btn"
+              disabled={
+                busy ||
+                !draft.profiles.length ||
+                !snapshot.discoveredAgents.length
+              }
+              onClick={() => open({ kind: 'binding' })}
+            >
+              Assign profile
+            </button>
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() => open({ kind: 'project', item: project })}
+            >
+              Edit permissions and limits
+            </button>
+          </div>
+          <details>
+            <summary>How much can agents do?</summary>
+            {[
+              'Observe authorized activity',
+              'Suggest proposals on demand',
+              'Develop changes for human merge',
+              'Deliver approved low-risk changes',
+              'Operate scheduled workflows',
+            ].map((s, i) => (
+              <p key={s}>
+                {i} · {s}
+              </p>
+            ))}
+            <p>
+              For planning, allow the plan action, choose optional limits and allow two concurrent runs.
+            </p>
+          </details>
+          {key && (
+            <>
+              <Comparison
+                plan={plan}
+                busy={busy}
+                dryRun={() =>
+                  void run(async () => preview(await api.plan(draft)))
+                }
+                apply={() =>
+                  void run(async () => {
+                    await api.apply({ ...draft, idempotencyKey: key }, plan)
+                    close()
+                  })
+                }
+              />
+              <Policies
+                draft={draft}
+                previews={plan?.effectivePreviews ?? []}
+              />
+            </>
+          )}
+          {edit && (
+            <Editor
+              edit={edit}
+              draft={draft}
+              snapshot={snapshot}
+              close={() => open(undefined)}
+              stage={(next) => {
+                stage(next)
+                preview(null)
+                open(undefined)
+                setKey(crypto.randomUUID())
+              }}
+            />
+          )}
+        </>
+      )}
+      <div className="intake-actions">
+        <button className="btn" onClick={close}>
+          {key ? 'Discard draft' : 'Skip for now'}
+        </button>
+        <button className="btn" onClick={registry}>
+          Open Registry
+        </button>
+      </div>
+    </div>
+  )
+}

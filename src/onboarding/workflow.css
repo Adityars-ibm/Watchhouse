@@ -1,0 +1,63 @@
+.workflow {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+  margin-block: 12px;
+  overflow-wrap: anywhere;
+}
+.workflow summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+.workflow form,
+.workflow article {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #8594a74d;
+  min-width: 0;
+}
+.workflow label {
+  display: grid;
+  gap: 5px;
+  flex: 1 1 140px;
+  font-size: 13px;
+  min-width: 0;
+}
+.workflow :is(input, select, textarea),
+.rooms-card input[name='reason'] {
+  width: 100%;
+  min-width: 0;
+  padding: 9px;
+  color: inherit;
+  background: #8796b016;
+  border: 1px solid #8594a775;
+  border-radius: 6px;
+  font: inherit;
+}
+.workflow .btn {
+  justify-self: start;
+}
+.workflow pre {
+  max-height: 420px;
+  white-space: pre-wrap;
+  overflow: auto;
+  padding: 14px;
+  background: #8796b014;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.workflow a {
+  color: inherit;
+  text-decoration: underline;
+}
+.work-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.workflow [role='alert'] {
+  color: #dc6549;
+}

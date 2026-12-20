@@ -3,19 +3,24 @@ import { validateDeliverySnapshot } from './validation.ts'
 
 export class DeliveryApiError extends Error {
   readonly status: number
-  constructor(status: number) {
+  constructor(status: number, detail?: string) {
     super(
-      status === 401
-        ? 'Owner session required.'
-        : status === 403
-          ? 'Access denied. Check your project permissions.'
-          : status === 409
-            ? 'Delivery state changed. Refresh before trying again.'
-            : status === 422
-              ? 'Request rejected by delivery gate invariants.'
-              : status === 200
-                ? 'Invalid governed delivery response from Watchhouse.'
-                : 'Live delivery unavailable. Check server connection and retry.',
+      detail ||
+        (status === 400
+          ? 'Invalid delivery request. Check required fields and try again.'
+          : status === 401
+            ? 'Owner session required.'
+            : status === 403
+              ? 'Access denied. Check your project permissions.'
+              : status === 404
+                ? 'Delivery trace or pull request not found. Refresh and try again.'
+                : status === 409
+                  ? 'Delivery state changed. Refresh before trying again.'
+                  : status === 422
+                    ? 'Request rejected by delivery gate invariants.'
+                    : status === 200
+                      ? 'Invalid governed delivery response from Watchhouse.'
+                      : 'Live delivery unavailable. Check server connection and retry.'),
     )
     this.status = status
   }
@@ -48,7 +53,32 @@ export function createDeliveryClient(fetchImpl: typeof fetch = fetch) {
     } catch {
       throw new DeliveryApiError(503)
     }
-    if (!response.ok) throw new DeliveryApiError(response.status)
+    if (!response.ok) {
+      let detail: string | undefined
+      if (
+        response.status === 400 ||
+        response.status === 403 ||
+        response.status === 404 ||
+        response.status === 409 ||
+        response.status === 422
+      ) {
+        try {
+          const payload = (await response.json()) as unknown
+          if (
+            typeof payload === 'object' &&
+            payload !== null &&
+            'message' in payload &&
+            typeof (payload as { message?: unknown }).message === 'string'
+          ) {
+            const msg = (payload as { message: string }).message.trim()
+            if (msg.length > 0) detail = msg.slice(0, 300)
+          }
+        } catch {
+          // ignore non-JSON error body
+        }
+      }
+      throw new DeliveryApiError(response.status, detail)
+    }
     return response
   }
 

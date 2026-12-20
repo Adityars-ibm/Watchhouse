@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { OwnerInboxRequest } from '../../contracts/inbox-v1.ts'
 import type {
   BudgetUsage,
   CommandReceipt,
@@ -12,10 +13,12 @@ import type {
   ServerCapabilities,
   SupervisedRunView,
 } from '../../contracts/run-control-v2.ts'
+import { DamAdapterError } from '../dam/cli-adapter.ts'
 import { hashRequestPayload } from '../registry/validation.ts'
+import type { MemoryInboxStore } from '../store/memory-inbox-store.ts'
 import type { RunControlStore, RunRecord } from '../store/run-control-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
-import type { RunProviderAdapter } from './provider.ts'
+import type { PlanningContext, RunProviderAdapter } from './provider.ts'
 import {
   RunControlConflictError,
   RunControlForbiddenError,
@@ -51,16 +54,22 @@ export type RunSupervisorOptions = {
   registryStore: RegistryStore
   runStore: RunControlStore
   provider: RunProviderAdapter
+  inboxStore?: Pick<MemoryInboxStore, 'upsertInboxRequest' | 'listInboxRequests'>
   capabilities?: ServerCapabilities
   clock?: () => number
   leaseTtlMs?: number
   isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   enforceBudgetLimits?: boolean
+  onTeamResult?: (run: RunRecord, context: PlanningContext, text: string) => void
 }
 
 export type RunSupervisor = {
   getSnapshot(ownerId?: string): RunControlSnapshot
-  dispatch(request: DispatchRunRequest, ownerId?: string): CommandReceipt
+  dispatch(
+    request: DispatchRunRequest,
+    ownerId?: string,
+    planning?: PlanningContext,
+  ): CommandReceipt
   claimAndExecuteNext(
     workerId: string,
     options?: { simulateCrashAfterSubmit?: boolean },
@@ -193,6 +202,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     registryStore,
     runStore,
     provider,
+    inboxStore,
     capabilities = observerOnlyCapabilities(),
     clock = Date.now,
     leaseTtlMs = 60_000,
@@ -297,8 +307,13 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     }
   }
 
-  function dispatch(request: DispatchRunRequest, ownerId = 'local-owner'): CommandReceipt {
+  function dispatch(
+    request: DispatchRunRequest,
+    ownerId = 'local-owner',
+    planning?: PlanningContext,
+  ): CommandReceipt {
     const payloadHash = hashRequestPayload({
+      ...(planning ? { planning } : {}),
       projectId: request.projectId,
       bindingId: request.bindingId,
       taskLabel: request.taskLabel,
@@ -421,6 +436,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         blocker = `Remaining slot reserved for review tasks (${profile.reservedReviewPercent}%)`
       }
 
+      if (planning && blocker) throw new RunControlPolicyError(blocker)
       const bindingSpendCap = Math.min(
         project.limits.maxSpendUsd,
         binding.flavour.maxSpendUsd ?? project.limits.maxSpendUsd,
@@ -481,6 +497,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         reservedTokens: estTokens,
         outboxKind: 'submit_run',
         outboxPayload: {
+          ...(planning ? { planning } : {}),
           runId,
           assignmentId,
           projectId: project.id,
@@ -625,21 +642,124 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       return { claimed: false }
     }
 
-    const submitResult = await provider.submit({
-      runId: claimed.run.runId,
-      assignmentId: claimed.run.assignmentId,
-      projectId: claimed.run.projectId,
-      bindingId: claimed.run.bindingId,
-      damAgentId: claimed.damAgentId,
-      taskLabel: claimed.run.taskLabel,
-      room: claimed.run.room,
-      pinnedRevision: claimed.run.pinnedRevision,
-      leaseFencingToken: claimed.leaseFencingToken,
-      idempotencyKey:
-        typeof claimed.outboxPayload.idempotencyKey === 'string'
-          ? claimed.outboxPayload.idempotencyKey
-          : claimed.run.runId,
-    })
+    let submitResult: Awaited<ReturnType<RunProviderAdapter['submit']>>
+    try {
+      submitResult = await provider.submit({
+        ...(claimed.outboxPayload.planning
+          ? { planning: claimed.outboxPayload.planning as PlanningContext }
+          : {}),
+        runId: claimed.run.runId,
+        assignmentId: claimed.run.assignmentId,
+        projectId: claimed.run.projectId,
+        bindingId: claimed.run.bindingId,
+        damAgentId: claimed.damAgentId,
+        taskLabel: claimed.run.taskLabel,
+        room: claimed.run.room,
+        pinnedRevision: claimed.run.pinnedRevision,
+        leaseFencingToken: claimed.leaseFencingToken,
+        idempotencyKey:
+          typeof claimed.outboxPayload.idempotencyKey === 'string'
+            ? claimed.outboxPayload.idempotencyKey
+            : claimed.run.runId,
+      })
+    } catch (err) {
+      const isTimeout = err instanceof DamAdapterError && err.code === 'timeout'
+      const rawMessage =
+        err instanceof Error ? err.message : 'Provider run submission failed'
+      const summary = sanitizeSummary(rawMessage, 160)
+
+      const handled = runStore.transaction(() => {
+        const current = runStore.getRun(claimed.run.runId)
+        if (!current) {
+          throw new RunControlNotFoundError(`Run "${claimed.run.runId}" not found`)
+        }
+        if (current.leaseFencingToken !== claimed.leaseFencingToken) {
+          throw new RunControlConflictError('Stale lease fencing token rejected')
+        }
+        const projectState = runStore.getProjectControlState(current.projectId)
+        if (projectState.dispatchState === 'frozen') {
+          throw new RunControlPolicyError('Project is frozen; worker write rejected')
+        }
+
+        if (isTimeout) {
+          const blocker = sanitizeSummary(
+            summary
+              ? `Provider submission timed out; outcome unknown, reconciling before retry. (${summary})`
+              : 'Provider submission timed out; outcome unknown, reconciling before retry.',
+            200,
+          )
+          const parked = runStore.updateRun(current.runId, {
+            state: 'reconciling',
+            requiresReconciliation: true,
+            blocker,
+          })
+
+          if (claimed.outboxId) {
+            runStore.upsertOutbox({
+              outboxId: claimed.outboxId,
+              runId: current.runId,
+              projectId: current.projectId,
+              kind: 'submit_run',
+              status: 'reconciling',
+              leaseFencingToken: claimed.leaseFencingToken,
+              attempts: claimed.outboxAttempts,
+              payload: claimed.outboxPayload,
+            })
+          }
+
+          runStore.appendActivityEvent({
+            projectId: current.projectId,
+            kind: 'reconciling',
+            actor: 'supervisor',
+            runId: current.runId,
+            bindingId: current.bindingId,
+            summary: blocker,
+          })
+
+          return parked
+        }
+
+        const blocker = summary || 'Provider run submission failed'
+        runStore.settleReservation(current.runId)
+
+        if (claimed.outboxId) {
+          runStore.upsertOutbox({
+            outboxId: claimed.outboxId,
+            runId: current.runId,
+            projectId: current.projectId,
+            kind: 'submit_run',
+            status: 'failed',
+            leaseFencingToken: claimed.leaseFencingToken,
+            attempts: claimed.outboxAttempts,
+            payload: claimed.outboxPayload,
+          })
+        }
+
+        const failedRun = runStore.updateRun(current.runId, {
+          state: 'failed',
+          blocker,
+          requiresReconciliation: false,
+          terminalConfirmedAt: new Date(clock()).toISOString(),
+        })
+
+        runStore.appendActivityEvent({
+          projectId: current.projectId,
+          kind: 'failed',
+          actor: 'supervisor',
+          runId: current.runId,
+          bindingId: current.bindingId,
+          summary: blocker,
+        })
+
+        return failedRun
+      })
+
+      return {
+        claimed: true,
+        run: handled,
+        leaseFencingToken: claimed.leaseFencingToken,
+      }
+    }
 
     // Simulate worker crash after provider acceptance and before saving receipt.
     if (claimOptions?.simulateCrashAfterSubmit) {
@@ -720,6 +840,8 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       const nowMs = clock()
       const recovered: RunRecord[] = []
       const activeRuns = runStore.listRuns({ states: ['running'] })
+      let existingInboxIds: Set<string> | null = null
+      let projectNamesById: Map<string, string> | null = null
 
       for (const run of activeRuns) {
         const outbox = runStore.getOutboxForRun(run.runId, 'submit_run')
@@ -760,6 +882,82 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           summary:
             'Worker restarted after submit; parked for reconciliation without duplicate dispatch.',
         })
+
+        if (inboxStore) {
+          if (!existingInboxIds) {
+            existingInboxIds = new Set(inboxStore.listInboxRequests().map((r) => r.id))
+          }
+          if (!projectNamesById) {
+            projectNamesById = new Map(
+              registryStore.getSnapshot([]).projects.map((p) => [p.id, p.name]),
+            )
+          }
+          const requestId = `req-reconcile-${run.runId}`
+          const dedupeKey = `run-reconcile:${run.runId}`
+          if (!existingInboxIds.has(requestId)) {
+            const nowIso = new Date(nowMs).toISOString()
+            const projectName = projectNamesById.get(run.projectId) ?? run.projectId
+            const safeTask = sanitizeSummary(run.taskLabel, 96)
+            const request: OwnerInboxRequest = {
+              id: requestId,
+              projectId: run.projectId,
+              projectName,
+              priority: 'high',
+              riskCategory: 'irreversible',
+              status: 'waiting_owner',
+              isOwnerActionRequired: true,
+              title: `Run lease expired — reconciliation needed: ${safeTask}`,
+              whatIsBlocked: `Run ${run.runId} (${run.bindingId}) lost its worker lease before confirmation and is parked in reconciling so no duplicate submit occurs.`,
+              whatWasTried: [
+                'Automatic recovery parked the run in reconciling instead of re-dispatching.',
+                run.damSessionId
+                  ? `Recorded DAM session ID: ${run.damSessionId}.`
+                  : 'No DAM session ID was recorded before the lease expired.',
+              ],
+              parallelWorkContinuing: [
+                'Unrelated runs and projects continue normally.',
+              ],
+              exactDecision: `Reconcile "${sanitizeSummary(run.taskLabel, 120)}" against the provider before retrying or cancelling.`,
+              options: [
+                {
+                  id: 'reconcile',
+                  label: 'Reconcile with provider',
+                  consequence:
+                    'Query provider state for this run and update status without submitting a duplicate.',
+                  requiresOwnerAuth: true,
+                },
+                {
+                  id: 'cancel',
+                  label: 'Cancel run',
+                  consequence:
+                    'Request cancellation and free the concurrency slot once confirmed.',
+                  requiresOwnerAuth: true,
+                },
+              ],
+              effortEstimate: '2 min',
+              deadlineAt: new Date(nowMs + 24 * 3_600_000).toISOString(),
+              expired: false,
+              preAuthorizedReversibleFallback: null,
+              fallbackOwner: null,
+              revisitAt: null,
+              secureProviderUrl: null,
+              verification: {
+                kind: 'provider_status',
+                description:
+                  'Provider reconciliation must confirm current run state before retry.',
+                lastCheckedAt: null,
+                passed: null,
+                failureReason: null,
+              },
+              linkedRunIds: [run.runId],
+              escalated: false,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }
+            inboxStore.upsertInboxRequest(request, dedupeKey)
+            existingInboxIds.add(requestId)
+          }
+        }
 
         recovered.push(parked)
       }
@@ -1218,6 +1416,10 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         state: nextState,
         blocker,
         requiresReconciliation,
+        leaseExpiresAt:
+          nextState === 'running'
+            ? new Date(clock() + leaseTtlMs).toISOString()
+            : refreshed.leaseExpiresAt,
         terminalConfirmedAt: isTerminal ? nowIso : refreshed.terminalConfirmedAt,
         lastToolSummary: reconcileResult.summary
           ? sanitizeSummary(reconcileResult.summary, 160)
@@ -1225,6 +1427,11 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       })
 
       const outbox = runStore.getOutboxForRun(runId, 'submit_run')
+      if (outbox?.payload.planning && nextState === 'completed' &&
+          !TERMINAL_STATES.has(current.state) && current.damSessionId &&
+          current.damSessionId === reconcileResult.damSessionId) {
+        options.onTeamResult?.(current, outbox.payload.planning as PlanningContext, reconcileResult.finalText ?? '')
+      }
       if (outbox && reconcileResult.found) {
         runStore.upsertOutbox({
           outboxId: outbox.outboxId,

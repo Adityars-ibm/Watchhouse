@@ -1,4 +1,7 @@
-import type { ControlRoomId, ControlRunState } from '../../contracts/run-control-v2.ts'
+import type {
+  ControlRoomId,
+  ControlRunState,
+} from '../../contracts/run-control-v2.ts'
 
 export type ProviderUsageSnapshot = {
   costMicros: number
@@ -6,7 +9,16 @@ export type ProviderUsageSnapshot = {
   zeroCostModel: boolean
 }
 
+export type PlanningContext = {
+  roomId: string
+  role: string
+  goal: string
+  evidence: string[]
+  replyAs?: string
+  stage?: 'spec' | 'prototype' | 'review'
+}
 export type ProviderSubmitInput = {
+  planning?: PlanningContext
   runId: string
   assignmentId: string
   projectId: string
@@ -52,6 +64,7 @@ export type ProviderReconcileInput = {
 }
 
 export type ProviderReconcileResult = {
+  finalText?: string
   found: boolean
   damSessionId: string | null
   state: ControlRunState
@@ -87,7 +100,8 @@ export function createDisabledRunProvider(): RunProviderAdapter {
       return {
         confirmed: false,
         timedOut: true,
-        summary: 'Run control provider is disabled; cancellation cannot be confirmed.',
+        summary:
+          'Run control provider is disabled; cancellation cannot be confirmed.',
       }
     },
     async reconcile(): Promise<ProviderReconcileResult> {

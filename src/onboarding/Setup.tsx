@@ -1,0 +1,509 @@
+import { useEffect, useState } from 'react'
+import {
+  ArrowRight,
+  BookOpen,
+  GitBranch,
+  Lightbulb,
+  LockKeyhole,
+  Users,
+} from 'lucide-react'
+import type {
+  Portfolio,
+  Home,
+  Scan,
+  Decision,
+} from '../../contracts/onboarding-v1.ts'
+import { Dialog, Pixel } from '../office/presentation.tsx'
+import { onboardingClient, SetupError } from './client.ts'
+import { Findings } from './Report.tsx'
+import { Team } from './Team.tsx'
+import './setup.css'
+
+export type Entry = 'choose' | 'idea' | 'github' | 'team' | 'meeting'
+export type Destination = 'memory' | 'registry' | 'rooms'
+const levels = ['Observe', 'Suggest', 'Develop', 'Deliver', 'Operate']
+export function Choices({
+  open,
+  connected,
+}: {
+  open: (entry: Entry) => void
+  connected: boolean
+}) {
+  return (
+    <div className="intake-choices">
+      <button onClick={() => open('idea')}>
+        <Lightbulb />
+        <b>Start from an idea</b>
+        <span>
+          Give your project a name and a first goal. Connect code later.
+        </span>
+        <ArrowRight />
+      </button>
+      <button onClick={() => open('github')}>
+        <GitBranch />
+        <b>Import from GitHub</b>
+        <span>
+          {connected
+            ? 'Review the codebase and open questions before adding it.'
+            : 'Set up read access to bring in an existing repository.'}
+        </span>
+        <ArrowRight />
+      </button>
+    </div>
+  )
+}
+export function Welcome(props: Parameters<typeof Choices>[0]) {
+  return (
+    <section className="intake intake-welcome">
+      <Pixel />
+      <h1>Bring your first project to Watchhouse</h1>
+      <p>Start in Observe mode. You decide when agents can begin work.</p>
+      <Choices {...props} />
+    </section>
+  )
+}
+export function ProjectHome({
+  home,
+  open,
+  visit,
+  observing,
+}: {
+  home: Home
+  open: (entry: Entry) => void
+  visit: (d: Destination, id?: string) => void
+  observing: boolean
+}) {
+  return (
+    <section className="intake intake-home">
+      <div>
+        <div className="intake-kicker">
+          {levels[home.level]} · Project brief
+        </div>
+        <h2>{home.name}</h2>
+        <p>{home.goal || 'Set a goal before your first meeting.'}</p>
+        {home.review && (
+          <p>
+            {home.review.report.repository.name} ·{' '}
+            {
+              home.review.decisions.filter(
+                (d) =>
+                  d.status === 'open' &&
+                  home.review?.report.findings.some(
+                    (f) => f.id === d.id && f.category === 'Assumption',
+                  ),
+              ).length
+            }{' '}
+            open questions
+          </p>
+        )}
+        {!observing && (
+          <p>DAM is disconnected. Configure DAM_SERVER to discover agents.</p>
+        )}
+      </div>
+      <div className="intake-actions">
+        {home.review ? (
+          <button className="btn" onClick={() => visit('memory')}>
+            <BookOpen />
+            View report
+          </button>
+        ) : (
+          <button className="btn" onClick={() => open('github')}>
+            <GitBranch />
+            Connect repository
+          </button>
+        )}
+        <button className="btn" onClick={() => open('team')}>
+          <Users />
+          Meet your team
+        </button>
+        <button
+          className="btn primary"
+          onClick={() =>
+            home.meeting.roomId
+              ? visit('rooms', home.meeting.roomId)
+              : open('meeting')
+          }
+        >
+          {home.meeting.roomId ? 'Open planning room' : 'First meeting'}
+          <ArrowRight />
+        </button>
+      </div>
+    </section>
+  )
+}
+export function Setup({
+  entry,
+  home,
+  data,
+  close,
+  saved,
+  denied,
+  visit,
+  refresh,
+}: {
+  entry: Entry
+  home?: Home
+  data: Portfolio
+  close: () => void
+  saved: (id: string) => void
+  denied: () => void
+  visit: (d: Destination, id?: string) => void
+  refresh: () => void
+}) {
+  const [step, setStep] = useState<Entry | 'review' | 'confirm'>(entry)
+  const [controller] = useState(() => new AbortController())
+  const api = onboardingClient(controller.signal)
+  const [repo, select] = useState(data.repositories[0]?.id ?? '')
+  const [scan, setScan] = useState<Scan | null>(null)
+  const [name, setName] = useState(home?.name ?? '')
+  const [goal, setGoal] = useState(home?.goal ?? '')
+  const [decisions, review] = useState<Decision[]>([])
+  const [busy, work] = useState(false)
+  const [error, fail] = useState('')
+  const [preview, plan] = useState<{
+    previewId: string
+    existingId: string | null
+    key: string
+  } | null>(null)
+  const [meetingKey, key] = useState(() => crypto.randomUUID())
+  const [revision, setRevision] = useState(data.revision)
+  useEffect(() => () => controller.abort(), [controller])
+  function discard(id?: string) {
+    if (id) void api.discard(id).catch(() => {})
+  }
+  function cancel() {
+    if (busy && (step === 'confirm' || step === 'meeting')) return
+    for (const draftId of [scan?.draftId, preview?.previewId])
+      if (draftId)
+        void onboardingClient(AbortSignal.timeout(3000))
+          .discard(draftId)
+          .catch(() => {})
+    close()
+  }
+  async function run(fn: () => Promise<void>) {
+    work(true)
+    fail('')
+    try {
+      await fn()
+    } catch (e) {
+      if (controller.signal.aborted) return
+      if (e instanceof SetupError && (e.status === 401 || e.status === 403)) {
+        denied()
+        return
+      }
+      if (e instanceof SetupError && e.status === 409) {
+        refresh()
+        setScan(null)
+        plan(null)
+        review([])
+        setStep(step === 'meeting' ? 'meeting' : scan ? 'github' : 'idea')
+        setRevision(-1)
+      }
+      fail(
+        e instanceof SetupError
+          ? e.message
+          : 'Could not reach Watchhouse. Please try again.',
+      )
+    } finally {
+      work(false)
+    }
+  }
+  const attach = !!home && entry === 'github'
+  function back() {
+    fail('')
+    if (step === 'confirm') {
+      discard(preview?.previewId)
+      plan(null)
+      setStep('review')
+    } else if (step === 'review') {
+      setStep(scan ? 'github' : 'idea')
+    } else if (entry === 'choose') {
+      discard(scan?.draftId)
+      setScan(null)
+      review([])
+      setName('')
+      setStep('choose')
+    } else cancel()
+  }
+  async function next() {
+    if (step === 'github') {
+      if (scan) discard(scan.draftId)
+      const result = await api.scan(repo)
+      setScan(result)
+      if (!home && !name)
+        setName(result.report.repository.name.split('/').pop()!)
+      review(
+        result.report.findings
+          .filter((f) => f.category === 'Assumption')
+          .map((f) => ({
+            id: f.id,
+            status: 'open',
+            correction: '',
+            conflictWith: '',
+          })),
+      )
+      setStep('review')
+    } else if (step === 'idea') setStep('review')
+    else if (step === 'review') {
+      const response = await api.preview({
+        revision: revision < 0 ? data.revision : revision,
+        draftId: scan?.draftId ?? null,
+        projectId: attach ? home.id : null,
+        name: name.trim(),
+        goal: goal.trim(),
+        decisions,
+      })
+      plan({ ...response, key: crypto.randomUUID() })
+      setStep('confirm')
+    } else if (step === 'confirm' && preview) {
+      if (preview.existingId) {
+        discard(scan?.draftId)
+        saved(preview.existingId)
+        return
+      }
+      const result = await api.confirm(preview.previewId, preview.key)
+      saved(result.projectId)
+    } else if (step === 'meeting' && home) {
+      const result = await api.meeting({
+        projectId: home.id,
+        revision: data.revision,
+        goal: goal.trim(),
+        idempotencyKey: meetingKey,
+        confirmed: true,
+      })
+      visit('rooms', result.roomId)
+    }
+  }
+  const titles = {
+    choose: 'Add project',
+    idea: 'Start from an idea',
+    github: 'Import from GitHub',
+    review: scan ? 'Review assumptions' : 'Review project',
+    confirm: 'Confirm project',
+    team: 'Meet your team',
+    meeting: 'First planning meeting',
+  }
+  const unavailable = step === 'github' && !repo
+  const blocked = step === 'meeting' && !!home?.meeting.blockers.length
+  return (
+    <Dialog title={titles[step]} close={cancel}>
+      <div className="intake">
+        {step === 'choose' ? (
+          <Choices connected={!!repo} open={setStep} />
+        ) : step === 'team' && home ? (
+          <Team
+            home={home}
+            denied={denied}
+            close={close}
+            registry={() => visit('registry')}
+          />
+        ) : (
+          <form
+            key={step}
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (!busy && !blocked && !unavailable) void run(next)
+            }}
+          >
+            <fieldset disabled={busy}>
+              {step === 'github' &&
+                (repo ? (
+                  <>
+                    <label>
+                      Authorized repository
+                      <select
+                        value={repo}
+                        onChange={(e) => {
+                          select(e.target.value)
+                          discard(scan?.draftId)
+                          setScan(null)
+                          if (!home) setName('')
+                        }}
+                      >
+                        {data.repositories.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <p>
+                      Scan the default branch, package metadata, OpenSpec files
+                      and open issue counts. No code will run.
+                    </p>
+                    <div className="intake-kicker">
+                      <LockKeyhole />
+                      Read-only access to this repository
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <h3>Connect GitHub on the server</h3>
+                    <p>
+                      Set WATCHHOUSE_IMPORT_REPOS and WATCHHOUSE_IMPORT_TOKEN
+                      for read-only access, then restart the API. Keep
+                      credentials out of project descriptions.
+                    </p>
+                    {!home && (
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => setStep('idea')}
+                      >
+                        Start from an idea
+                      </button>
+                    )}
+                  </>
+                ))}
+              {(step === 'idea' || step === 'review' || step === 'meeting') && (
+                <>
+                  {step !== 'meeting' && (
+                    <label>
+                      Project name
+                      <input
+                        autoFocus
+                        required
+                        maxLength={90}
+                        value={name}
+                        disabled={attach}
+                        placeholder="Atlas notifications"
+                        onChange={(e) => setName(e.target.value)}
+                      />
+                    </label>
+                  )}
+                  <label>
+                    {step === 'meeting'
+                      ? 'Planning question'
+                      : 'First goal' + (scan ? ' (optional)' : '')}
+                    <textarea
+                      rows={3}
+                      maxLength={500}
+                      required={!scan}
+                      disabled={attach}
+                      value={goal}
+                      placeholder="What would you like the team to investigate?"
+                      onChange={(e) => {
+                        setGoal(e.target.value.replace(/[\r\n]+/g, ' '))
+                        key(crypto.randomUUID())
+                      }}
+                    />
+                  </label>
+                </>
+              )}
+              {step === 'review' &&
+                (scan ? (
+                  <Findings
+                    report={scan.report}
+                    decisions={decisions}
+                    change={review}
+                  />
+                ) : (
+                  <p>
+                    You can attach a repository and assign people after saving
+                    this brief.
+                  </p>
+                ))}
+              {step === 'confirm' && preview && (
+                <>
+                  <h3>{name}</h3>
+                  <p>{goal}</p>
+                  {preview.existingId ? (
+                    <p>This repository is already in your portfolio.</p>
+                  ) : (
+                    <>
+                      {scan && (
+                        <p>
+                          {scan.report.repository.name} ·{' '}
+                          {scan.report.revision.slice(0, 8)} ·{' '}
+                          {
+                            decisions.filter(
+                              (d) =>
+                                d.status === 'open' &&
+                                scan.report.findings.some(
+                                  (f) =>
+                                    f.id === d.id &&
+                                    f.category === 'Assumption',
+                                ),
+                            ).length
+                          }{' '}
+                          unresolved
+                        </p>
+                      )}
+                      <div className="intake-fact">
+                        {attach
+                          ? 'Keep existing team, brief and limits.'
+                          : 'Observe only · No agents assigned · $0 budget'}
+                      </div>
+                      <p>No runs or GitHub writes will start.</p>
+                    </>
+                  )}
+                </>
+              )}
+              {step === 'meeting' && home && (
+                <>
+                  <p>
+                    {home.meeting.participants.join(' / ') ||
+                      'No planning participants yet.'}
+                  </p>
+                  {blocked ? (
+                    <>
+                      <h3>Before you start</h3>
+                      <ul>
+                        {home.meeting.blockers.map((b) => (
+                          <li key={b}>{b}</li>
+                        ))}
+                      </ul>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => visit('registry')}
+                      >
+                        Review team and limits
+                      </button>
+                    </>
+                  ) : (
+                    <p>
+                      {home.meeting.spend ? '$'+home.meeting.spend+' reserved' : 'No spend cap'} · {home.meeting.tokens ? home.meeting.tokens+' tokens reserved' : 'no token cap'} per participant. Starting
+                      queues two agent runs for a blind first round.
+                    </p>
+                  )}
+                </>
+              )}
+              {error && <p role="alert">{error}</p>}
+              <div className="intake-actions">
+                <button type="button" className="btn" onClick={back}>
+                  {step === 'review' || step === 'confirm' || entry === 'choose'
+                    ? 'Back'
+                    : 'Cancel'}
+                </button>
+                {!unavailable && !blocked && (
+                  <button className="btn primary" disabled={busy}>
+                    {busy
+                      ? step === 'github'
+                        ? 'Scanning…'
+                        : 'Working…'
+                      : step === 'github'
+                        ? 'Authorize read-only scan'
+                        : step === 'idea'
+                          ? 'Review brief'
+                          : step === 'review'
+                            ? attach
+                              ? 'Continue to connect repository'
+                              : 'Continue to add project'
+                            : step === 'meeting'
+                              ? 'Start planning'
+                              : preview?.existingId
+                                ? 'Open project'
+                                : attach
+                                  ? 'Connect repository'
+                                  : 'Add project'}
+                  </button>
+                )}
+              </div>
+            </fieldset>
+          </form>
+        )}
+      </div>
+    </Dialog>
+  )
+}
