@@ -179,13 +179,11 @@ export function validateInboxSnapshot(
     replies.add(rec.idempotencyKey)
     if (rec.resumeDispatched !== !!rec.resumeCommandId) return false
     if (rec.resumeDispatched) {
-      if (
-        resumed.has(r.id) ||
-        !rec.verified ||
-        r.status !== 'resolved' ||
-        r.verification.passed !== true
-      )
-        return false
+      const validRequestState =
+        (r.status === 'resolved' && r.verification.passed === true) ||
+        (r.status === 'verification_failed' && r.verification.passed === false) ||
+        (r.status === 'waiting_owner' && r.verification.passed === true)
+      if (resumed.has(r.id) || !rec.verified || !validRequestState) return false
       resumed.add(r.id)
     }
   }

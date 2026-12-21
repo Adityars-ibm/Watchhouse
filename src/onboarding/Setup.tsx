@@ -169,21 +169,21 @@ export function ProjectHome({
         </div>
         <h2>{home.name}</h2>
         <p>{home.goal || 'Set a goal before your first meeting.'}</p>
-        {home.review && (
-          <p>
-            {home.review.report.repository.name} ·{' '}
-            {
-              home.review.decisions.filter(
-                (d) =>
-                  d.status === 'open' &&
-                  home.review?.report.findings.some(
-                    (f) => f.id === d.id && f.category === 'Assumption',
-                  ),
-              ).length
-            }{' '}
-            open questions
-          </p>
-        )}
+        {home.review && (() => {
+          const openQuestions = home.review.decisions.filter(
+            (d) =>
+              d.status === 'open' &&
+              home.review?.report.findings.some(
+                (f) => f.id === d.id && f.category === 'Assumption',
+              ),
+          ).length
+          return (
+            <p>
+              {home.review.report.repository.name} · {openQuestions}{' '}
+              {openQuestions === 1 ? 'open question' : 'open questions'}
+            </p>
+          )
+        })()}
         {runtime.provider === 'bob' ? (
           <p>Runtime: Bob Shell (Local)</p>
         ) : (
