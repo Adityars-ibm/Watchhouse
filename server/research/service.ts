@@ -15,6 +15,7 @@ import type {
 import type { RegistryStore } from '../store/sqlite-store.ts'
 import {
   ResearchConflictError,
+  ResearchForbiddenError,
   ResearchNotFoundError,
   ResearchPolicyError,
   type IngestSignalRequest,
@@ -25,6 +26,7 @@ import {
 export type ResearchServiceOptions = {
   store: ResearchStore
   registryStore?: RegistryStore
+  isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   clock?: () => number
   getProjectAutonomyLevel?: (projectId: string) => number
   getProjectName?: (projectId: string) => string | null
@@ -58,10 +60,14 @@ export type SendToPlanningResult = {
 }
 
 export type ResearchService = {
-  getSnapshot(params?: { projectId?: string | null }): ResearchSnapshot
-  precheckFeed(feedId: string, input: PrecheckFeedRequest): PrecheckFeedResult
-  ingestSignal(input: IngestSignalRequest): IngestSignalResult
-  sendToPlanning(pitchId: string, input?: SendToPlanningRequest): SendToPlanningResult
+  getSnapshot(params?: { projectId?: string | null; ownerId?: string }): ResearchSnapshot
+  precheckFeed(feedId: string, input: PrecheckFeedRequest, ownerId?: string): PrecheckFeedResult
+  ingestSignal(input: IngestSignalRequest, ownerId?: string): IngestSignalResult
+  sendToPlanning(
+    pitchId: string,
+    input?: SendToPlanningRequest,
+    ownerId?: string,
+  ): SendToPlanningResult
   recordScorecard(scorecard: {
     agentId: string
     projectId: string
@@ -115,6 +121,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
   const {
     store,
     registryStore,
+    isOwnerAuthorizedForProject = () => true,
     clock = Date.now,
     getProjectAutonomyLevel,
     getProjectName,
@@ -123,6 +130,12 @@ export function createResearchService(options: ResearchServiceOptions): Research
     defaultSpendCapUsd = 10,
     defaultTokenCap = 250_000,
   } = options
+
+  function ensureProjectAccess(ownerId: string, projectId: string): void {
+    if (!isOwnerAuthorizedForProject(ownerId, projectId)) {
+      throw new ResearchForbiddenError('Owner is not authorized for project')
+    }
+  }
 
   function resolveProjectName(projectId: string, supplied?: string): string {
     if (supplied) return supplied
@@ -204,15 +217,28 @@ export function createResearchService(options: ResearchServiceOptions): Research
 
   return {
     getSnapshot(params) {
+      const ownerId = params?.ownerId ?? 'local-owner'
       const projectId = params?.projectId?.trim() || undefined
-      const feeds = store.listFeeds(projectId)
-      const storedPitches = store.listPitches(projectId)
-      const storedBudgets = store.listBudgets(projectId)
-      const scorecards = store.listScorecards(projectId).map((s) => ({
-        ...s,
-        advisoryOnly: true as const,
-        autoPromotionAllowed: false as const,
-      }))
+      if (projectId) {
+        ensureProjectAccess(ownerId, projectId)
+      }
+      const feeds = store
+        .listFeeds(projectId)
+        .filter((f) => isOwnerAuthorizedForProject(ownerId, f.projectId))
+      const storedPitches = store
+        .listPitches(projectId)
+        .filter((p) => isOwnerAuthorizedForProject(ownerId, p.projectId))
+      const storedBudgets = store
+        .listBudgets(projectId)
+        .filter((b) => isOwnerAuthorizedForProject(ownerId, b.projectId))
+      const scorecards = store
+        .listScorecards(projectId)
+        .filter((s) => isOwnerAuthorizedForProject(ownerId, s.projectId))
+        .map((s) => ({
+          ...s,
+          advisoryOnly: true as const,
+          autoPromotionAllowed: false as const,
+        }))
 
       const pitchesByProject = new Map<string, StoredResearchPitch[]>()
       for (const p of storedPitches) {
@@ -228,7 +254,9 @@ export function createResearchService(options: ResearchServiceOptions): Research
       const projectMap = new Map<string, string>()
       if (registryStore) {
         for (const p of registryStore.getSnapshot().projects) {
-          projectMap.set(p.id, p.name)
+          if (isOwnerAuthorizedForProject(ownerId, p.id)) {
+            projectMap.set(p.id, p.name)
+          }
         }
       }
       for (const f of feeds) {
@@ -262,7 +290,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
       }
     },
 
-    precheckFeed(feedId, input) {
+    precheckFeed(feedId, input, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload({ feedId, ...input })
       return store.transaction(() => {
         const cached = checkIdempotency<PrecheckFeedResult>(
@@ -277,6 +305,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
         if (!feed) {
           throw new ResearchNotFoundError(`Research feed ${feedId} not found`)
         }
+        ensureProjectAccess(ownerId, feed.projectId)
         if (!feed.enabled) {
           throw new ResearchPolicyError(`Research feed ${feedId} is disabled.`)
         }
@@ -315,7 +344,8 @@ export function createResearchService(options: ResearchServiceOptions): Research
       })
     },
 
-    ingestSignal(input) {
+    ingestSignal(input, ownerId = 'local-owner') {
+      ensureProjectAccess(ownerId, input.projectId)
       const payloadHash = hashRequestPayload(input)
       return store.transaction(() => {
         const cached = checkIdempotency<IngestSignalResult>(
@@ -448,7 +478,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
       })
     },
 
-    sendToPlanning(pitchId, input = {}) {
+    sendToPlanning(pitchId, input = {}, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload({ pitchId, ...input })
       return store.transaction(() => {
         const cached = checkIdempotency<SendToPlanningResult>(
@@ -463,6 +493,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
         if (!existing) {
           throw new ResearchNotFoundError(`Research pitch ${pitchId} not found`)
         }
+        ensureProjectAccess(ownerId, existing.projectId)
 
         const updated: StoredResearchPitch = {
           ...existing,

@@ -15,9 +15,10 @@ test('validateGitHubRepo accepts owner/repo and rejects unsafe values', () => {
   assert.throws(() => validateGitHubRepo('owner/repo;rm -rf'))
 })
 
-test('createGitHubDeliveryAdapter handles publishCheck, shadow vs real merge, archive, rollback, and helpers', () => {
+test('createGitHubDeliveryAdapter handles publishCheck, shadow vs real merge, archive, rollback, and helpers', async () => {
   const calls = []
-  const runner = (args) => {
+  const runner = async (args) => {
+    await Promise.resolve()
     calls.push(args)
     if (args[0] === 'api' && args.some((a) => a.includes('/statuses/'))) {
       return { exitCode: 0, stdout: '{}', stderr: '' }
@@ -42,7 +43,7 @@ test('createGitHubDeliveryAdapter handles publishCheck, shadow vs real merge, ar
     runner,
   })
 
-  const chk = adapter.publishCheck({
+  const chk = await adapter.publishCheck({
     prId: 'pr-8',
     changeId: 'chg-1',
     checkName: 'dam/peer-review',
@@ -57,7 +58,7 @@ test('createGitHubDeliveryAdapter handles publishCheck, shadow vs real merge, ar
   assert.equal(chk.status, 'passed')
 
   // Shadow mode never calls gh pr merge
-  const shadow = adapter.queueMerge({
+  const shadow = await adapter.queueMerge({
     prId: 'pr-8',
     changeId: 'chg-1',
     headSha: 'abc1234',
@@ -72,7 +73,7 @@ test('createGitHubDeliveryAdapter handles publishCheck, shadow vs real merge, ar
   assert.ok(!calls.some((c) => c[0] === 'pr' && c[1] === 'merge'))
 
   // Real merge uses --match-head-commit
-  const merged = adapter.queueMerge({
+  const merged = await adapter.queueMerge({
     prId: 'pr-8',
     changeId: 'chg-1',
     headSha: 'abc1234',
@@ -86,14 +87,14 @@ test('createGitHubDeliveryAdapter handles publishCheck, shadow vs real merge, ar
   assert.equal(merged.mergedCommitSha, 'deadbeef1234')
   assert.ok(calls.some((c) => c[0] === 'pr' && c[1] === 'merge' && c.includes('--match-head-commit')))
 
-  const arc = adapter.archiveCommit({
+  const arc = await adapter.archiveCommit({
     changeId: 'chg-1',
     specDigest: 'sha256:s1',
     mergedShas: ['deadbeef1234'],
   })
   assert.ok(arc.archiveCommitSha.includes('7'))
 
-  const rb = adapter.rollbackCommit({
+  const rb = await adapter.rollbackCommit({
     changeId: 'chg-1',
     candidateSha: 'deadbeef1234',
     specDigest: 'sha256:s1',
@@ -101,7 +102,7 @@ test('createGitHubDeliveryAdapter handles publishCheck, shadow vs real merge, ar
   })
   assert.ok(rb.rollbackCommitSha.includes('7'))
 
-  const issue = createGitHubIssue({
+  const issue = await createGitHubIssue({
     repo: 'Adityars-ibm/dummy-test-repo',
     title: 'Test issue',
     body: 'Body',
@@ -109,7 +110,7 @@ test('createGitHubDeliveryAdapter handles publishCheck, shadow vs real merge, ar
   })
   assert.equal(issue.number, 7)
 
-  const pr = createGitHubPr({
+  const pr = await createGitHubPr({
     repo: 'Adityars-ibm/dummy-test-repo',
     title: 'Test PR',
     body: 'Body',

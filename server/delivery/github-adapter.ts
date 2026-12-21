@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import type { CheckStatus } from '../../contracts/delivery-v1.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
 import type {
@@ -25,7 +25,10 @@ export type GhRunResult = {
   timedOut?: boolean
 }
 
-export type GhRunner = (args: string[], options?: GhRunOptions) => GhRunResult
+export type GhRunner = (
+  args: string[],
+  options?: GhRunOptions,
+) => Promise<GhRunResult> | GhRunResult
 
 export type GitHubDeliveryAdapterOptions = {
   repo: string
@@ -77,25 +80,75 @@ const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i
 const PR_ID_RE = /^(?:#|pr-)?(\d+)$/i
 const UNSAFE_BODY_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
-export function defaultGhRunner(args: string[], options?: GhRunOptions): GhRunResult {
-  const result = spawnSync('gh', args, {
-    input: options?.input,
-    encoding: 'utf8',
-    timeout: resolveTimeoutMs(options?.timeoutMs),
-    shell: false,
+export function defaultGhRunner(args: string[], options?: GhRunOptions): Promise<GhRunResult> {
+  const timeoutMs = resolveTimeoutMs(options?.timeoutMs)
+  return new Promise((resolve) => {
+    let settled = false
+    let timedOut = false
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+
+    const finish = (result: GhRunResult) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+
+    const child = spawn('gh', args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+    })
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore if process already exited
+      }
+      finish({
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr:
+          Buffer.concat(stderrChunks).toString('utf8') ||
+          `gh command timed out after ${timeoutMs}ms`,
+        exitCode: null,
+        timedOut: true,
+      })
+    }, timeoutMs)
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutChunks.push(chunk)
+    })
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrChunks.push(chunk)
+    })
+
+    child.on('error', (err) => {
+      const errCode = (err as NodeJS.ErrnoException | undefined)?.code
+      finish({
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8') || err.message,
+        exitCode: null,
+        timedOut: timedOut || errCode === 'ETIMEDOUT',
+      })
+    })
+
+    child.on('close', (code) => {
+      finish({
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        exitCode: typeof code === 'number' ? code : null,
+        timedOut,
+      })
+    })
+
+    if (options?.input !== undefined) {
+      child.stdin.write(options.input)
+    }
+    child.stdin.end()
   })
-  const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code
-  const timedOut = errCode === 'ETIMEDOUT'
-  const stderr =
-    typeof result.stderr === 'string' && result.stderr.length > 0
-      ? result.stderr
-      : (result.error?.message ?? '')
-  return {
-    stdout: typeof result.stdout === 'string' ? result.stdout : '',
-    stderr,
-    exitCode: typeof result.status === 'number' ? result.status : null,
-    timedOut,
-  }
 }
 
 function resolveTimeoutMs(timeoutMs?: number): number {
@@ -214,13 +267,13 @@ function sanitizeReceiptField(raw: string, maxLen = 280): string {
   return clean.length > 0 ? clean : 'unknown'
 }
 
-function runGhCommand(
+async function runGhCommand(
   runner: GhRunner,
   args: string[],
   timeoutMs: number,
   context: string,
-): GhRunResult {
-  const res = runner(args, { timeoutMs })
+): Promise<GhRunResult> {
+  const res = await runner(args, { timeoutMs })
   if (res.timedOut) {
     throw new Error(`GitHub CLI timed out during ${context} after ${timeoutMs}ms.`)
   }
@@ -280,7 +333,7 @@ function extractMergedShaFromOutput(stdout: string): string | null {
   return null
 }
 
-function postCommitStatus(
+async function postCommitStatus(
   runner: GhRunner,
   repo: string,
   headSha: string,
@@ -288,8 +341,8 @@ function postCommitStatus(
   description: string,
   timeoutMs: number,
   context: string,
-): void {
-  runGhCommand(
+): Promise<void> {
+  await runGhCommand(
     runner,
     [
       'api',
@@ -308,14 +361,16 @@ function postCommitStatus(
   )
 }
 
-export function createGitHubIssue(input: CreateGitHubIssueInput): CreateGitHubIssueResult {
+export async function createGitHubIssue(
+  input: CreateGitHubIssueInput,
+): Promise<CreateGitHubIssueResult> {
   const repo = validateGitHubRepo(input.repo)
   const title = sanitizeTitle(input.title)
   const body = sanitizeBody(input.body)
   const runner = input.runner ?? defaultGhRunner
   const timeoutMs = resolveTimeoutMs(input.timeoutMs)
 
-  const res = runGhCommand(
+  const res = await runGhCommand(
     runner,
     [
       'api',
@@ -341,7 +396,7 @@ export function createGitHubIssue(input: CreateGitHubIssueInput): CreateGitHubIs
   return { number, url, title }
 }
 
-export function createGitHubPr(input: CreateGitHubPrInput): CreateGitHubPrResult {
+export async function createGitHubPr(input: CreateGitHubPrInput): Promise<CreateGitHubPrResult> {
   const repo = validateGitHubRepo(input.repo)
   const title = sanitizeTitle(input.title)
   const body = sanitizeBody(input.body)
@@ -350,7 +405,7 @@ export function createGitHubPr(input: CreateGitHubPrInput): CreateGitHubPrResult
   const runner = input.runner ?? defaultGhRunner
   const timeoutMs = resolveTimeoutMs(input.timeoutMs)
 
-  const res = runGhCommand(
+  const res = await runGhCommand(
     runner,
     [
       'api',
@@ -391,7 +446,7 @@ export function createGitHubDeliveryAdapter(
   const clock = options.clock ?? Date.now
 
   return {
-    publishCheck(input: PublishCheckInput): PublishCheckResult {
+    async publishCheck(input: PublishCheckInput): Promise<PublishCheckResult> {
       const headSha = validateCommitSha(input.headSha, 'headSha')
       const state = mapCheckStatusToGitHubState(input.status)
       const description = sanitizeDescription(
@@ -399,7 +454,7 @@ export function createGitHubDeliveryAdapter(
         `${input.changeId} ${input.checkName}: ${input.status}`,
       )
 
-      postCommitStatus(
+      await postCommitStatus(
         runner,
         repo,
         headSha,
@@ -416,7 +471,7 @@ export function createGitHubDeliveryAdapter(
       }
     },
 
-    queueMerge(input: QueueMergeInput): QueueMergeResult {
+    async queueMerge(input: QueueMergeInput): Promise<QueueMergeResult> {
       const headSha = validateCommitSha(input.headSha, 'headSha')
       const recordedAt = new Date(clock()).toISOString()
 
@@ -426,7 +481,7 @@ export function createGitHubDeliveryAdapter(
           `[shadow] ${input.changeId}: merge ${input.mergeNow ? 'eligible' : 'pending'} (not merged)`,
           '[shadow] dam/peer-review shadow verdict',
         )
-        postCommitStatus(
+        await postCommitStatus(
           runner,
           repo,
           headSha,
@@ -445,7 +500,7 @@ export function createGitHubDeliveryAdapter(
 
       if (input.mergeNow) {
         const prNumber = parsePrNumber(input.prId)
-        const mergeRes = runGhCommand(
+        const mergeRes = await runGhCommand(
           runner,
           [
             'pr',
@@ -463,7 +518,7 @@ export function createGitHubDeliveryAdapter(
 
         let mergedCommitSha = extractMergedShaFromOutput(mergeRes.stdout)
         if (!mergedCommitSha) {
-          const viewRes = runGhCommand(
+          const viewRes = await runGhCommand(
             runner,
             ['pr', 'view', String(prNumber), '--repo', repo, '--json', 'mergeCommit'],
             defaultTimeoutMs,
@@ -496,7 +551,13 @@ export function createGitHubDeliveryAdapter(
       }
     },
 
-    archiveCommit(input: ArchiveCommitInput): ArchiveCommitResult {
+    /**
+     * Records a non-destructive archive receipt as a GitHub issue (`gh-archive-<number>`).
+     * This adapter does not hold a local git working tree and intentionally never rewrites
+     * or force-pushes the default branch; the returned receipt id links directly to the
+     * immutable audit issue in the target repository.
+     */
+    async archiveCommit(input: ArchiveCommitInput): Promise<ArchiveCommitResult> {
       const changeId = sanitizeReceiptField(input.changeId, 160)
       const specDigest = sanitizeReceiptField(input.specDigest, 160)
       const mergedShas =
@@ -514,7 +575,7 @@ export function createGitHubDeliveryAdapter(
         ].join('\n'),
       )
 
-      const res = runGhCommand(
+      const res = await runGhCommand(
         runner,
         [
           'api',
@@ -538,7 +599,13 @@ export function createGitHubDeliveryAdapter(
       }
     },
 
-    rollbackCommit(input: RollbackCommitInput): RollbackCommitResult {
+    /**
+     * Records a non-destructive rollback receipt as a GitHub issue (`gh-rollback-<number>`).
+     * Because this adapter operates solely over the GitHub CLI without a checked-out repo,
+     * it records the revert request and target SHA as an audit issue rather than force-pushing
+     * or automatically reverting commits on the default branch.
+     */
+    async rollbackCommit(input: RollbackCommitInput): Promise<RollbackCommitResult> {
       const changeId = sanitizeReceiptField(input.changeId, 160)
       const candidateSha = sanitizeReceiptField(input.candidateSha, 120)
       const specDigest = sanitizeReceiptField(input.specDigest, 160)
@@ -555,7 +622,7 @@ export function createGitHubDeliveryAdapter(
         ].join('\n'),
       )
 
-      const res = runGhCommand(
+      const res = await runGhCommand(
         runner,
         [
           'api',

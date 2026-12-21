@@ -8,6 +8,10 @@ import { createDisposableRepoAdapter } from '../server/delivery/adapter.ts'
 import { createDeliveryService } from '../server/delivery/service.ts'
 import { createOfficeServer } from '../server/index.ts'
 import { createRegistryService } from '../server/registry/service.ts'
+import { createOwnerInboxService } from '../server/inbox/service.ts'
+import { createResearchService } from '../server/research/service.ts'
+import { createMemoryInboxStore } from '../server/store/memory-inbox-store.ts'
+import { createResearchStore } from '../server/store/research-store.ts'
 import { createDeliveryStore } from '../server/store/delivery-store.ts'
 import { openRegistryStore } from '../server/store/sqlite-store.ts'
 
@@ -897,5 +901,423 @@ test('multi-PR archive stays open until all impl PRs merge, archives once idempo
     assert.equal(ctx.adapter.getRollbackCommits().length, 1)
   } finally {
     await ctx.close()
+  }
+})
+
+test('delivery runs async adapter I/O outside SQLite transactions and supports per-project resolution', async () => {
+  const clock = () => Date.parse('2026-12-20T10:00:00Z')
+  const registryStore = openRegistryStore({ dbPath: ':memory:', clock })
+  try {
+    const fx = registryFixture(clock())
+    const registry = createRegistryService({ store: registryStore, clock })
+    registry.apply({
+      expectedRevision: 0,
+      idempotencyKey: 'seed-async-tx',
+      projects: fx.projects,
+      profiles: fx.profiles,
+      bindings: fx.bindings,
+    })
+
+    let txDepth = 0
+    const trackedTransaction = (fn) => {
+      txDepth += 1
+      try {
+        return registryStore.transaction(fn)
+      } finally {
+        txDepth -= 1
+      }
+    }
+    const deliveryStore = createDeliveryStore({
+      db: registryStore.db,
+      transaction: trackedTransaction,
+      clock,
+    })
+
+    const calls = []
+    const makeAsyncAdapter = (repoLabel) => ({
+      async publishCheck(input) {
+        assert.equal(txDepth, 0, 'publishCheck must run outside store.transaction')
+        await Promise.resolve()
+        calls.push({ op: 'publishCheck', repo: repoLabel, prId: input.prId })
+        return { checkName: input.checkName, status: input.status, recordedAt: new Date(clock()).toISOString() }
+      },
+      async queueMerge(input) {
+        assert.equal(txDepth, 0, 'queueMerge must run outside store.transaction')
+        await Promise.resolve()
+        calls.push({ op: 'queueMerge', repo: repoLabel, prId: input.prId })
+        return {
+          queued: true,
+          shadowOnly: false,
+          mergedCommitSha: input.mergeNow ? `${repoLabel}-merge-sha` : null,
+          recordedAt: new Date(clock()).toISOString(),
+        }
+      },
+      async archiveCommit(input) {
+        assert.equal(txDepth, 0, 'archiveCommit must run outside store.transaction')
+        await Promise.resolve()
+        calls.push({ op: 'archiveCommit', repo: repoLabel, changeId: input.changeId })
+        return { archiveCommitSha: `${repoLabel}-archive-sha`, recordedAt: new Date(clock()).toISOString() }
+      },
+      async rollbackCommit(input) {
+        assert.equal(txDepth, 0, 'rollbackCommit must run outside store.transaction')
+        await Promise.resolve()
+        calls.push({ op: 'rollbackCommit', repo: repoLabel, changeId: input.changeId })
+        return { rollbackCommitSha: `${repoLabel}-rollback-sha`, recordedAt: new Date(clock()).toISOString() }
+      },
+    })
+
+    const repoMap = {
+      atlas: makeAsyncAdapter('org/atlas'),
+      nova: makeAsyncAdapter('org/nova'),
+    }
+    const delivery = createDeliveryService({
+      store: deliveryStore,
+      registryStore,
+      clock,
+      resolveAdapter(projectId) {
+        const adapter = repoMap[projectId]
+        if (!adapter) {
+          throw new Error(`No repo for ${projectId}`)
+        }
+        return adapter
+      },
+    })
+
+    delivery.createTrace({
+      changeId: 'chg-atlas-1',
+      projectId: 'atlas',
+      title: 'Atlas feature',
+      decisionId: 'dec-atlas-1',
+      parentIssueId: 'atlas-issue-1',
+      riskTier: 'low',
+      autonomyLevel: 1,
+      specApproved: true,
+      approvedSpecDigest: 'sha256:atlas-spec',
+      implementationPrsTotal: 1,
+      shadowComparisonMode: false,
+    })
+
+    await delivery.registerPr({
+      prId: 'pr-atlas-1',
+      changeId: 'chg-atlas-1',
+      kind: 'implementation',
+      title: 'Atlas PR',
+      headSha: 'abc1234',
+      baseSha: 'base123',
+      specDigest: 'sha256:atlas-spec',
+      policyVersion: 'v1',
+      ciPassed: true,
+      ownerDecisionSatisfied: true,
+    })
+
+    for (const reviewerId of ['qa-1', 'sec-1']) {
+      await delivery.submitVerdict('pr-atlas-1', {
+        reviewerId,
+        role: reviewerId === 'qa-1' ? 'qa' : 'security',
+        isIndependent: true,
+        isShadow: false,
+        isContributorOrAlias: false,
+        authorDelegate: false,
+        verdict: 'approve',
+        headSha: 'abc1234',
+        baseSha: 'base123',
+        specDigest: 'sha256:atlas-spec',
+        policyVersion: 'v1',
+        scopeChecked: 'all',
+        omissions: [],
+      })
+    }
+
+    const merged = await delivery.queueMerge('pr-atlas-1', {
+      actor: 'merge_service',
+      mergeNow: true,
+    })
+    assert.equal(merged.merged, true)
+    assert.equal(merged.candidate.mergedCommitSha, 'org/atlas-merge-sha')
+
+    const archived = await delivery.archiveTrace('chg-atlas-1', { actor: 'owner' })
+    assert.equal(archived.trace.archiveCommitSha, 'org/atlas-archive-sha')
+
+    const rolledBack = await delivery.rollbackTrace('chg-atlas-1', {
+      actor: 'owner',
+      reason: 'Check async rollback',
+    })
+    assert.equal(rolledBack.trace.stage, 'rolled_back')
+    assert.equal(rolledBack.receipt.candidateSha, 'org/atlas-rollback-sha')
+
+    assert.ok(calls.some((c) => c.op === 'publishCheck' && c.repo === 'org/atlas'))
+    assert.ok(calls.some((c) => c.op === 'queueMerge' && c.repo === 'org/atlas'))
+    assert.ok(calls.some((c) => c.op === 'archiveCommit' && c.repo === 'org/atlas'))
+    assert.ok(calls.some((c) => c.op === 'rollbackCommit' && c.repo === 'org/atlas'))
+
+    // Second project routes to its own repo adapter
+    delivery.createTrace({
+      changeId: 'chg-nova-1',
+      projectId: 'nova',
+      title: 'Nova feature',
+      decisionId: 'dec-nova-1',
+      parentIssueId: 'nova-issue-1',
+      riskTier: 'low',
+      autonomyLevel: 1,
+      specApproved: true,
+      approvedSpecDigest: 'sha256:nova-spec',
+      implementationPrsTotal: 1,
+      shadowComparisonMode: false,
+    })
+    await delivery.registerPr({
+      prId: 'pr-nova-1',
+      changeId: 'chg-nova-1',
+      kind: 'implementation',
+      title: 'Nova PR',
+      headSha: 'def5678',
+      baseSha: 'base567',
+      specDigest: 'sha256:nova-spec',
+      policyVersion: 'v1',
+      ciPassed: true,
+      ownerDecisionSatisfied: true,
+    })
+    assert.ok(calls.some((c) => c.op === 'publishCheck' && c.repo === 'org/nova'))
+  } finally {
+    registryStore.close()
+  }
+})
+
+test('delivery fails closed when no GitHub repo/adapter is configured', async () => {
+  const clock = () => Date.parse('2026-12-20T10:00:00Z')
+  const registryStore = openRegistryStore({ dbPath: ':memory:', clock })
+  try {
+    const deliveryStore = createDeliveryStore({
+      db: registryStore.db,
+      transaction: registryStore.transaction,
+      clock,
+    })
+    const delivery = createDeliveryService({
+      store: deliveryStore,
+      registryStore,
+      clock,
+    })
+
+    delivery.createTrace({
+      changeId: 'chg-unconfigured',
+      projectId: 'unconfigured-proj',
+      title: 'No repo',
+      decisionId: 'dec-unconfigured',
+      parentIssueId: 'issue-unconfigured',
+      riskTier: 'low',
+      autonomyLevel: 1,
+      specApproved: true,
+      approvedSpecDigest: 'sha256:s',
+      implementationPrsTotal: 1,
+      shadowComparisonMode: false,
+    })
+
+    await assert.rejects(
+      () =>
+        delivery.registerPr({
+          prId: 'pr-unconfigured',
+          changeId: 'chg-unconfigured',
+          kind: 'implementation',
+          title: 'Should fail closed',
+          headSha: 'abc1234',
+          baseSha: 'base123',
+          specDigest: 'sha256:s',
+          policyVersion: 'v1',
+          ciPassed: true,
+          ownerDecisionSatisfied: true,
+        }),
+      /No GitHub repository configured/,
+    )
+    assert.equal(deliveryStore.getPr('pr-unconfigured'), null)
+  } finally {
+    registryStore.close()
+  }
+})
+
+test('isOwnerAuthorizedForProject denies unauthorized access across Delivery, Research, and Inbox', async () => {
+  const clock = () => Date.parse('2026-12-20T10:00:00Z')
+  const registryStore = openRegistryStore({ dbPath: ':memory:', clock })
+  try {
+    const fx = registryFixture(clock())
+    const registry = createRegistryService({ store: registryStore, clock })
+    registry.apply({
+      expectedRevision: 0,
+      idempotencyKey: 'seed-auth-scoping',
+      projects: fx.projects,
+      profiles: fx.profiles,
+      bindings: fx.bindings,
+    })
+    const isOwnerAuthorizedForProject = (ownerId, projectId) =>
+      ownerId === 'owner-atlas' && projectId === 'atlas'
+
+    const deliveryStore = createDeliveryStore({
+      db: registryStore.db,
+      transaction: registryStore.transaction,
+      clock,
+    })
+    const delivery = createDeliveryService({
+      store: deliveryStore,
+      registryStore,
+      adapter: createDisposableRepoAdapter(clock),
+      isOwnerAuthorizedForProject,
+      clock,
+    })
+
+    const researchStore = createResearchStore({
+      db: registryStore.db,
+      transaction: registryStore.transaction,
+      clock,
+    })
+    const research = createResearchService({
+      store: researchStore,
+      registryStore,
+      isOwnerAuthorizedForProject,
+      clock,
+    })
+
+    const memInboxStore = createMemoryInboxStore({
+      db: registryStore.db,
+      transaction: registryStore.transaction,
+    })
+    const inbox = createOwnerInboxService({
+      registryStore,
+      store: memInboxStore,
+      isOwnerAuthorizedForProject,
+      clock,
+    })
+
+    // Delivery: authorized succeeds, unauthorized fails with 403
+    delivery.createTrace(
+      {
+        changeId: 'chg-auth-atlas',
+        projectId: 'atlas',
+        title: 'Allowed',
+        decisionId: 'dec-auth-a',
+        parentIssueId: 'iss-auth-a',
+        riskTier: 'low',
+        autonomyLevel: 1,
+        specApproved: true,
+        approvedSpecDigest: 'sha256:a',
+        implementationPrsTotal: 1,
+        shadowComparisonMode: false,
+      },
+      'owner-atlas',
+    )
+    assert.throws(
+      () =>
+        delivery.createTrace(
+          {
+            changeId: 'chg-auth-nova',
+            projectId: 'nova',
+            title: 'Denied',
+            decisionId: 'dec-auth-n',
+            parentIssueId: 'iss-auth-n',
+            riskTier: 'low',
+            autonomyLevel: 1,
+            specApproved: true,
+            approvedSpecDigest: 'sha256:n',
+            implementationPrsTotal: 1,
+            shadowComparisonMode: false,
+          },
+          'owner-atlas',
+        ),
+      /not authorized/,
+    )
+    assert.throws(
+      () => delivery.getSnapshot({ projectId: 'nova', ownerId: 'owner-atlas' }),
+      /not authorized/,
+    )
+    assert.equal(delivery.getSnapshot({ ownerId: 'owner-atlas' }).traces.length, 1)
+
+    // Research: authorized succeeds, unauthorized fails with 403
+    const pitch = research.ingestSignal(
+      {
+        projectId: 'atlas',
+        title: 'Allowed signal',
+        normalizedSignalKey: 'sig-atlas-1',
+        reach: 10,
+        impact: 2,
+        confidence: 0.8,
+        effort: 2,
+        unblocksExistingWork: false,
+        assumptions: [],
+        counterevidence: [],
+        reversibleExperiment: 'test',
+        corroboratingSources: [],
+        linkedDecisionId: null,
+        estimatedSpendUsd: 0.1,
+        estimatedTokens: 100,
+        agentSpendUsd: 0.1,
+        agentTokens: 100,
+        policyOverrideDetected: false,
+      },
+      'owner-atlas',
+    )
+    assert.equal(pitch.pitch.projectId, 'atlas')
+    assert.throws(
+      () =>
+        research.ingestSignal(
+          {
+            projectId: 'nova',
+            title: 'Denied signal',
+            normalizedSignalKey: 'sig-nova-1',
+            reach: 10,
+            impact: 2,
+            confidence: 0.8,
+            effort: 2,
+            unblocksExistingWork: false,
+            assumptions: [],
+            counterevidence: [],
+            reversibleExperiment: 'test',
+            corroboratingSources: [],
+            linkedDecisionId: null,
+            estimatedSpendUsd: 0.1,
+            estimatedTokens: 100,
+            agentSpendUsd: 0.1,
+            agentTokens: 100,
+            policyOverrideDetected: false,
+          },
+          'owner-atlas',
+        ),
+      /not authorized/,
+    )
+    assert.throws(
+      () => research.getSnapshot({ projectId: 'nova', ownerId: 'owner-atlas' }),
+      /not authorized/,
+    )
+    assert.equal(research.getSnapshot({ ownerId: 'owner-atlas' }).pitches.length, 1)
+
+    // Inbox: unauthorized project requests are hidden and verify/reply throw 403
+    inbox.createRequest({
+      id: 'inb-nova-1',
+      projectId: 'nova',
+      projectName: 'Nova',
+      priority: 'high',
+      riskCategory: 'auth_expiry',
+      title: 'Nova secret',
+      whatIsBlocked: 'Deploy',
+      whatWasTried: ['retry'],
+      parallelWorkContinuing: [],
+      exactDecision: 'Sign in',
+      options: [{ id: 'done', label: 'Done', effect: 'resume', destructive: false }],
+      effortEstimate: '1 min',
+      deadlineAt: new Date(clock() + 3_600_000).toISOString(),
+      preAuthorizedReversibleFallback: null,
+      fallbackOwner: null,
+      revisitAt: null,
+      secureProviderUrl: 'https://auth.example.com/nova',
+      verification: {
+        required: true,
+        checkLabel: 'Check',
+        lastCheckedAt: null,
+        passed: null,
+        failureReason: null,
+      },
+      linkedRunIds: ['run-nova-1'],
+      dedupeKey: null,
+    })
+    assert.equal(inbox.getSnapshot('owner-atlas').requests.length, 0)
+    await assert.rejects(() => inbox.verifyRequest('inb-nova-1', 'owner-atlas'), /not authorized/)
+  } finally {
+    registryStore.close()
   }
 })

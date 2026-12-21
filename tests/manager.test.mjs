@@ -468,7 +468,11 @@ async function amendmentWalkthrough(t, afterMerge) {
   const h = fixture(t, 2)
   const id = h.project.id
   const ds = createDeliveryStore(h.store)
-  const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry })
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
   const intent = { projectId: id, title: 'Mail', decisionId: 'decision', summary: 'Agreed' }
   const accepted = {
     id: 'r',
@@ -543,9 +547,9 @@ async function amendmentWalkthrough(t, afterMerge) {
   async function humanMerge(prId) {
     const pr = ds.getPr(prId)
     await assert.rejects(publish('verify'), /Review and CI/)
-    delivery.registerPr({ ...pr, ciPassed: true, ownerDecisionSatisfied: true })
+    await delivery.registerPr({ ...pr, ciPassed: true, ownerDecisionSatisfied: true })
     for (const reviewerId of ['qa', 'security'])
-      delivery.submitVerdict(prId, {
+      await delivery.submitVerdict(prId, {
         ...pr,
         reviewerId,
         role: reviewerId,
@@ -557,7 +561,7 @@ async function amendmentWalkthrough(t, afterMerge) {
         scopeChecked: 'Acceptance',
         omissions: [],
       })
-    assert.throws(
+    await assert.rejects(
       () => delivery.queueMerge(prId, { actor: 'merge_service', mergeNow: true }),
       /human merge/,
     )

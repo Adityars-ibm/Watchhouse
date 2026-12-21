@@ -11,7 +11,11 @@ import type {
 import { hashRequestPayload } from '../registry/validation.ts'
 import type { DeliveryStore, StoredPullRequest } from '../store/delivery-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
-import { createDisposableRepoAdapter, type DeliveryRepoAdapter } from './adapter.ts'
+import {
+  createDisposableRepoAdapter,
+  type DeliveryRepoAdapter,
+  type PublishCheckInput,
+} from './adapter.ts'
 import {
   DeliveryConflictError,
   DeliveryForbiddenError,
@@ -29,7 +33,14 @@ export type DeliveryServiceOptions = {
   canQueueGoal?: (project: string, change: string, prId: string) => boolean
   store: DeliveryStore
   registryStore?: RegistryStore
+  /** Explicit adapter (e.g. for tests or single-repo deployments). */
   adapter?: DeliveryRepoAdapter
+  /** Optional per-project adapter resolver. Called outside SQLite transactions. */
+  resolveAdapter?: (projectId: string) => DeliveryRepoAdapter
+  /** Opt-in flag allowing the in-memory disposable adapter (tests / explicit dry-run only). */
+  allowDisposableAdapter?: boolean
+  /** Optional per-project owner authorization check. */
+  isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   clock?: () => number
   getProjectName?: (projectId: string) => string | null
 }
@@ -74,13 +85,29 @@ export type RollbackTraceResult = {
 }
 
 export type DeliveryService = {
-  getSnapshot(params?: { projectId?: string | null }): DeliverySnapshot
-  createTrace(input: CreateTraceRequest): CreateTraceResult
-  registerPr(input: RegisterPrRequest): RegisterPrResult
-  submitVerdict(prId: string, input: SubmitVerdictRequest): SubmitVerdictResult
-  queueMerge(prId: string, input: QueueMergeRequest): QueueMergeServiceResult
-  archiveTrace(changeId: string, input: ArchiveTraceRequest): ArchiveTraceResult
-  rollbackTrace(changeId: string, input: RollbackTraceRequest): RollbackTraceResult
+  getSnapshot(params?: { projectId?: string | null; ownerId?: string }): DeliverySnapshot
+  createTrace(input: CreateTraceRequest, ownerId?: string): CreateTraceResult
+  registerPr(input: RegisterPrRequest, ownerId?: string): Promise<RegisterPrResult>
+  submitVerdict(
+    prId: string,
+    input: SubmitVerdictRequest,
+    ownerId?: string,
+  ): Promise<SubmitVerdictResult>
+  queueMerge(
+    prId: string,
+    input: QueueMergeRequest,
+    ownerId?: string,
+  ): Promise<QueueMergeServiceResult>
+  archiveTrace(
+    changeId: string,
+    input: ArchiveTraceRequest,
+    ownerId?: string,
+  ): Promise<ArchiveTraceResult>
+  rollbackTrace(
+    changeId: string,
+    input: RollbackTraceRequest,
+    ownerId?: string,
+  ): Promise<RollbackTraceResult>
 }
 
 function revisionMismatchReason(
@@ -171,9 +198,33 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
     store,
     registryStore,
     clock = Date.now,
-    adapter = createDisposableRepoAdapter(clock),
+    adapter: staticAdapter,
+    resolveAdapter: resolveAdapterOpt,
+    allowDisposableAdapter = false,
+    isOwnerAuthorizedForProject = () => true,
     getProjectName,
   } = options
+
+  let disposableAdapter: DeliveryRepoAdapter | null = null
+  function resolveProjectAdapter(projectId: string): DeliveryRepoAdapter {
+    if (staticAdapter) return staticAdapter
+    if (resolveAdapterOpt) return resolveAdapterOpt(projectId)
+    if (allowDisposableAdapter) {
+      if (!disposableAdapter) {
+        disposableAdapter = createDisposableRepoAdapter(clock)
+      }
+      return disposableAdapter
+    }
+    throw new DeliveryPolicyError(
+      `No GitHub repository configured for project "${projectId}". Configure a repository during onboarding or set WATCHHOUSE_GITHUB_REPO.`,
+    )
+  }
+
+  function ensureProjectAccess(ownerId: string, projectId: string): void {
+    if (!isOwnerAuthorizedForProject(ownerId, projectId)) {
+      throw new DeliveryForbiddenError('Owner is not authorized for project')
+    }
+  }
 
   function resolveProjectName(projectId: string, supplied?: string): string {
     if (supplied) return supplied
@@ -200,7 +251,7 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
     pr: StoredPullRequest,
     trace: DeliveryTraceRecord,
     opts: { preserveStaleReason?: string | null; nowIso: string },
-  ): { pr: StoredPullRequest; verdicts: ReviewVerdict[] } {
+  ): { pr: StoredPullRequest; verdicts: ReviewVerdict[]; publishCheckInput: PublishCheckInput } {
     const rawVerdicts = store.listVerdictsByPr(pr.prId)
     const updatedVerdicts: ReviewVerdict[] = rawVerdicts.map((v) => {
       const isMatchingRev =
@@ -339,7 +390,7 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
     }
     store.updatePr(updatedPr)
 
-    adapter.publishCheck({
+    const publishCheckInput: PublishCheckInput = {
       prId: updatedPr.prId,
       changeId: updatedPr.changeId,
       checkName: 'dam/peer-review',
@@ -352,23 +403,36 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
         updatedPr.peerReviewCheck === 'passed'
           ? `dam/peer-review passed (${updatedPr.eligibleApprovalCount}/${updatedPr.requiredApprovals} eligible approvals).`
           : updatedPr.unresolvedBlockers[0] ?? 'dam/peer-review pending.',
-    })
+    }
 
-    return { pr: updatedPr, verdicts: updatedVerdicts }
+    return { pr: updatedPr, verdicts: updatedVerdicts, publishCheckInput }
   }
 
   return {
     getSnapshot(params) {
+      const ownerId = params?.ownerId ?? 'local-owner'
       const projectId = params?.projectId?.trim() || undefined
-      const traces = store.listTraces(projectId)
-      const prs = store.listPrs({ projectId })
+      if (projectId) {
+        ensureProjectAccess(ownerId, projectId)
+      }
+      const traces = store
+        .listTraces(projectId)
+        .filter((t) => isOwnerAuthorizedForProject(ownerId, t.projectId))
+      const prs = store
+        .listPrs({ projectId })
+        .filter((pr) => isOwnerAuthorizedForProject(ownerId, pr.projectId))
       const candidates = prs.map((pr) => hydratePr(pr))
-      const receipts = store.listReceipts({ projectId })
+      const visibleTraceIds = new Set(traces.map((t) => t.changeId))
+      const receipts = store
+        .listReceipts({ projectId })
+        .filter((r) => visibleTraceIds.has(r.changeId))
 
       const projectMap = new Map<string, string>()
       if (registryStore) {
         for (const p of registryStore.getSnapshot().projects) {
-          projectMap.set(p.id, p.name)
+          if (isOwnerAuthorizedForProject(ownerId, p.id)) {
+            projectMap.set(p.id, p.name)
+          }
         }
       }
       for (const t of traces) {
@@ -391,7 +455,8 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
       }
     },
 
-    createTrace(input) {
+    createTrace(input, ownerId = 'local-owner') {
+      ensureProjectAccess(ownerId, input.projectId)
       const payloadHash = hashRequestPayload(input)
       return store.transaction(() => {
         const cached = checkIdempotency<CreateTraceResult>(
@@ -458,26 +523,30 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
       })
     },
 
-    registerPr(input) {
+    async registerPr(input, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload(input)
-      return store.transaction(() => {
+      const prep = store.transaction(() => {
         const cached = checkIdempotency<RegisterPrResult>(
           store,
           input.idempotencyKey,
           'register_pr',
           payloadHash,
         )
-        if (cached) return { ...cached, noOp: true }
+        if (cached) return { early: { ...cached, noOp: true } as RegisterPrResult }
 
         const trace = store.getTrace(input.changeId)
         if (!trace) {
           throw new DeliveryNotFoundError(`Delivery trace ${input.changeId} not found`)
         }
+        ensureProjectAccess(ownerId, trace.projectId)
         if (input.projectId && input.projectId !== trace.projectId) {
           throw new DeliveryConflictError(
             `PR projectId ${input.projectId} does not match trace projectId ${trace.projectId}`,
           )
         }
+
+        // Fail closed before mutating DB if no repo/adapter is configured for this project.
+        const projectAdapter = resolveProjectAdapter(trace.projectId)
 
         // Spec-first invariant: reject implementation PR while specApproved === false
         if (input.kind === 'implementation' && !trace.specApproved) {
@@ -548,10 +617,7 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
             revisionChanged,
             noOp: false,
           }
-          if (input.idempotencyKey) {
-            store.saveIdempotency(input.idempotencyKey, 'register_pr', payloadHash, result)
-          }
-          return result
+          return { result, projectAdapter, publishCheckInput: recomputed.publishCheckInput }
         }
 
         const pr: StoredPullRequest = {
@@ -598,32 +664,44 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           revisionChanged: false,
           noOp: false,
         }
-        if (input.idempotencyKey) {
-          store.saveIdempotency(input.idempotencyKey, 'register_pr', payloadHash, result)
-        }
-        return result
+        return { result, projectAdapter, publishCheckInput: recomputed.publishCheckInput }
       })
+
+      if ('early' in prep && prep.early) {
+        return prep.early
+      }
+      await prep.projectAdapter.publishCheck(prep.publishCheckInput)
+      if (input.idempotencyKey) {
+        store.transaction(() => {
+          store.saveIdempotency(input.idempotencyKey!, 'register_pr', payloadHash, prep.result)
+        })
+      }
+      return prep.result
     },
 
-    submitVerdict(prId, input) {
+    async submitVerdict(prId, input, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload({ prId, ...input })
-      return store.transaction(() => {
+      const prep = store.transaction(() => {
         const cached = checkIdempotency<SubmitVerdictResult>(
           store,
           input.idempotencyKey,
           'submit_verdict',
           payloadHash,
         )
-        if (cached) return { ...cached, noOp: true }
+        if (cached) return { early: { ...cached, noOp: true } as SubmitVerdictResult }
 
         const pr = store.getPr(prId)
         if (!pr) {
           throw new DeliveryNotFoundError(`PR ${prId} not found`)
         }
+        ensureProjectAccess(ownerId, pr.projectId)
         const trace = store.getTrace(pr.changeId)
         if (!trace) {
           throw new DeliveryNotFoundError(`Delivery trace ${pr.changeId} not found`)
         }
+
+        // Fail closed before mutating DB if no repo/adapter is configured for this project.
+        const projectAdapter = resolveProjectAdapter(pr.projectId)
 
         const eligibility = evaluateVerdictEligibility(pr, input)
         const nowIso = new Date(clock()).toISOString()
@@ -654,23 +732,33 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           verdict,
           noOp: false,
         }
-        if (input.idempotencyKey) {
-          store.saveIdempotency(input.idempotencyKey, 'submit_verdict', payloadHash, result)
-        }
-        return result
+        return { result, projectAdapter, publishCheckInput: recomputed.publishCheckInput }
       })
+
+      if ('early' in prep && prep.early) {
+        return prep.early
+      }
+      await prep.projectAdapter.publishCheck(prep.publishCheckInput)
+      if (input.idempotencyKey) {
+        store.transaction(() => {
+          store.saveIdempotency(input.idempotencyKey!, 'submit_verdict', payloadHash, prep.result)
+        })
+      }
+      return prep.result
     },
 
-    queueMerge(prId, input) {
+    async queueMerge(prId, input, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload({ prId, ...input })
-      return store.transaction(() => {
+      const prep = store.transaction(() => {
         const cached = checkIdempotency<QueueMergeServiceResult>(
           store,
           input.idempotencyKey,
           'queue_merge',
           payloadHash,
         )
-        if (cached) return { ...cached, noOp: true }
+        if (cached) {
+          return { kind: 'early' as const, early: { ...cached, noOp: true } as QueueMergeServiceResult }
+        }
 
         // Only trusted merge service may queue merges
         if (input.actor !== 'merge_service') {
@@ -681,16 +769,24 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
         if (!pr) {
           throw new DeliveryNotFoundError(`PR ${prId} not found`)
         }
+        ensureProjectAccess(ownerId, pr.projectId)
         const trace = store.getTrace(pr.changeId)
         if (!trace) {
           throw new DeliveryNotFoundError(`Delivery trace ${pr.changeId} not found`)
         }
 
+        const projectAdapter = resolveProjectAdapter(pr.projectId)
         const nowIso = new Date(clock()).toISOString()
 
-        if (trace.changeId.startsWith('goal-') &&
-            (trace.autonomyLevel < 3 || trace.riskTier !== 'low' || !options.canQueueGoal?.(trace.projectId, trace.changeId, prId))) {
-          throw new DeliveryPolicyError('Manager policy requires a verified human merge or additional evidence.')
+        if (
+          trace.changeId.startsWith('goal-') &&
+          (trace.autonomyLevel < 3 ||
+            trace.riskTier !== 'low' ||
+            !options.canQueueGoal?.(trace.projectId, trace.changeId, prId))
+        ) {
+          throw new DeliveryPolicyError(
+            'Manager policy requires a verified human merge or additional evidence.',
+          )
         }
         // Spec-first check
         if (pr.kind === 'implementation' && !trace.specApproved) {
@@ -708,12 +804,17 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
         }
         const mismatch = revisionMismatchReason(pr, suppliedRev)
         if (mismatch) {
-          recomputePrState(
+          const staleRecomputed = recomputePrState(
             { ...pr, mergeQueueStatus: 'blocked', peerReviewCheck: 'failed', staleReason: mismatch },
             trace,
             { preserveStaleReason: mismatch, nowIso },
           )
-          throw new DeliveryPolicyError(mismatch)
+          return {
+            kind: 'mismatch' as const,
+            mismatchError: mismatch,
+            projectAdapter,
+            publishCheckInput: staleRecomputed.publishCheckInput,
+          }
         }
 
         const recomputed = recomputePrState(pr, trace, { nowIso })
@@ -746,16 +847,42 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           throw new DeliveryPolicyError('Merge blocked because dam/peer-review check has not passed.')
         }
 
-        const adapterRes = adapter.queueMerge({
-          prId: currentPr.prId,
-          changeId: currentPr.changeId,
-          headSha: currentPr.headSha,
-          baseSha: currentPr.baseSha,
-          specDigest: currentPr.specDigest,
-          policyVersion: currentPr.policyVersion,
-          shadowComparisonMode: trace.shadowComparisonMode,
-          mergeNow: input.mergeNow,
-        })
+        return {
+          kind: 'proceed' as const,
+          projectAdapter,
+          publishCheckInput: recomputed.publishCheckInput,
+          currentPr,
+          trace,
+          verdicts: recomputed.verdicts,
+          nowIso,
+        }
+      })
+
+      if (prep.kind === 'early') {
+        return prep.early
+      }
+      if (prep.kind === 'mismatch') {
+        await prep.projectAdapter.publishCheck(prep.publishCheckInput)
+        throw new DeliveryPolicyError(prep.mismatchError)
+      }
+
+      // Perform all external GitHub/adapter I/O strictly outside SQLite transactions.
+      await prep.projectAdapter.publishCheck(prep.publishCheckInput)
+      const adapterRes = await prep.projectAdapter.queueMerge({
+        prId: prep.currentPr.prId,
+        changeId: prep.currentPr.changeId,
+        headSha: prep.currentPr.headSha,
+        baseSha: prep.currentPr.baseSha,
+        specDigest: prep.currentPr.specDigest,
+        policyVersion: prep.currentPr.policyVersion,
+        shadowComparisonMode: prep.trace.shadowComparisonMode,
+        mergeNow: input.mergeNow,
+      })
+
+      return store.transaction(() => {
+        const currentPr = store.getPr(prId) ?? prep.currentPr
+        const trace = store.getTrace(prep.trace.changeId) ?? prep.trace
+        const nowIso = prep.nowIso
 
         let nextTrace = trace
         let nextPr = currentPr
@@ -851,7 +978,7 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
 
         const result: QueueMergeServiceResult = {
           trace: nextTrace,
-          candidate: { ...nextPr, verdicts: recomputed.verdicts },
+          candidate: { ...nextPr, verdicts: prep.verdicts },
           receipt,
           shadowOnly: adapterRes.shadowOnly || trace.shadowComparisonMode,
           merged,
@@ -864,21 +991,22 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
       })
     },
 
-    archiveTrace(changeId, input) {
+    async archiveTrace(changeId, input, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload({ changeId, ...input })
-      return store.transaction(() => {
+      const prep = store.transaction(() => {
         const cached = checkIdempotency<ArchiveTraceResult>(
           store,
           input.idempotencyKey,
           'archive_trace',
           payloadHash,
         )
-        if (cached) return { ...cached, noOp: true }
+        if (cached) return { early: { ...cached, noOp: true } as ArchiveTraceResult }
 
         const trace = store.getTrace(changeId)
         if (!trace) {
           throw new DeliveryNotFoundError(`Delivery trace ${changeId} not found`)
         }
+        ensureProjectAccess(ownerId, trace.projectId)
 
         // Exactly-once archive: replay returns existing archive receipt without invoking adapter again
         if (trace.archivedOnce) {
@@ -896,7 +1024,7 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           if (input.idempotencyKey) {
             store.saveIdempotency(input.idempotencyKey, 'archive_trace', payloadHash, result)
           }
-          return result
+          return { early: result }
         }
 
         if (changeId.startsWith('goal-')) {
@@ -911,24 +1039,46 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           )
         }
 
+        const projectAdapter = resolveProjectAdapter(trace.projectId)
         const mergedShas = store
           .listPrs({ changeId })
           .map((p) => p.mergedCommitSha)
           .filter((sha): sha is string => Boolean(sha))
         const specDigest = trace.approvedSpecDigest ?? 'sha256:unknown'
 
-        const archiveRes = adapter.archiveCommit({
-          changeId,
-          specDigest,
-          mergedShas,
-        })
+        return { projectAdapter, trace, mergedShas, specDigest }
+      })
+
+      if ('early' in prep && prep.early) {
+        return prep.early
+      }
+
+      // External GitHub/adapter I/O strictly outside SQLite transactions.
+      const archiveRes = await prep.projectAdapter.archiveCommit({
+        changeId,
+        specDigest: prep.specDigest,
+        mergedShas: prep.mergedShas,
+      })
+
+      return store.transaction(() => {
+        const trace = store.getTrace(changeId) ?? prep.trace
+        if (trace.archivedOnce) {
+          const existingReceipt =
+            (trace.releaseReceiptId ? store.getReceipt(trace.releaseReceiptId) : null) ??
+            store.listReceipts({ changeId }).find((r) => r.kind === 'archived')
+          if (!existingReceipt) {
+            throw new DeliveryConflictError(`Trace ${changeId} is already archived`)
+          }
+          return { trace, receipt: existingReceipt, noOp: true }
+        }
+
         const nowIso = new Date(clock()).toISOString()
         const receipt: DeliveryReceipt = {
           receiptId: `rcpt-del-${randomUUID().slice(0, 8)}`,
           changeId,
           kind: 'archived',
           candidateSha: archiveRes.archiveCommitSha,
-          specDigest,
+          specDigest: prep.specDigest,
           actor: input.actor,
           summary:
             input.summary ??
@@ -960,41 +1110,54 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
       })
     },
 
-    rollbackTrace(changeId, input) {
+    async rollbackTrace(changeId, input, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload({ changeId, ...input })
-      return store.transaction(() => {
+      const prep = store.transaction(() => {
         const cached = checkIdempotency<RollbackTraceResult>(
           store,
           input.idempotencyKey,
           'rollback_trace',
           payloadHash,
         )
-        if (cached) return { ...cached, noOp: true }
+        if (cached) return { early: { ...cached, noOp: true } as RollbackTraceResult }
 
         const trace = store.getTrace(changeId)
         if (!trace) {
           throw new DeliveryNotFoundError(`Delivery trace ${changeId} not found`)
         }
+        ensureProjectAccess(ownerId, trace.projectId)
 
+        const projectAdapter = resolveProjectAdapter(trace.projectId)
         const candidateSha = input.candidateSha ?? trace.archiveCommitSha ?? `head-${trace.changeId}`
         const specDigest = trace.approvedSpecDigest ?? 'sha256:unknown'
         const reason = input.reason ?? `Rollback requested for change ${trace.changeId}.`
 
-        const rollbackRes = adapter.rollbackCommit({
-          changeId,
-          candidateSha,
-          specDigest,
-          reason,
-        })
+        return { projectAdapter, trace, candidateSha, specDigest, reason }
+      })
+
+      if ('early' in prep && prep.early) {
+        return prep.early
+      }
+
+      // External GitHub/adapter I/O strictly outside SQLite transactions.
+      const rollbackRes = await prep.projectAdapter.rollbackCommit({
+        changeId,
+        candidateSha: prep.candidateSha,
+        specDigest: prep.specDigest,
+        reason: prep.reason,
+      })
+
+      return store.transaction(() => {
+        const trace = store.getTrace(changeId) ?? prep.trace
         const nowIso = new Date(clock()).toISOString()
         const receipt: DeliveryReceipt = {
           receiptId: `rcpt-del-${randomUUID().slice(0, 8)}`,
           changeId,
           kind: 'rolled_back',
           candidateSha: rollbackRes.rollbackCommitSha,
-          specDigest,
+          specDigest: prep.specDigest,
           actor: input.actor,
-          summary: `${reason} (rollback commit ${rollbackRes.rollbackCommitSha})`,
+          summary: `${prep.reason} (rollback commit ${rollbackRes.rollbackCommitSha})`,
           recordedAt: nowIso,
         }
         store.insertReceipt(receipt)

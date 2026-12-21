@@ -1275,6 +1275,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
           200,
           options.delivery.getSnapshot({
             projectId: params.get('projectId'),
+            ownerId: session.ownerId,
           }),
         )
       } catch (err) {
@@ -1300,7 +1301,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       try {
         const body = await readJsonBody(req)
         const parsed = validateCreateTraceRequest(body)
-        sendJson(res, 200, options.delivery.createTrace(parsed))
+        sendJson(res, 200, options.delivery.createTrace(parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1324,7 +1325,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       try {
         const body = await readJsonBody(req)
         const parsed = validateRegisterPrRequest(body)
-        sendJson(res, 200, options.delivery.registerPr(parsed))
+        sendJson(res, 200, await options.delivery.registerPr(parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1350,7 +1351,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const prId = decodePathParam(deliveryVerdictsMatch[1], 'prId')
         const body = await readJsonBody(req)
         const parsed = validateSubmitVerdictRequest(body)
-        sendJson(res, 200, options.delivery.submitVerdict(prId, parsed))
+        sendJson(res, 200, await options.delivery.submitVerdict(prId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1376,7 +1377,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const prId = decodePathParam(deliveryQueueMergeMatch[1], 'prId')
         const body = await readOptionalJsonBody(req)
         const parsed = validateQueueMergeRequest(body)
-        sendJson(res, 200, options.delivery.queueMerge(prId, parsed))
+        sendJson(res, 200, await options.delivery.queueMerge(prId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1402,7 +1403,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const changeId = decodePathParam(deliveryArchiveMatch[1], 'changeId')
         const body = await readOptionalJsonBody(req)
         const parsed = validateArchiveTraceRequest(body)
-        sendJson(res, 200, options.delivery.archiveTrace(changeId, parsed))
+        sendJson(res, 200, await options.delivery.archiveTrace(changeId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1428,7 +1429,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const changeId = decodePathParam(deliveryRollbackMatch[1], 'changeId')
         const body = await readOptionalJsonBody(req)
         const parsed = validateRollbackTraceRequest(body)
-        sendJson(res, 200, options.delivery.rollbackTrace(changeId, parsed))
+        sendJson(res, 200, await options.delivery.rollbackTrace(changeId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1456,6 +1457,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
           200,
           options.research.getSnapshot({
             projectId: params.get('projectId'),
+            ownerId: session.ownerId,
           }),
         )
       } catch (err) {
@@ -1483,7 +1485,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const feedId = decodePathParam(researchPrecheckMatch[1], 'feedId')
         const body = await readJsonBody(req)
         const parsed = validatePrecheckFeedRequest(body)
-        sendJson(res, 200, options.research.precheckFeed(feedId, parsed))
+        sendJson(res, 200, options.research.precheckFeed(feedId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1507,7 +1509,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       try {
         const body = await readJsonBody(req)
         const parsed = validateIngestSignalRequest(body)
-        sendJson(res, 200, options.research.ingestSignal(parsed))
+        sendJson(res, 200, options.research.ingestSignal(parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1533,7 +1535,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const pitchId = decodePathParam(researchSendMatch[1], 'pitchId')
         const body = await readOptionalJsonBody(req)
         const parsed = validateSendToPlanningRequest(body)
-        sendJson(res, 200, options.research.sendToPlanning(pitchId, parsed))
+        sendJson(res, 200, options.research.sendToPlanning(pitchId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1890,6 +1892,7 @@ async function main(): Promise<void> {
     enabled: runControlEnabled,
   })
   const inboxService = createOwnerInboxService({
+    isOwnerAuthorizedForProject,
     registryStore,
     runStore,
     store: memoryInboxStore,
@@ -1909,18 +1912,52 @@ async function main(): Promise<void> {
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
-  const githubRepo = process.env.WATCHHOUSE_GITHUB_REPO?.trim()
+  const defaultGithubRepo = process.env.WATCHHOUSE_GITHUB_REPO?.trim() || null
+  const githubRepo = defaultGithubRepo ?? undefined
+  const githubAdaptersByRepo = new Map<string, ReturnType<typeof createGitHubDeliveryAdapter>>()
+  const resolveProjectGithubRepo = (projectId: string): string | null => {
+    try {
+      const row = registryStore.db
+        .prepare('SELECT review_json FROM project_intake WHERE project_id = ? AND owner_id = ?')
+        .get(projectId, ownerId) as { review_json?: string } | undefined
+      if (row?.review_json) {
+        const parsed = JSON.parse(row.review_json) as {
+          report?: { repository?: { name?: string } }
+        }
+        const name = parsed?.report?.repository?.name?.trim()
+        if (name) return name
+      }
+    } catch {
+      // Ignore malformed intake metadata and fall back to env / fail closed.
+    }
+    return defaultGithubRepo
+  }
   const delivery = createDeliveryService({
     canQueueGoal: (project,change,prId)=>manager?.canQueue(project,change,prId)??false,
+    isOwnerAuthorizedForProject,
     store: deliveryStore,
     registryStore,
-    adapter: githubRepo ? createGitHubDeliveryAdapter({ repo: githubRepo }) : undefined,
+    resolveAdapter: (projectId) => {
+      const repo = resolveProjectGithubRepo(projectId)
+      if (!repo) {
+        throw new DeliveryPolicyError(
+          `No GitHub repository configured for project "${projectId}". Configure a repository during onboarding or set WATCHHOUSE_GITHUB_REPO.`,
+        )
+      }
+      let cached = githubAdaptersByRepo.get(repo)
+      if (!cached) {
+        cached = createGitHubDeliveryAdapter({ repo })
+        githubAdaptersByRepo.set(repo, cached)
+      }
+      return cached
+    },
   })
   const researchStore = createResearchStore({
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
   const research = createResearchService({
+    isOwnerAuthorizedForProject,
     store: researchStore,
     registryStore,
   })
