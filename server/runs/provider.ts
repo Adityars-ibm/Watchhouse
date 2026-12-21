@@ -19,6 +19,7 @@ export type PlanningContext = {
   stage?: 'manage' | 'research' | 'implement' | 'spec' | 'prototype' | 'review'
 }
 export type ProviderSubmitInput = {
+  maxCostUsd?: number
   planning?: PlanningContext
   runId: string
   assignmentId: string

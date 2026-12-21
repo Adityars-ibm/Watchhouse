@@ -33,6 +33,7 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
         body: JSON.stringify({
           action,
           stage,
+          provider: view?.provider,
           projectId: home.id,
           revision: draft ? base.current : view?.revision,
           registry: view?.registry,
@@ -104,12 +105,24 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
   return (
     <details className="goal-manager">
       <summary>
-        Manager · {view.policy.mode} · {view.frozen ? 'Frozen' : (g?.status ?? 'Ready')}
+        Manager · {view.provider === 'bob' ? 'Bob Shell' : 'DAM'} · {view.policy.mode} ·{' '}
+        {view.frozen ? 'Frozen' : (g?.status ?? 'Ready')}
       </summary>
       <fieldset disabled={busy}>
         <p>
           Project usage · ${view.spend.toFixed(2)} · {view.tokens.toLocaleString()} tokens
         </p>
+        {active && g.provider !== view.provider && (
+          <p role="status">
+            Switch back to {g.provider === 'bob' ? 'Bob Shell' : 'DAM'} to continue this goal.
+          </p>
+        )}
+        {!active && view.scheduleProvider && view.scheduleProvider !== view.provider && (
+          <p role="status">
+            Schedule on hold. Switch back to {view.scheduleProvider === 'bob' ? 'Bob Shell' : 'DAM'}{' '}
+            or reapply the policy for this runtime.
+          </p>
+        )}
         {error && <p role="alert">{error}</p>}
         {draft ? (
           <>

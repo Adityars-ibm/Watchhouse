@@ -6,7 +6,10 @@ import {
   type Entry,
   type Destination,
 } from '../onboarding/Setup.tsx'
-import type { Portfolio } from '../../contracts/onboarding-v1.ts'
+import type {
+  Portfolio,
+  RuntimeProvider,
+} from '../../contracts/onboarding-v1.ts'
 import { useRef, useEffect, useState, type ReactNode, type Ref } from 'react'
 import {
   Activity,
@@ -129,6 +132,8 @@ export function Observer({
   const [sessionEpoch, setSessionEpoch] = useState(0)
   const [authBusy, setAuthBusy] = useState(false)
   const [authError, setAuthError] = useState('')
+  const [runtimeBusy, setRuntimeBusy] = useState(false)
+  const [runtimeError, setRuntimeError] = useState('')
   useEffect(() => {
     const timer = setInterval(() => clock(Date.now()), 1000)
     return () => clearInterval(timer)
@@ -158,6 +163,8 @@ export function Observer({
     pending.current = ''
     setPortfolio(null)
     setSetup(null)
+    setRuntimeBusy(false)
+    setRuntimeError('')
     filter('')
     select(null)
     update({ status: 'denied', receipt: null })
@@ -216,6 +223,42 @@ export function Observer({
       officeClientRef.current.setVisible(true)
     }
     if (!id) requestAnimationFrame(() => picker.current?.focus())
+  }
+  async function handleSelectRuntime(provider: RuntimeProvider) {
+    if (runtimeBusy || !portfolio || portfolio.runtime.provider === provider)
+      return
+    setRuntimeBusy(true)
+    setRuntimeError('')
+    try {
+      const result = await onboardingClient(
+        AbortSignal.timeout(15000),
+      ).setRuntime(provider)
+      if (revoked.current) return
+      setPortfolio((current) =>
+        current ? { ...current, runtime: result.runtime } : current,
+      )
+      reload()
+      if (mode === 'live' && !document.hidden && officeClientRef.current) {
+        officeClientRef.current.setVisible(false)
+        officeClientRef.current.setVisible(true)
+      }
+    } catch (error) {
+      if (revoked.current) return
+      if (
+        error instanceof SetupError &&
+        (error.status === 401 || error.status === 403)
+      ) {
+        deny()
+        return
+      }
+      setRuntimeError(
+        error instanceof SetupError
+          ? error.message
+          : 'Unable to switch runtime provider.',
+      )
+    } finally {
+      setRuntimeBusy(false)
+    }
   }
   const current = available.find((p) => p.id === project)
   const offline = status === 'disconnected' || status === 'invalid'
@@ -418,16 +461,30 @@ export function Observer({
             </button>
           </div>
         )}
+        {mode === 'live' && runtimeError && (
+          <div role="alert" className="notice row">
+            {runtimeError}
+          </div>
+        )}
         {portfolio &&
           !portfolioFailed &&
           status === 'connected' &&
           !available.length && (
-            <Welcome open={open} connected={!!portfolio.repositories.length} />
+            <Welcome
+              open={open}
+              connected={!!portfolio.repositories.length}
+              runtime={portfolio.runtime}
+              onSelectRuntime={handleSelectRuntime}
+              runtimeBusy={runtimeBusy}
+            />
           )}
         {portfolio && home && (
           <ProjectHome
             home={home}
             observing={portfolio.observing}
+            runtime={portfolio.runtime}
+            onSelectRuntime={handleSelectRuntime}
+            runtimeBusy={runtimeBusy}
             open={(entry) => open(entry, true)}
             visit={visit}
           />
@@ -454,6 +511,8 @@ export function Observer({
             denied={deny}
             visit={visit}
             refresh={reload}
+            onSelectRuntime={handleSelectRuntime}
+            runtimeBusy={runtimeBusy}
           />
         )}
         {view &&

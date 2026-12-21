@@ -26,7 +26,7 @@ const plan = {
     },
   ],
 }
-function fixture(t, level = 1) {
+function fixture(t, level = 1, adapter) {
   const store = openRegistryStore({ dbPath: ':memory:' })
   t.after(() => store.close())
   const fx = registryFixture()
@@ -97,7 +97,8 @@ function fixture(t, level = 1) {
     capabilities: fullRunControlCapabilities(),
     allowManagerClaim: (...args) => service.claim(...args),
     onTeamResult: (r, c, text) => service.result(id, c.managerId, r.runId, text),
-    provider: {
+    runtime: () => options.runtime?.() ?? 'dam',
+    provider: adapter?.(store, team) ?? {
       async submit(input) {
         submitted.push(input)
         return {
@@ -136,6 +137,7 @@ function fixture(t, level = 1) {
       action,
       projectId: id,
       key: randomUUID(),
+      provider: v.provider,
       registry: v.registry,
       revision: v.revision,
       goal: v.goal?.id,
@@ -568,11 +570,12 @@ test('registry revisions, runtime mismatch, budget and emergency freeze block di
   const h = fixture(t)
   h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
   h.cmd('start', { title: 'Plan' })
-  h.options.dam = () => false
+  h.options.runtime = () => 'bob'
   h.restart()
   h.tick()
   assert.match(h.status().goal.reason, /DAM/)
-  h.options.dam = () => true
+  h.options.runtime = () => 'dam'
+  h.restart()
   h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven', tokens: 40000 } })
   h.tick()
   assert.equal(h.status().goal.steps[0].run, undefined)
@@ -681,4 +684,117 @@ test('all 20 autonomy and initiative combinations respect existing grants', (t) 
   h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
   assert.throws(() => h.cmd('apply', { revision: v.revision, policy: defaults }), /Stale/)
   assert.equal(h.status().policy.mode, 'Goal-driven')
+})
+
+import { createRuntimeController } from '../server/runtime-provider.ts'
+import { createBobRunProvider } from '../server/runs/bob-run-provider.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+test('Bob manager and worker use scoped workspaces and reconcile on Bob after a DAM switch', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'manager-bob-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  let controller
+  const calls = []
+  const h = fixture(t, 1, (store, team) => {
+    const bob = createBobRunProvider({
+      allowedAgentIds: team.map((b) => b.damAgentId),
+      workspaceRoot: root,
+      starter: (_, args, { cwd }) => {
+        const request = JSON.parse(args.at(-1).split('\n').at(-1))
+        calls.push({ request, cwd, args })
+        return {
+          kill() {
+            return true
+          },
+          onStderr() {},
+          onStdout(cb) {
+            cb(
+              JSON.stringify({
+                type: 'result',
+                status: 'success',
+                last_message: request.stage === 'manage' ? JSON.stringify(plan) : 'Scoped report',
+                stats: { session_costs: 0.01 },
+              }) + '\n',
+            )
+          },
+          onExit(cb) {
+            cb(0, null)
+          },
+        }
+      },
+    })
+    controller = createRuntimeController({
+      store,
+      initialProvider: 'bob',
+      bobAvailable: true,
+      damConfigured: true,
+      bobRunProvider: bob,
+      damRunProvider: {},
+    })
+    return controller.runProvider
+  })
+  h.options.runtime = () => controller.getState().provider
+  h.options.planning.enabled = () => controller.getState().provider === 'bob'
+  h.options.planning.enforced = () => true
+  h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Compare mail sources' })
+  h.tick()
+  assert.equal(h.status().goal.provider, 'bob')
+  controller.setProvider('dam')
+  assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
+  assert.equal(calls.length, 0)
+  controller.setProvider('bob')
+  const { run } = await h.supervisor.claimAndExecuteNext('test')
+  controller.setProvider('dam')
+  await h.supervisor.executeRunCommand(run.runId, {
+    command: 'reconcile',
+    reason: 'test',
+    idempotencyKey: randomUUID(),
+  })
+  h.restart()
+  h.tick()
+  assert.match(h.status().goal.reason, /Bob Shell/)
+  controller.setProvider('bob')
+  h.tick()
+  await h.run()
+  h.tick()
+  assert.equal(h.status().goal.status, 'completed', h.status().goal.reason)
+  assert.deepEqual(
+    calls.map((c) => c.request.stage),
+    ['manage', 'research'],
+  )
+  assert.ok(
+    calls.every(
+      (c) => c.args.includes('--disable-mcp') && c.cwd.startsWith(root) && c.cwd.includes('/goal-'),
+    ),
+  )
+  assert.ok(
+    calls.every(({ args }) => args[args.indexOf('--max-cost') + 1] === String(defaults.spend)),
+  )
+  assert.equal(h.status().goal.steps[1].output, 'Scoped report')
+})
+
+test('dynamic flags, stale provider commands and unattended runtime changes fail closed', (t) => {
+  const h = fixture(t, 4)
+  let selected = 'bob'
+  h.options.runtime = () => selected
+  h.options.planning.enabled = () => false
+  h.restart()
+  assert.throws(() => h.cmd('start', { title: 'Blocked' }), /Bob Shell/)
+  h.options.planning.enabled = () => true
+  h.options.planning.enforced = () => false
+  assert.throws(() => h.cmd('start', { title: 'Blocked' }), /budgets/)
+  h.options.planning.enforced = () => true
+  assert.throws(() => h.cmd('start', { title: 'Stale', provider: 'dam' }), /Runtime changed/)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Scheduled' } })
+  selected = 'dam'
+  h.restart()
+  h.tick()
+  assert.equal(h.status().goal, undefined)
+  selected = 'bob'
+  h.tick()
+  assert.equal(h.status().goal.provider, 'bob')
 })

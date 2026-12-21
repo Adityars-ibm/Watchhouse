@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Coordinate a project-bound DAM team from owner intent to verified outcomes while preserving deterministic policy and recoverable progress.
+Coordinate a project-bound Bob Shell or DAM team from owner intent to verified outcomes while preserving deterministic policy and recoverable progress.
 
 ## ADDED Requirements
 
@@ -34,7 +34,7 @@ The coordinator SHALL respect the applied initiative, current autonomy, grants, 
 - **THEN** the affected work shows the exhausted limit without submitting the call
 
 ### Requirement: Manager-led planning
-A real authorized DAM manager SHALL receive only project-scoped context and propose an attributed, versioned plan with rationale, dependencies, assignments and acceptance checks. The coordinator SHALL independently validate proposal actions, revisions, evidence and mandatory gates before execution.
+An authorized Bob Shell or DAM manager SHALL receive only project-scoped context and propose an attributed, versioned plan with rationale, dependencies, assignments and acceptance checks. The coordinator SHALL independently validate proposal actions, revisions, evidence and mandatory gates before execution.
 
 #### Scenario: Adaptive delegation
 - **WHEN** the manager proposes research, a design meeting and two independent eligible tasks
@@ -45,8 +45,16 @@ A real authorized DAM manager SHALL receive only project-scoped context and prop
 - **THEN** no step from that proposal executes and the reason is recorded without disclosing another project
 
 #### Scenario: Missing manager
-- **WHEN** the DAM binding is unavailable or the runtime has switched away from DAM
+- **WHEN** the assigned binding is unavailable or the selected runtime differs from the goal’s provider
 - **THEN** the workflow reports the blocker without substituting a different provider
+
+#### Scenario: Runtime switch during active work
+- **WHEN** the owner switches between Bob Shell and DAM while a goal has active or queued work
+- **THEN** previously submitted runs remain with the original provider for reconciliation, usage and cancellation, and pending work cannot dispatch through the other provider
+
+#### Scenario: Unattended runtime mismatch
+- **WHEN** a scheduled or continuous policy is restored under a different runtime
+- **THEN** the coordinator waits for the original runtime or an explicit policy change before starting a new cycle
 
 ### Requirement: Recoverable execution and owner control
 The system SHALL persist decisions, attempts and evidence across restarts, fence stale workers, reconcile uncertain outcomes and enforce current policy before effects. Authorized owners SHALL see progress, costs and blockers and may restrict, pause, resume, freeze or cancel work.

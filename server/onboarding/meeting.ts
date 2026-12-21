@@ -12,13 +12,16 @@ export type Planning = {
   supervisor: RunSupervisor
   rooms: RoomsService
   useReply?: (binding: string, project: string) => boolean
-  enabled: boolean
-  enforced: boolean
+  enabled: boolean | (() => boolean)
+  enforced: boolean | (() => boolean)
   participant: (
     binding: string,
     project: string,
     agent: string,
   ) => string | undefined
+}
+export function runtimeFlag(value: Planning['enabled']) {
+  return typeof value === 'function' ? value() : value
 }
 export function readiness(
   config: Planning,
@@ -28,7 +31,9 @@ export function readiness(
   roomId: string | null,
   runs = config.supervisor.getSnapshot(owner),
 ) {
-  const { enabled, enforced, participant } = config
+  const { participant } = config
+  const enabled = runtimeFlag(config.enabled)
+  const enforced = runtimeFlag(config.enforced)
   const control = runs.projects.find((p) => p.projectId === project.id)
   const blockers: string[] = []
   const { allowedActions, maxConcurrentRuns, maxSpendUsd, maxTokens } =
@@ -38,7 +43,7 @@ export function readiness(
   if (!allowedActions.includes('plan'))
     blockers.push('Grant the plan action in project limits.')
   if (!enabled || !runs.capabilities.canDispatch)
-    blockers.push('Enable the live DAM provider.')
+    blockers.push('Enable the selected runtime for live runs.')
   if (!control || control.dispatchState !== 'active')
     blockers.push('Resume project dispatch.')
   if (

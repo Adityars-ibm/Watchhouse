@@ -40,6 +40,14 @@ const number = (v: unknown): v is number =>
   typeof v === 'number' && Number.isFinite(v) && v >= 0
 const count = (v: unknown): v is number => number(v) && Number.isSafeInteger(v)
 const flag = (v: unknown): v is boolean => typeof v === 'boolean'
+const providerId = oneOf('bob', 'dam')
+export type RuntimeProvider = Infer<typeof providerId>
+const runtime = shape({
+  provider: providerId,
+  bobAvailable: flag,
+  damConfigured: flag,
+})
+export type RuntimeState = Infer<typeof runtime>
 const id = (v: unknown): v is string => safeText(v) && v.trim().length > 0
 const repository = shape({
   id,
@@ -106,8 +114,10 @@ export const isPortfolio = shape({
   repositories: list(repository),
   projects: list(project),
   observing: flag,
+  runtime,
 })
 export type Portfolio = Infer<typeof isPortfolio>
+export const isRuntime = shape({ schemaVersion: version, runtime })
 export const isScan = shape({ schemaVersion: version, draftId: id, report })
 export type Scan = Infer<typeof isScan>
 export const isPreview = shape({
@@ -141,6 +151,7 @@ export const requests = {
     idempotencyKey: id,
     confirmed: (v: unknown): v is true => v === true,
   }),
+  runtime: shape({ provider: providerId }),
 }
 export type PreviewInput = Infer<typeof requests.preview>
 export type MeetingInput = Infer<typeof requests.meeting>

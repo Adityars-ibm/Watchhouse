@@ -101,6 +101,7 @@ export type Step = {
   output?: string
 }
 export type Goal = {
+  provider: import('./onboarding-v1.ts').RuntimeProvider
   id: string
   title: string
   registry: number
@@ -117,6 +118,8 @@ export type Goal = {
   created: number
 }
 export type ManagerView = {
+  provider: Goal['provider']
+  scheduleProvider?: Goal['provider']
   version: 1
   revision: number
   registry: number

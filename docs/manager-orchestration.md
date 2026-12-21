@@ -4,10 +4,16 @@ Manager is disabled by default. Enabling it adds project controls under the Offi
 
 ## Setup
 
-1. Use the live DAM setup in the README, a private SQLite database and verified, isolated project bindings. Set `WATCHHOUSE_MANAGER=1` on the server. Run Control, live DAM, enforced budgets and an explicit sandbox allowlist are required. Keep the manager workspace free of repository write credentials.
+1. Set `WATCHHOUSE_MANAGER=1` on the server and use a private database with verified project bindings. Select Bob Shell or DAM in the Office picker. For DAM, enable live runs, budget enforcement and the sandbox allowlist as described in the README. For Bob, use a signed-in local Bob CLI. The default Bob roster gains `bob-architect` when Manager is enabled. If you set `WATCHHOUSE_BOB_AGENTS`, supply the complete list with an architect for spec work. Existing projects still need to assign the role. Keep the manager workspace free of repository write credentials.
 2. Choose an onboarded project. In Registry give the manager and researcher the plan grant. Add an architect, a builder and independent reviewers for delivery. Require finite positive token and dollar limits for the pilot. Manager calls, worker calls and meeting participants each use a reservation.
 3. For GitHub publication, match `WATCHHOUSE_GITHUB_REPO` to the reviewed repository. Configure a separate server-side `WATCHHOUSE_MANAGER_GITHUB_TOKEN` scoped to the disposable repository for issues, contents and pull requests. Existing Delivery uses server-side GitHub CLI access for check publication. Keep the import token read-only. Install the OpenSpec CLI on the server PATH.
 4. Set L2 in Registry and grant plan, implement, review and publish as needed. Under **Manager → Configure manager**, select Goal-driven, preview effective restrictions and apply. Enter one goal. Check Inbox for decisions. A manual run requires approval at each step. Scheduled and Continuous require L4 and finite project caps. A daily schedule uses the selected local date once, including across clock changes. Continuous consumes shortlisted Research pitches once. Both stop at the configured cycle count.
+
+## Switching providers
+
+The picker persists the selected runtime across restarts. The Manager panel shows it beside the initiative mode. Changing the picker holds pending steps from the previous runtime. Switch back to continue. Existing runs retain their provider for status, cancellation and cost accounting. Schedules remain on the provider selected when you applied the policy.
+
+Bob receives each managed run in a fresh working directory with MCP and subagents disabled. Each reservation sets the CLI cost limit. Separate directories do not guarantee operating-system isolation. Verify the host permissions before assigning a binding. Bob sessions are held in process memory. If the server restarts during a run, reconcile unknown results before retrying.
 
 ## Delivery walkthrough
 
@@ -27,4 +33,4 @@ Disable the coordinator by unsetting `WATCHHOUSE_MANAGER` and restarting the ser
 
 The fixture walkthrough uses SQLite, Run Control, Inbox, Memory and Delivery with injected provider results. It simulates accepted Rooms decisions and GitHub responses. Separate tests cover lost issue responses, replay, freeze, current review evidence, bounded retries and strict CLI validation. The isolated policy preview was checked at 390 and 1440 pixels. This does not verify live DAM identity, billing, repository protections or GitHub permissions.
 
-Publication is owner-triggered even at higher levels. CI evidence, demo decisions, amendments and archive commits are supplied through the existing workflows. The coordinator does not provision workspaces, execute tests on generated files or deploy. The Phase 1 live checks and Phase 2 external pilot remain open.
+Publication is owner-triggered even at higher levels. CI evidence, demo decisions, amendments and archive commits are supplied through the existing workflows. The coordinator does not provision workspaces, execute tests on generated files or deploy. The [Phase 1 evidence](onboarding/README.md) covers GitHub intake and a Bob planning meeting. It does not establish live DAM operation or the Phase 2 delivery pilot.

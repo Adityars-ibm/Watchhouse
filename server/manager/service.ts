@@ -13,7 +13,7 @@ import type { RegistryService } from '../registry/service.ts'
 import type { ResearchService } from '../research/service.ts'
 import type { DeliveryService } from '../delivery/service.ts'
 import type { MemoryService } from '../memory/service.ts'
-import { startPlanning, type Planning } from '../onboarding/meeting.ts'
+import { runtimeFlag, startPlanning, type Planning } from '../onboarding/meeting.ts'
 import { IntakeError } from '../onboarding/github.ts'
 import { check, clean, parsePlan, unattended, validate, occurrence } from './plan.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
@@ -35,9 +35,10 @@ type Options = {
   research: ResearchService
   ownerId: string
   clock?: () => number
-  dam?: () => boolean
+  runtime?: () => Goal['provider']
 }
 type State = {
+  scheduleProvider?: Goal['provider']
   epoch?: number
   policy: Policy
   revision: number
@@ -56,6 +57,7 @@ function hash(data: unknown) {
 }
 export function createManager(o: Options) {
   const { store, registry, planning, memory, delivery, research, ownerId, clock = Date.now } = o
+  const runtime = () => o.runtime?.() ?? 'dam'
   const { db } = store
   const { supervisor, rooms } = planning
   db.exec(`
@@ -66,9 +68,21 @@ export function createManager(o: Options) {
  `)
   function load(project: string): State {
     const row = db.prepare('SELECT state FROM manager_projects WHERE project=?').get(project)
-    return row
-      ? JSON.parse(String(row.state))
-      : { policy: structuredClone(defaults), revision: 0, cycles: 0, used: [], next: 0, events: [] }
+    if (row) {
+      const state: State = JSON.parse(String(row.state))
+      // Prior builds could only create DAM goals and schedules.
+      if (state.goal) state.goal.provider ??= 'dam'
+      if (unattended(state.policy)) state.scheduleProvider ??= 'dam'
+      return state
+    }
+    return {
+      policy: structuredClone(defaults),
+      revision: 0,
+      cycles: 0,
+      used: [],
+      next: 0,
+      events: [],
+    }
   }
   function save(id: string, s: State, event: string) {
     s.revision++
@@ -110,14 +124,17 @@ export function createManager(o: Options) {
     return { id, intake, project, reg, team, runs, control }
   }
   type Context = ReturnType<typeof context>
-  function ready(c: Context, p: Policy) {
+  function ready(c: Context, p: Policy, pinned = runtime()) {
+    check(
+      pinned === runtime(),
+      'Switch back to ' + (pinned === 'bob' ? 'Bob Shell' : 'DAM') + ' to continue this goal.',
+    )
     validate(p, c.project, c.team)
     check(
-      planning.enabled &&
-        planning.enforced &&
-        (!o.dam || o.dam()) &&
+      runtimeFlag(planning.enabled) &&
+        runtimeFlag(planning.enforced) &&
         c.runs.capabilities.canDispatch,
-      'Live DAM with enforced budgets required.',
+      (runtime() === 'bob' ? 'Bob Shell' : 'Live DAM') + ' with enforced budgets required.',
     )
     check(
       c.control?.dispatchState === 'active' && !c.control.budget.budgetExhausted,
@@ -134,6 +151,7 @@ export function createManager(o: Options) {
       'An eligible manager with plan access is required.',
     )
     s.goal = {
+      provider: runtime(),
       id: randomUUID(),
       title: clean(title),
       mode: s.policy.mode,
@@ -181,7 +199,7 @@ export function createManager(o: Options) {
       const c = context(id),
         s = load(id),
         g = s.goal
-      ready(c, s.policy)
+      ready(c, s.policy, g?.provider)
       if (
         !g ||
         g.id !== ctx.managerId ||
@@ -232,7 +250,13 @@ export function createManager(o: Options) {
   function trigger(c: Context, s: State) {
     const p = s.policy,
       now = clock()
-    if (!unattended(p) || s.cycles >= p.maxCycles || s.next > now) return
+    if (
+      s.scheduleProvider !== runtime() ||
+      !unattended(p) ||
+      s.cycles >= p.maxCycles ||
+      s.next > now
+    )
+      return
     const pitch =
       p.mode === 'Continuous'
         ? research
@@ -266,13 +290,13 @@ export function createManager(o: Options) {
       }
       return
     }
-    ready(c, s.policy)
+    ready(c, s.policy, g?.provider)
     check(
       g.registry === reg.revision && g.mode === s.policy.mode,
       'Registry changed. Cancel and restart with current assignments.',
     )
     g.pending = undefined
-    g.reason = 'Waiting for DAM'
+    g.reason = g.provider === 'bob' ? 'Waiting for Bob Shell' : 'Waiting for DAM'
     for (const t of g.steps.filter((t) => t.run && !t.output)) {
       const state = status(t.run!)
       if (state === 'cancelled' || state === 'failed') {
@@ -626,7 +650,10 @@ export function createManager(o: Options) {
         g = s.goal
       const preview = action === 'preview'
       const policy = preview || action === 'apply' ? (input.policy as Policy) : s.policy
-      if (preview) validate(policy, c.project, c.team)
+      if (preview) {
+        check(!o.runtime || input.provider === runtime(), 'Runtime changed. Refresh the project.')
+        validate(policy, c.project, c.team)
+      }
       if (action !== 'status' && !preview) {
         const key = input.key
         check(typeof key === 'string' && /^[0-9a-f-]{36}$/.test(key), 'Request key required.')
@@ -639,6 +666,16 @@ export function createManager(o: Options) {
             input.revision === s.revision && input.registry === c.reg.revision,
             'Stale settings. Refresh the goal.',
           )
+          if (!['cancel', 'pause', 'freeze'].includes(String(action))) {
+            check(
+              !o.runtime || input.provider === runtime(),
+              'Runtime changed. Refresh the project.',
+            )
+            check(
+              terminal(g) || g?.provider === runtime(),
+              'Switch back to the original runtime first.',
+            )
+          }
           if (action === 'apply') {
             validate(policy, c.project, c.team)
             check(
@@ -649,6 +686,7 @@ export function createManager(o: Options) {
               s.cycles = 0
               s.next = 0
             }
+            s.scheduleProvider = unattended(policy) ? runtime() : undefined
             s.policy = policy
             s.epoch = (s.epoch ?? 0) + 1
             if (g && !terminal(g)) {
@@ -739,6 +777,8 @@ export function createManager(o: Options) {
       }
       const binding = c.team.find((b) => b.bindingId === input.binding)
       return {
+        provider: runtime(),
+        scheduleProvider: s.scheduleProvider,
         version: 1 as const,
         revision: s.revision,
         registry: c.reg.revision,
@@ -791,6 +831,7 @@ export function createManager(o: Options) {
       g = s.goal
     check(
       g &&
+        (!o.runtime || input.provider === runtime()) &&
         g.id === input.goal &&
         g.status === 'active' &&
         g.room &&
@@ -825,7 +866,7 @@ export function createManager(o: Options) {
     function guard() {
       const current = context(id),
         currentState = load(id)
-      ready(current, currentState.policy)
+      ready(current, currentState.policy, g?.provider)
       check(
         session() &&
           current.reg.revision === g!.registry &&
@@ -1003,7 +1044,7 @@ export function createManager(o: Options) {
       const c = context(project),
         s = load(project),
         g = s.goal
-      ready(c, s.policy)
+      ready(c, s.policy, g?.provider)
       if (
         !g ||
         g.status !== 'active' ||

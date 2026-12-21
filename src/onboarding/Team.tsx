@@ -94,7 +94,7 @@ export function Team({
       <p>Suggested roles for {home.name}</p>
       <b>{roles.join(' · ')}</b>
       <p>
-        Start planning with a manager and researcher. Each needs an isolated DAM
+        Start planning with a manager and researcher. Each needs an isolated
         agent. New reviewers start in shadow mode.
       </p>
       {error && <p role="alert">{error}</p>}
@@ -132,7 +132,10 @@ export function Team({
             </button>
           ))}
           {!snapshot.discoveredAgents.length && (
-            <p>No agents discovered. Connect DAM before assigning profiles.</p>
+            <p>
+              No agents discovered. Connect DAM or switch to Bob Shell before
+              assigning profiles.
+            </p>
           )}
           <div className="intake-actions">
             <button

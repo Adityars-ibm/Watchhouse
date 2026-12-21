@@ -14,7 +14,7 @@ Onboarding saves a goal and can start a planning room. Its prototype approval is
 **Non-goals**
 
 - Provisioning agents, changing reviewer authority, running generated code on the Watchhouse host or adding deployment automation.
-- Replacing the existing runtime selector or giving a second provider implicit permission to resume DAM work.
+- Replacing the existing runtime selector or giving a second provider implicit permission to resume another provider’s work.
 
 ## Decisions
 
@@ -43,7 +43,7 @@ Intersect platform policy, level, project, binding, task and live grants on ever
 
 ### Make the manager a bounded decision maker
 
-A fixed script cannot adapt research or team composition to the goal. Giving the model direct executor access would make retries and policy enforcement unreliable. Use a real DAM manager binding through Run Control with pinned personality, skills, model, scoped Memory, eligible roster, current evidence and remaining limits. Require reasons and evidence references for proposals. Do not give this binding direct write credentials or privileged tools.
+A fixed script cannot adapt research or team composition to the goal. Giving the model direct executor access would make retries and policy enforcement unreliable. Use an authorized Bob Shell or DAM manager binding through Run Control with pinned personality, skills, model, scoped Memory, eligible roster, current evidence and remaining limits. Require reasons and evidence references for proposals. Do not give this binding direct write credentials or privileged tools.
 
 Accept a versioned plan with goal revision, steps, stable IDs, dependencies, binding IDs, action types, acceptance checks and expected costs. Permit explicit requests for clarification, revision, retry or stopping. Validate the whole graph for size, cycles, scope, capability and eligibility. Insert mandatory gates independently of the graph. A revision replaces pending steps only after reconciling prior effects. Reject late results from superseded plans. Replan on material evidence changes within a finite attempt limit.
 
@@ -51,7 +51,7 @@ Accept a versioned plan with goal revision, steps, stable IDs, dependencies, bin
 
 Add project-scoped SQLite records for goals, immutable plans, step dependencies, attempts, policy decisions, external references and events. Use authenticated versioned commands for preview, start, inspect, restrict, pause, resume and cancel. Bind mutations to project, goal revision and request key. Reject changed payloads on replay. Authorize all reads and actions server-side. Return sanitized summaries to Office.
 
-Steps move from waiting to ready, submitted and verified, or to blocked, uncertain, failed or cancelled. A goal completes only when its required evidence exists. Claim ready work with a fenced lease. In one transaction persist the intended effect and stable key before external I/O. Use Run Control for reservations and dispatch. Revalidate current policy and provider immediately before each effect. Pin DAM for the pilot and pause on runtime mismatch.
+Steps move from waiting to ready, submitted and verified, or to blocked, uncertain, failed or cancelled. A goal completes only when its required evidence exists. Claim ready work with a fenced lease. In one transaction persist the intended effect and stable key before external I/O. Use Run Control for reservations and dispatch. Revalidate current policy and provider immediately before each effect. Pin the selected provider on new goals, unattended schedules and queued runs. Existing untagged manager goals belong to DAM. Hold new effects while the selected provider differs. Keep cancellation, usage and reconciliation with the submitting provider. Bob uses final replies with MCP disabled and a fresh working directory per managed run.
 
 After a crash, query by durable provider reference or stable marker. Verify repository, author and expected content before linking a recovered object. If a submission may have succeeded and cannot be identified reliably, park for reconciliation. Never assume an absent search result proves failure. Preserve receipts across plan revisions. Freeze blocks new dispatches, writes and merges while observation continues. Cancellation remains pending until confirmed.
 

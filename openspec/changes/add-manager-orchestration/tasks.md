@@ -10,7 +10,7 @@
 ## 2. Durable coordination
 
 - [x] 2.1 Neon — Add project-scoped persistence, authenticated commands and event reads. Test duplicate keys, changed payloads, revoked sessions and cross-project isolation.
-- [x] 2.2 Neon — Route a pinned DAM manager through Run Control using reviewed Memory and eligible bindings. Test scoped context, disabled providers, runtime mismatch and budget reservations.
+- [x] 2.2 Neon — Route a pinned Bob Shell or DAM manager through Run Control using reviewed Memory and eligible bindings. Test scoped context, disabled providers, runtime mismatch and budget reservations.
 - [x] 2.3 Codex — Validate plans and compute ready steps. Test independent branches, cycles, stale revisions, invalid bindings, mandatory gates and bounded replanning.
 - [x] 2.4 Neon — Add fenced claims and effect reconciliation. Inject crashes before and after submission, delayed responses and cancellation. Verify no duplicate effects or false completion.
 - [x] 2.5 Neon — Implement Manual and Goal-driven starts plus L4 scheduled and continuous triggers. Test replay, idle behavior, missed ticks, cooldown, exhausted limits and freeze with a fake clock.
@@ -26,7 +26,7 @@
 
 ## 4. External verification
 
-- [ ] 4.1 Codex — Check onboarding tasks 6.1 and 6.2 separately. Record actual pilot prerequisites, disposable repository, isolated DAM bindings, independent reviewers, explicit grants and bounded spend before live execution.
+- [ ] 4.1 Codex — Check onboarding tasks 6.1 and 6.2 separately. Record actual pilot prerequisites, disposable repository, isolated bindings for the selected provider, independent reviewers, explicit grants and bounded spend before live execution.
 - [ ] 4.2 Neon — With owner authorization run one L2 Goal-driven feature. Capture redacted live evidence of one issue, two independently reviewed PR stages, human merges, demo, one archive, costs and verified closure. Keep fixture and live results separate.
 - [ ] 4.3 Codex — In an approved sandbox verify freeze and restart during a pending action, then reconcile without duplicates. Report untested higher levels separately from the L2 pilot.
 
@@ -34,6 +34,6 @@
 
 See [pilot notes](../../../docs/manager-orchestration.md) and [manager checks](../../../tests/manager.test.mjs). Checked tasks refer to local behavior and injected provider evidence only. The policy editor sits in Office beside the project brief and uses Registry grants and revisions. Local checks passed for all 20 level and initiative combinations, the isolated policy preview and simulated pause, resume, freeze, unfreeze, cancellation and rejected preview controls at 390px and 1440px. Keyboard discard restored the goal view. The browser checks used fixture responses. No live task is marked complete.
 
-- `npm test` passed 201 tests, including 15 manager tests.
+- `npm test` passed 213 tests, including 17 manager tests.
 - `npm run typecheck:server` and `npm run build` passed. Vite flagged the main bundle over 500 kB.
 - `openspec validate --all --strict --no-interactive` passed all 12 items.
