@@ -20,7 +20,7 @@ export type McpHandoffServiceOptions = {
   registryStore: RegistryStore
   runStore: RunControlStore
   clock?: () => number
-  enabled?: boolean
+  enabled?: boolean | (() => boolean)
 }
 
 export type McpHandoffService = {
@@ -41,9 +41,10 @@ const STATUS_TO_RUN_STATE: Record<McpHandoffPayload['status'], ControlRunState> 
  */
 export function createMcpHandoffService(options: McpHandoffServiceOptions): McpHandoffService {
   const { registryStore, runStore, clock = Date.now, enabled = true } = options
+  const isEnabled = (): boolean => (typeof enabled === 'function' ? enabled() : enabled)
 
   function submitHandoff(rawPayload: unknown, scopedBindingId?: string): CommandReceipt {
-    if (!enabled) {
+    if (!isEnabled()) {
       throw new RunControlForbiddenError('MCP callback capability is disabled')
     }
 

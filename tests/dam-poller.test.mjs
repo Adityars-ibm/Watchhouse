@@ -287,3 +287,75 @@ test('poller populates optional agent state and triggers immediate poll on repla
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(disabledCalls, 0)
 })
+
+test('poller.resetForProviderSwitch always clears cache, aborts stale poll, increments generation, and polls when enabled', async () => {
+  let providerMode = 'dam'
+  let listCalls = 0
+  const staleGate = makeDeferred()
+  let staleSignal = null
+
+  const adapter = {
+    async listAgents(opts) {
+      listCalls += 1
+      if (listCalls === 2) {
+        staleSignal = opts?.signal ?? null
+        await staleGate.promise
+        return [{ id: 'agent-alpha-1', name: 'StaleDamAgent' }]
+      }
+      return providerMode === 'bob'
+        ? [{ id: 'agent-alpha-1', name: 'BobManager' }]
+        : [{ id: 'agent-alpha-1', name: 'DamAgent' }]
+    },
+    async listPendingApprovals() {
+      return []
+    },
+    async listSessions() {
+      return []
+    },
+    async getCliVersion() {
+      return '0.3.5'
+    },
+    getDetectedVersions() {
+      return { cliVersion: '0.3.5', serverVersion: '0.3.7' }
+    },
+  }
+
+  const poller = createDamPoller({
+    adapter,
+    bindings: [BINDINGS[0]],
+    pollIntervalMs: 60_000,
+  })
+  try {
+    await poller.pollOnce()
+    assert.equal(poller.getDiscoveredAgents()[0]?.displayLabel, 'DamAgent')
+
+    // Start an in-flight stale DAM poll
+    const stalePoll = poller.pollOnce()
+    await new Promise((r) => setTimeout(r, 10))
+
+    // Switch to Bob while disabled is already false: MUST clear cache, abort stale poll, and re-poll
+    providerMode = 'bob'
+    poller.resetForProviderSwitch(false)
+    assert.equal(staleSignal?.aborted, true)
+    assert.deepEqual(poller.getDiscoveredAgents(), [])
+    assert.equal(poller.getSnapshotForOwner('owner-1').projects[0].status, 'unavailable')
+
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(poller.getDiscoveredAgents()[0]?.displayLabel, 'BobManager')
+
+    // Resolving the aborted stale poll must NOT overwrite the Bob cache
+    staleGate.resolve()
+    await stalePoll
+    assert.equal(poller.getDiscoveredAgents()[0]?.displayLabel, 'BobManager')
+
+    // Switching to disabled DAM clears cache immediately without polling
+    const beforeDisabledCalls = listCalls
+    poller.resetForProviderSwitch(true)
+    assert.deepEqual(poller.getDiscoveredAgents(), [])
+    assert.equal(poller.getSnapshotForOwner('owner-1').projects[0].status, 'unavailable')
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(listCalls, beforeDisabledCalls)
+  } finally {
+    poller.stop()
+  }
+})
