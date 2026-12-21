@@ -306,7 +306,7 @@ function Results({
         {reports.length > 0 && (
           <aside className="mem-stack">
             {reports.map((r) => (
-              <Onboarding key={r.scannedAt} report={r} />
+              <Onboarding key={`${r.projectId}:${r.scannedAt}`} report={r} />
             ))}
           </aside>
         )}
@@ -544,9 +544,9 @@ function Browser({
   }, [scope, fixture])
   return (
     <div className="mem-browser">
-      {live && result && !scope.recall && scope.projectId && (
+      {live && !scope.recall && scope.projectId && projects.length > 0 && !error && (
         <ReviewHistory
-          key={scope.projectId}
+          key={'review-' + scope.projectId}
           projectId={scope.projectId}
           onDenied={() => {
             setResult(null)
@@ -664,7 +664,7 @@ function Browser({
       </div>
       {live && !scope.recall && scope.projectId && projects.length > 0 && !error && (
         <PrivateNoteForm
-          key={scope.projectId}
+          key={'private-note-' + scope.projectId}
           projectId={scope.projectId}
           defaultBindingId={scope.bindingId ?? ''}
           bindings={bindingOptions}

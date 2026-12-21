@@ -372,7 +372,7 @@ export function Observer({
               </span>
               <span>
                 <Activity />
-                {count(view.runCount, 'run')}
+                {count(view.runCount, 'active run')}
               </span>
               <span className={view.blockerCount ? 'blocked' : ''}>
                 <ShieldAlert />
@@ -731,7 +731,7 @@ function Roster({
           </span>
           <small>
             {label(p.role) !== place(p.room) && label(p.role) + ' · '}
-            {place(p.room)} · {count(p.runCount, 'run')}
+            {place(p.room)} · {count(p.runCount, 'active run')}
           </small>
           {p.primary && <span>{p.primary.run.task || 'No title'}</span>}
           <span className="links">
@@ -765,7 +765,7 @@ function Inspector({ profile: p }: { profile: Profile }) {
           <h2>{p.name}</h2>
           <small>
             {p.profileId} · {count(p.assignments.length, 'assignment')} ·{' '}
-            {count(p.runCount, 'run')}
+            {count(p.runCount, 'active run')}
           </small>
         </div>
       </div>

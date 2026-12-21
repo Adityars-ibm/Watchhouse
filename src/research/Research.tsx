@@ -312,7 +312,9 @@ function FeedCard({
         {feed.quietNoChange ? (
           <span className="research-badge research-badge-quiet">
             <CheckCircle2 aria-hidden="true" />
-            Quiet · No change · 0 runs submitted
+            {feed.runsSubmitted === 0
+              ? 'Quiet · No change · 0 runs submitted'
+              : `Quiet · No change · 0 new runs (${feed.runsSubmitted} total)`}
           </span>
         ) : (
           <span className="research-badge research-badge-active">

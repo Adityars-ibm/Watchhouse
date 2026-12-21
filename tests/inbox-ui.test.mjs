@@ -234,3 +234,27 @@ test('duplicate reply fixture has one verified receipt and command, even on repl
     assert.equal(validateInboxSnapshot(s), false)
   }
 })
+
+test('live snapshot with verification_failed after prior verified resume receipt validates cleanly', () => {
+  const s = { ...duplicateReplyReceiptFixture(), source: 'live' }
+  const r = s.requests[1]
+  // Valid resolved + verified receipt
+  assert.equal(validateInboxSnapshot(s, 'live'), true)
+
+  // Subsequent re-verification failure on already-resumed request (e.g. deadlock re-verify)
+  r.status = 'verification_failed'
+  r.verification = {
+    ...r.verification,
+    passed: false,
+    failureReason: 'Linked design room is already decided.',
+  }
+  s.digest.verificationFailedCount = 1
+  assert.equal(validateInboxSnapshot(s, 'live'), true)
+
+  // Still rejects resumeDispatched on pending or expired_parked requests
+  r.status = 'verification_pending'
+  r.verification.passed = null
+  r.verification.failureReason = null
+  s.digest.verificationFailedCount = 0
+  assert.equal(validateInboxSnapshot(s, 'live'), false)
+})
