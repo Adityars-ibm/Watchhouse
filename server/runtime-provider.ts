@@ -1,7 +1,6 @@
 import type { DamCliAdapter } from './dam/cli-adapter.ts'
 import type { BobRunProvider } from './runs/bob-run-provider.ts'
 import type { RunProviderAdapter } from './runs/provider.ts'
-import { createRunControlStore } from './store/run-control-store.ts'
 import type { RegistryStore } from './store/sqlite-store.ts'
 
 export type RuntimeProvider = 'bob' | 'dam'
@@ -100,15 +99,10 @@ export function createRuntimeController(options: RuntimeControllerOptions): Runt
     return activeProvider === 'bob' ? bobCliAdapter : damCliAdapter
   }
 
-  // Ownership survives provider changes and restarts, even before a session ID arrives.
-  const runs = createRunControlStore(store)
   function selectRunProviderForSession(input: {
     runId: string
     damSessionId: string | null
   }): RunProviderAdapter {
-    const pinned = runs.getOutboxForRun(input.runId, 'submit_run')?.payload.runtime
-    if (pinned === 'bob') return bobRunProvider
-    if (pinned === 'dam') return damRunProvider
     const session = input.damSessionId
     if (session !== null) {
       return bobRunProvider.hasSession(session) || session.startsWith('bob-')

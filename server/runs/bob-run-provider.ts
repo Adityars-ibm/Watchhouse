@@ -1,7 +1,19 @@
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { ControlRunState } from '../../contracts/run-control-v2.ts'
 import {
   DamAdapterError,
@@ -44,11 +56,25 @@ export type BobProcessStarter = (
   options: { cwd: string },
 ) => BobProcessHandle
 
+export type BobSessionStateChangeEvent = {
+  runId: string
+  sessionId: string
+  agentId: string
+  state: ControlRunState
+}
+
 export type BobRunProviderOptions = {
   allowedAgentIds: readonly string[]
   bindingToAgentId?: Record<string, string>
   bobBin?: string
   workspaceRoot?: string
+  projectWorkspaces?: Record<string, string>
+  bindingWorkspaces?: Record<string, string>
+  allowedWorkspaceRoots?: readonly string[]
+  enableMcp?: boolean
+  persistSessions?: boolean
+  staleWorkspaceMaxAgeMs?: number
+  onSessionStateChange?: (event: BobSessionStateChangeEvent) => void
   maxTurns?: number
   defaultTimeoutMs?: number
   starter?: BobProcessStarter
@@ -65,6 +91,130 @@ export type BobRunProvider = RunProviderAdapter & {
 const MAX_STDIO_BYTES = 5 * 1024 * 1024
 const KILL_GRACE_MS = 1_000
 const DEFAULT_TIMEOUT_MS = 180_000
+const DEFAULT_STALE_WORKSPACE_MAX_AGE_MS = 60 * 60 * 1000
+const SESSIONS_FILENAME = 'sessions.json'
+
+type PersistedBobSession = {
+  sessionId: string
+  agentId: string
+  runId: string
+  state: ControlRunState
+  startedAt: string
+  updatedAt: string
+  finalText?: string
+  usage?: ProviderUsageSnapshot
+  summary?: string
+}
+
+function isWithinRoot(targetPath: string, rootPath: string): boolean {
+  const rel = relative(rootPath, targetPath)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+function validateConfiguredWorkspace(
+  rawPath: string,
+  allowedRoots: readonly string[] | undefined,
+): string {
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new DamAdapterError('forbidden', 'Invalid configured Bob workspace path')
+  }
+  const resolved = resolve(trimmed)
+  if (!existsSync(resolved)) {
+    throw new DamAdapterError('cli_error', 'Configured Bob workspace directory does not exist')
+  }
+  let realTarget: string
+  try {
+    realTarget = realpathSync(resolved)
+    if (!statSync(realTarget).isDirectory()) {
+      throw new DamAdapterError('cli_error', 'Configured Bob workspace path is not a directory')
+    }
+  } catch (err) {
+    if (err instanceof DamAdapterError) throw err
+    throw new DamAdapterError('cli_error', 'Configured Bob workspace directory is inaccessible')
+  }
+
+  if (allowedRoots && allowedRoots.length > 0) {
+    const allowed = allowedRoots.some((root) => {
+      const trimmedRoot = root.trim()
+      if (!trimmedRoot || trimmedRoot.includes('\0') || !existsSync(trimmedRoot)) return false
+      try {
+        const realRoot = realpathSync(resolve(trimmedRoot))
+        return isWithinRoot(realTarget, realRoot)
+      } catch {
+        return false
+      }
+    })
+    if (!allowed) {
+      throw new DamAdapterError(
+        'forbidden',
+        'Configured Bob workspace is outside allowed workspace roots',
+      )
+    }
+  }
+
+  return realTarget
+}
+
+/**
+ * Removes stale orphaned `goal-*` temp workspaces left behind under
+ * `<workspaceRoot>/<agentId>/` by hard crashes (e.g. SIGKILL).
+ */
+export function sweepStaleGoalWorkspaces(
+  workspaceRoot: string,
+  options?: { maxAgeMs?: number; clock?: () => number },
+): number {
+  const maxAgeMs = options?.maxAgeMs ?? DEFAULT_STALE_WORKSPACE_MAX_AGE_MS
+  const nowMs = (options?.clock ?? Date.now)()
+  if (!existsSync(workspaceRoot)) return 0
+
+  let removed = 0
+  let agentEntries: string[]
+  try {
+    agentEntries = readdirSync(workspaceRoot)
+  } catch {
+    return 0
+  }
+
+  for (const agentEntry of agentEntries) {
+    const agentPath = join(workspaceRoot, agentEntry)
+    let agentStat
+    try {
+      agentStat = lstatSync(agentPath)
+    } catch {
+      continue
+    }
+    if (!agentStat.isDirectory() || agentStat.isSymbolicLink()) continue
+
+    let childEntries: string[]
+    try {
+      childEntries = readdirSync(agentPath)
+    } catch {
+      continue
+    }
+
+    for (const childEntry of childEntries) {
+      if (!childEntry.startsWith('goal-')) continue
+      const childPath = join(agentPath, childEntry)
+      let childStat
+      try {
+        childStat = lstatSync(childPath)
+      } catch {
+        continue
+      }
+      if (!childStat.isDirectory() || childStat.isSymbolicLink()) continue
+      if (nowMs - childStat.mtimeMs < maxAgeMs) continue
+      try {
+        rmSync(childPath, { recursive: true, force: true, maxRetries: 3 })
+        removed += 1
+      } catch {
+        console.warn('Could not sweep stale managed Bob workspace')
+      }
+    }
+  }
+
+  return removed
+}
 
 type BobRunState = {
   sessionId: string
@@ -282,6 +432,14 @@ function isTerminalState(
 export function createBobRunProvider(options: BobRunProviderOptions): BobRunProvider {
   const bobBin = options.bobBin?.trim() || 'bob'
   const workspaceRoot = options.workspaceRoot?.trim() || join(tmpdir(), 'watchhouse-bob')
+  const projectWorkspaces = options.projectWorkspaces
+  const bindingWorkspaces = options.bindingWorkspaces
+  const allowedWorkspaceRoots = options.allowedWorkspaceRoots
+  const enableMcp = Boolean(options.enableMcp)
+  const persistSessions = options.persistSessions !== false
+  const staleWorkspaceMaxAgeMs =
+    options.staleWorkspaceMaxAgeMs ?? DEFAULT_STALE_WORKSPACE_MAX_AGE_MS
+  const onSessionStateChange = options.onSessionStateChange
   const maxTurns = options.maxTurns
   const defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS
   const starter = options.starter ?? defaultBobProcessStarter
@@ -294,6 +452,119 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
   }
 
   const sessions = new Map<string, BobRunState>()
+  const sessionsFilePath = join(workspaceRoot, SESSIONS_FILENAME)
+
+  function persistSessionsToDisk(): void {
+    if (!persistSessions) return
+    try {
+      mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 })
+      const records: PersistedBobSession[] = []
+      for (const s of sessions.values()) {
+        records.push({
+          sessionId: s.sessionId,
+          agentId: s.agentId,
+          runId: s.runId,
+          state: s.state,
+          startedAt: s.startedAt,
+          updatedAt: s.updatedAt,
+          ...(s.finalText !== undefined ? { finalText: s.finalText } : {}),
+          ...(s.usage ? { usage: s.usage } : {}),
+          ...(s.summary !== undefined ? { summary: s.summary } : {}),
+        })
+      }
+      const tmpPath = `${sessionsFilePath}.tmp-${process.pid}-${clock()}`
+      writeFileSync(tmpPath, JSON.stringify(records), { mode: 0o600 })
+      renameSync(tmpPath, sessionsFilePath)
+    } catch {
+      console.warn('Could not persist Bob session metadata')
+    }
+  }
+
+  function loadAndRecoverPersistedSessions(): void {
+    if (!persistSessions || !existsSync(sessionsFilePath)) return
+    try {
+      const raw = readFileSync(sessionsFilePath, 'utf8')
+      const parsed: unknown = JSON.parse(raw)
+      if (!Array.isArray(parsed)) return
+      const nowIso = new Date(clock()).toISOString()
+      let dirty = false
+      for (const item of parsed) {
+        if (!isRecord(item)) continue
+        if (
+          typeof item.sessionId !== 'string' ||
+          typeof item.agentId !== 'string' ||
+          typeof item.runId !== 'string' ||
+          typeof item.state !== 'string' ||
+          typeof item.startedAt !== 'string' ||
+          typeof item.updatedAt !== 'string'
+        ) {
+          continue
+        }
+        let state = item.state as ControlRunState
+        let updatedAt = item.updatedAt
+        let summary = typeof item.summary === 'string' ? item.summary : undefined
+        if (!isTerminalState(state) && state !== 'blocked') {
+          state = 'failed'
+          updatedAt = nowIso
+          summary = 'Bob run interrupted by server restart'
+          dirty = true
+        }
+        const usage =
+          isRecord(item.usage) &&
+          typeof item.usage.costMicros === 'number' &&
+          typeof item.usage.tokensUsed === 'number' &&
+          typeof item.usage.zeroCostModel === 'boolean'
+            ? {
+                costMicros: item.usage.costMicros,
+                tokensUsed: item.usage.tokensUsed,
+                zeroCostModel: item.usage.zeroCostModel,
+              }
+            : undefined
+        sessions.set(item.sessionId, {
+          sessionId: item.sessionId,
+          agentId: item.agentId,
+          runId: item.runId,
+          state,
+          startedAt: item.startedAt,
+          updatedAt,
+          ...(typeof item.finalText === 'string' ? { finalText: item.finalText } : {}),
+          ...(usage ? { usage } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+          handle: null,
+          cancelled: state === 'cancelled',
+          timedOut: false,
+          stdoutExceeded: false,
+          stdoutChunks: [],
+          stdoutBytes: 0,
+          stderrBytes: 0,
+        })
+      }
+      if (dirty) {
+        persistSessionsToDisk()
+      }
+    } catch {
+      console.warn('Could not load persisted Bob session metadata')
+    }
+  }
+
+  function notifyStateChange(state: BobRunState): void {
+    persistSessionsToDisk()
+    if (!onSessionStateChange) return
+    try {
+      onSessionStateChange({
+        runId: state.runId,
+        sessionId: state.sessionId,
+        agentId: state.agentId,
+        state: state.state,
+      })
+    } catch {
+      // Never let a listener failure break exit cleanup.
+    }
+  }
+
+  // Startup maintenance: sweep stale hard-crashed goal-* temp workspaces and recover orphaned sessions.
+  sweepStaleGoalWorkspaces(workspaceRoot, { maxAgeMs: staleWorkspaceMaxAgeMs, clock })
+  loadAndRecoverPersistedSessions()
 
   function resolveAllowedAgentId(bindingId: string, explicitAgentId?: string): string {
     let candidate: string | undefined
@@ -360,18 +631,35 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
     async submit(input: ProviderSubmitInput): Promise<ProviderSubmitResult> {
       const safeAgentId = resolveAllowedAgentId(input.bindingId, input.damAgentId)
       const prompt = buildStructuredPrompt(input)
-      const rawDirName = safeAgentId.replace(/[^A-Za-z0-9._-]/g, '_')
-      const safeDirName =
-        !rawDirName || rawDirName === '.' || rawDirName === '..' ? 'agent' : rawDirName
-      const agentRoot = join(workspaceRoot, safeDirName)
-      mkdirSync(agentRoot, { recursive: true, mode: 0o700 })
-      // Avoid reading other goals' files or reusing a previous project's workspace.
-      const agentWorkspace = input.planning?.managerId
-        ? mkdtempSync(join(agentRoot, 'goal-'))
-        : agentRoot
+      const configuredWorkspace =
+        (bindingWorkspaces && Object.prototype.hasOwnProperty.call(bindingWorkspaces, input.bindingId)
+          ? bindingWorkspaces[input.bindingId]
+          : undefined) ??
+        (projectWorkspaces && Object.prototype.hasOwnProperty.call(projectWorkspaces, input.projectId)
+          ? projectWorkspaces[input.projectId]
+          : undefined)
+
+      let agentWorkspace: string
+      let isEphemeralGoalWorkspace = false
+      if (configuredWorkspace !== undefined) {
+        agentWorkspace = validateConfiguredWorkspace(configuredWorkspace, allowedWorkspaceRoots)
+      } else {
+        const rawDirName = safeAgentId.replace(/[^A-Za-z0-9._-]/g, '_')
+        const safeDirName =
+          !rawDirName || rawDirName === '.' || rawDirName === '..' ? 'agent' : rawDirName
+        const agentRoot = join(workspaceRoot, safeDirName)
+        mkdirSync(agentRoot, { recursive: true, mode: 0o700 })
+        // Avoid reading other goals' files or reusing a previous project's workspace.
+        if (input.planning?.managerId) {
+          agentWorkspace = mkdtempSync(join(agentRoot, 'goal-'))
+          isEphemeralGoalWorkspace = true
+        } else {
+          agentWorkspace = agentRoot
+        }
+      }
 
       function cleanup() {
-        if (agentWorkspace === agentRoot) return
+        if (!isEphemeralGoalWorkspace) return
         try {
           rmSync(agentWorkspace, { recursive: true, force: true, maxRetries: 3 })
         } catch {
@@ -385,7 +673,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         'run',
         '--format',
         'json',
-        '--disable-mcp',
+        ...(!enableMcp ? ['--disable-mcp'] : []),
         '--disable-subagents',
         ...(input.maxCostUsd && input.maxCostUsd > 0 && Number.isFinite(input.maxCostUsd)
           ? ['--max-cost', String(input.maxCostUsd)]
@@ -416,6 +704,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         stderrBytes: 0,
       }
       sessions.set(sessionId, state)
+      persistSessionsToDisk()
 
       let handle: BobProcessHandle
       try {
@@ -425,6 +714,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         state.state = 'failed'
         state.updatedAt = new Date(clock()).toISOString()
         state.summary = 'Failed to start local Bob Shell process'
+        persistSessionsToDisk()
         throw new DamAdapterError('cli_error', 'Failed to start local Bob Shell process')
       }
 
@@ -468,18 +758,21 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         if (state.cancelled) {
           state.state = 'cancelled'
           state.summary = 'Bob run cancelled'
+          notifyStateChange(state)
           return
         }
 
         if (state.timedOut) {
           state.state = 'failed'
           state.summary = 'Bob run timed out'
+          notifyStateChange(state)
           return
         }
 
         if (state.stdoutExceeded) {
           state.state = 'failed'
           state.summary = 'Bob run stdout exceeded size cap'
+          notifyStateChange(state)
           return
         }
 
@@ -501,6 +794,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
             `Bob run stopped before completing (${stopReason})${excerpt}`,
             160,
           )
+          notifyStateChange(state)
           return
         }
 
@@ -514,6 +808,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           if (!trimmedMessage) {
             state.state = 'failed'
             state.summary = 'Bob run returned empty output'
+            notifyStateChange(state)
             return
           }
           const blockedSummary = detectBlockedOutput(trimmedMessage)
@@ -521,6 +816,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
             state.state = 'blocked'
             state.finalText = result.last_message
             state.summary = blockedSummary
+            notifyStateChange(state)
             return
           }
           state.state = 'completed'
@@ -528,6 +824,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           state.summary = input.planning?.managerId
             ? 'Managed Bob run completed'
             : sanitizeSummary(trimmedMessage, 160) || 'Bob run completed'
+          notifyStateChange(state)
           return
         }
 
@@ -545,6 +842,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         } else {
           state.summary = 'Bob run result missing last_message'
         }
+        notifyStateChange(state)
       })
 
       return {
@@ -578,6 +876,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       state.state = 'cancelled'
       state.updatedAt = confirmedAt
       state.summary = 'Bob run cancelled'
+      persistSessionsToDisk()
       stopProcess(state)
 
       return {

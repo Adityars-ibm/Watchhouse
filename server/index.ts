@@ -1730,10 +1730,39 @@ async function main(): Promise<void> {
     ? bobAgentsEnv
     : [...DEFAULT_BOB_AGENTS, ...(managerEnabled ? ['bob-architect'] : [])]
 
+  const bobWorkspaceRoot = process.env.WATCHHOUSE_BOB_WORKSPACE_ROOT?.trim() || undefined
+  const bobEnableMcp = process.env.WATCHHOUSE_BOB_ENABLE_MCP === '1'
+  const bobAllowedRoots = (process.env.WATCHHOUSE_BOB_ALLOWED_ROOTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  let bobProjectWorkspaces: Record<string, string> | undefined
+  if (process.env.WATCHHOUSE_BOB_PROJECT_WORKSPACES?.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(process.env.WATCHHOUSE_BOB_PROJECT_WORKSPACES)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const entries = Object.entries(parsed).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string',
+        )
+        bobProjectWorkspaces = Object.fromEntries(entries)
+      }
+    } catch {
+      console.warn('Ignoring invalid WATCHHOUSE_BOB_PROJECT_WORKSPACES JSON')
+    }
+  }
+  let onBobSessionExit: ((runId: string) => void) | undefined
+
   const bobRunProvider = createBobRunProvider({
     allowedAgentIds: bobAgents,
     bindingToAgentId,
     defaultTimeoutMs: 180_000,
+    ...(bobWorkspaceRoot ? { workspaceRoot: bobWorkspaceRoot } : {}),
+    ...(bobProjectWorkspaces ? { projectWorkspaces: bobProjectWorkspaces } : {}),
+    ...(bobAllowedRoots.length > 0 ? { allowedWorkspaceRoots: bobAllowedRoots } : {}),
+    enableMcp: bobEnableMcp,
+    onSessionStateChange: (event) => {
+      onBobSessionExit?.(event.runId)
+    },
   })
   const bobCliAdapter = createBobCliAdapter({
     provider: bobRunProvider,
@@ -1851,6 +1880,12 @@ async function main(): Promise<void> {
     transaction: registryStore.transaction,
   })
   const runtime = () => runtimeController.getState().provider
+  const activeRuntimeEnabled = () =>
+    runtime() === 'bob'
+      ? bobAvailable
+      : runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0
+  const activeMcpEnabled = () =>
+    runtime() === 'bob' ? bobAvailable && bobEnableMcp : runControlEnabled
   const runProvider = runtimeController.runProvider
   const enforceBudgetLimits = process.env.WATCHHOUSE_ENFORCE_BUDGETS === '1'
   const memoryInboxStore = createMemoryInboxStore({
@@ -1878,16 +1913,32 @@ async function main(): Promise<void> {
         : completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
     getMemoryContext: runMemoryHooks.getMemoryContext,
     onPrivateNote: runMemoryHooks.onPrivateNote,
-    capabilities:
-      runControlEnabled || bobAvailable
-        ? fullRunControlCapabilities()
+    capabilities: () =>
+      activeRuntimeEnabled()
+        ? {
+            ...fullRunControlCapabilities(),
+            mcpCallbacks: activeMcpEnabled(),
+          }
         : observerOnlyCapabilities(),
     enforceBudgetLimits: enforceBudgetLimits || bobAvailable,
   })
+  onBobSessionExit = (runId) => {
+    void runSupervisor.reconcileRunInternal(runId).catch((error) => {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: 'error',
+          event: 'run_worker_exit_reconcile_error',
+          runId,
+          error: error instanceof Error ? error.message : 'unknown',
+        }),
+      )
+    })
+  }
   const mcpHandoff = createMcpHandoffService({
     registryStore,
     runStore,
-    enabled: runControlEnabled,
+    enabled: () => activeMcpEnabled(),
   })
   const inboxService = createOwnerInboxService({
     registryStore,
@@ -1990,8 +2041,9 @@ async function main(): Promise<void> {
     getRuntime: () => runtimeController.getState(),
     setRuntime: async (provider) => {
       const next = runtimeController.setProvider(provider)
-      poller.setDisabled?.(next.provider === 'dam' && !damServer)
-      if (next.provider === 'bob' || damServer) {
+      const nextDisabled = next.provider === 'dam' && !damServer
+      poller.resetForProviderSwitch?.(nextDisabled)
+      if (!nextDisabled) {
         await poller.pollOnce()
       }
       return next
@@ -2027,10 +2079,6 @@ async function main(): Promise<void> {
 
   let drainTimer: ReturnType<typeof setInterval> | undefined
   let reconcileTimer: ReturnType<typeof setInterval> | undefined
-  const activeRuntimeEnabled = () =>
-    runtimeController.getState().provider === 'bob'
-      ? bobAvailable
-      : runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0
   if (bobAvailable || (runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0)) {
     const recoverOrphans = (): void => {
       try {

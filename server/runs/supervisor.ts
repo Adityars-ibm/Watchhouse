@@ -58,7 +58,7 @@ export type RunSupervisorOptions = {
   runStore: RunControlStore
   provider: RunProviderAdapter
   inboxStore?: Pick<MemoryInboxStore, 'upsertInboxRequest' | 'listInboxRequests'>
-  capabilities?: ServerCapabilities
+  capabilities?: ServerCapabilities | (() => ServerCapabilities)
   clock?: () => number
   leaseTtlMs?: number
   isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
@@ -240,6 +240,8 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     isOwnerAuthorizedForProject = () => true,
     enforceBudgetLimits = true,
   } = options
+  const getCapabilities = (): ServerCapabilities =>
+    typeof capabilities === 'function' ? capabilities() : capabilities
 
   function checkInboxIdempotency(
     idempotencyKey: string,
@@ -330,7 +332,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       schemaVersion: 2,
       source: 'live',
       snapshotAt: new Date(clock()).toISOString(),
-      capabilities: { ...capabilities },
+      capabilities: { ...getCapabilities() },
       projects,
       profiles,
       runs: visibleRuns.map((run) => toSupervisedRunView(run, enforceBudgetLimits)),
@@ -359,7 +361,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       return replay
     }
 
-    if (!capabilities.runControl || !capabilities.canDispatch) {
+    if (!getCapabilities().runControl || !getCapabilities().canDispatch) {
       throw new RunControlForbiddenError('Run dispatch capability is disabled')
     }
 
@@ -586,7 +588,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     workerId: string,
     claimOptions?: { simulateCrashAfterSubmit?: boolean },
   ): Promise<ClaimResult> {
-    if (!capabilities.runControl || !capabilities.canDispatch) {
+    if (!getCapabilities().runControl || !getCapabilities().canDispatch) {
       return { claimed: false }
     }
 
@@ -1123,18 +1125,18 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       return replay
     }
 
-    if (!capabilities.runControl) {
+    if (!getCapabilities().runControl) {
       throw new RunControlForbiddenError('Run control capability is disabled')
     }
     if (
       (request.command === 'pause' || request.command === 'resume') &&
-      !capabilities.canPause
+      !getCapabilities().canPause
     ) {
       throw new RunControlForbiddenError('Pause/resume capability is disabled')
     }
     if (
       (request.command === 'freeze' || request.command === 'unfreeze') &&
-      !capabilities.canFreeze
+      !getCapabilities().canFreeze
     ) {
       throw new RunControlForbiddenError('Freeze/unfreeze capability is disabled')
     }
@@ -1279,10 +1281,10 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       return replay
     }
 
-    if (!capabilities.runControl) {
+    if (!getCapabilities().runControl) {
       throw new RunControlForbiddenError('Run control capability is disabled')
     }
-    if (request.command === 'cancel' && !capabilities.canCancel) {
+    if (request.command === 'cancel' && !getCapabilities().canCancel) {
       throw new RunControlForbiddenError('Cancel capability is disabled')
     }
 

@@ -52,6 +52,7 @@ export type PollerHealth = {
 export type DamPoller = {
   replaceBindings?(entries: BindingEntry[]): void
   setDisabled?(nextDisabled: boolean): void
+  resetForProviderSwitch?(nextDisabled: boolean): void
   start(): void
   stop(): void
   pollOnce(): Promise<void>
@@ -360,11 +361,42 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
     if (activePoll) {
       return activePoll
     }
-    const promise = executePollCycle().finally(() => {
-      activePoll = null
+    const promise: Promise<void> = executePollCycle().finally(() => {
+      if (activePoll === promise) {
+        activePoll = null
+      }
     })
     activePoll = promise
     return promise
+  }
+
+  function resetForProviderSwitch(nextDisabled: boolean): void {
+    disabled = nextDisabled
+    generation++
+    discoveredAgents = []
+    cache.clear()
+    activeAbort?.abort()
+    activeAbort = null
+    activePoll = null
+    if (disabled) {
+      pollerRunning = false
+      hasCompletedPoll = true
+      if (timer) {
+        clearInterval(timer)
+        timer = null
+      }
+    } else {
+      hasCompletedPoll = false
+      pollerRunning = true
+      void adapter.getCliVersion()
+      void pollOnce()
+      if (!timer) {
+        timer = setInterval(() => {
+          void pollOnce()
+        }, Math.max(100, pollIntervalMs))
+        timer.unref?.()
+      }
+    }
   }
 
   return {
@@ -389,32 +421,9 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
     },
     setDisabled(nextDisabled: boolean): void {
       if (disabled === nextDisabled) return
-      disabled = nextDisabled
-      generation++
-      discoveredAgents = []
-      cache.clear()
-      activeAbort?.abort()
-      activeAbort = null
-      if (disabled) {
-        pollerRunning = false
-        hasCompletedPoll = true
-        if (timer) {
-          clearInterval(timer)
-          timer = null
-        }
-      } else {
-        hasCompletedPoll = false
-        if (!pollerRunning) {
-          pollerRunning = true
-          void adapter.getCliVersion()
-          void pollOnce()
-          timer = setInterval(() => {
-            void pollOnce()
-          }, Math.max(100, pollIntervalMs))
-          timer.unref?.()
-        }
-      }
+      resetForProviderSwitch(nextDisabled)
     },
+    resetForProviderSwitch,
     start(): void {
       if (pollerRunning || disabled) return
       pollerRunning = true
