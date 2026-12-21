@@ -8,7 +8,7 @@ Revision 2 · Proposed for review · Based on Agent DP’s Agent Studio v1 draft
 
 ## 1. Scope and current status
 
-Today the office is a local simulation. It stores scripted work in `watchhouse:v1`. The standalone `dam:ask` CLI helper has successfully exchanged a question with Dammy using an existing login. No live office, persistent control service, production grants, GitHub gates or automated deployments have been implemented. The existing prototype change stays open for review. New change folders describe future behavior.
+All nine OpenSpec packages (`01`–`09`, Milestones A–F) plus project onboarding are implemented on `main` with SQLite persistence, owner session authentication, live DAM and local Bob Shell runtime adapters, dynamic runtime capabilities, real Owner Inbox verification callbacks, async GitHub delivery adapter with per-project repo resolution, configurable bounded research caps (default `20/20`), and scoped MCP JSON-RPC handoff/room/verdict routes. The offline simulation remains available and clearly labeled throughout. No raw session logs, credentials, or private reasoning enter the UI. External write adapters (live `dam run`, GitHub delivery writes, and unattended scheduled runs) remain opt-in and fail closed when unconfigured.
 
 The first release is an authenticated, read-only view of project-bound DAM runs. The first delivery pilot is one reversible change in a disposable repository. Demonstrate isolation on a second project before scaling. Keep the sample office available offline and clearly labeled throughout. No raw session logs, credentials or private reasoning enter the UI.
 

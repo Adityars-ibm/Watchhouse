@@ -8,7 +8,7 @@ Control room for running a reusable team of DAM agents across isolated projects 
 
 ## Status
 
-All nine OpenSpec packages (`01`–`09`, Milestones A–F) are implemented, verified (`159` passing tests, strict TypeScript checks, production build, `10/10` OpenSpec changes valid), and pushed to `main`:
+All nine OpenSpec packages (`01`–`09`, Milestones A–F) plus project onboarding are implemented, verified (`242` passing tests, strict TypeScript checks, production build), and on `main`:
 
 | Milestone | Packages | What Works Today |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ All nine OpenSpec packages (`01`–`09`, Milestones A–F) are implemented, veri
 | C · Operate | `04 add-run-control`, `05 add-team-memory`, `06 add-owner-inbox` | Fenced leases, crash-after-submit reconciliation, hybrid dollar + token budgets, scoped MCP handoff service, 4-layer memory with 30-day private expiry & code-vs-spec drift, Needs You inbox with verified resume |
 | D · Collaborate | `07 add-design-rooms` | Blind round-1 positions, two-round deadlock → inbox escalation, deduplicated planning issue intents (`queued_for_08`), demo scope-change reopening of spec gate, zero PR vote authority |
 | E · Deliver | `08 add-governed-delivery` | Spec-first trace, `dam/peer-review` check evaluation, independent reviewer eligibility, revision-bound stale approval invalidation, G3 merge queue, single final archive & rollback receipts |
-| F · Sustain | `09 add-bounded-research` | Quiet-source precheck (`Autonomy Level 1` on-demand vs `4` scheduled), RICE scoring (`effort > 0`), `3/3` open/weekly caps, deduplication/reconsideration, advisory-only reviewer scorecards |
+| F · Sustain | `09 add-bounded-research` | Quiet-source precheck (`Autonomy Level 1` on-demand vs `4` scheduled), RICE scoring (`effort > 0`), configurable open/weekly caps (default `20/20`, promotable overflow), deduplication/reconsideration, advisory-only reviewer scorecards |
 
 > **External write boundary:** Live **read-only** observation of `https://dam.res.ibm.com` works today. External **write** adapters (`dam run` / `dam run cancel`, GitHub API writes, and unattended scheduled cron runs) are intentionally disabled/stubbed by default until explicitly enabled.
 
@@ -29,7 +29,7 @@ Requires Node `22.15+` and npm.
 
 ### 1. Add your first project
 
-Install dependencies with `npm ci`. Start `npm run server:live` and `npm run dev -- --host 127.0.0.1` in separate terminals. Open the Vite URL and sign in with the owner secret. If you haven't configured `WATCHHOUSE_OWNER_SECRET`, the API prints a temporary secret once at startup. The owner session is required for project setup.
+Install dependencies with `npm ci`. Start `npm run dev:all` (or `npm run server:live` and `npm run dev` in separate terminals). Open the Vite URL and sign in with the owner secret. If you haven't configured `WATCHHOUSE_OWNER_SECRET`, the API prints a temporary secret once at startup. The owner session is required for project setup.
 
 - **Start from an idea** saves a name and a first goal in Observe mode. No DAM server, GitHub connection or bindings file is required. A missing default bindings file means no file-based assignments. An explicitly configured missing or malformed file stops startup.
 - **Import from GitHub** requires a server-side `WATCHHOUSE_IMPORT_TOKEN` with read-only access to selected repositories and a comma-separated `WATCHHOUSE_IMPORT_REPOS` allowlist such as `example/atlas,example/docs`. Grant metadata and contents read access, plus optional issues read access. Restart the API after editing the server environment. Keep these settings separate from the delivery adapter and never put credentials in Vite variables.
@@ -84,7 +84,8 @@ See the [onboarding API contract](contracts/ONBOARDING-README.md) and [verificat
    - `WATCHHOUSE_DB_PATH` (default `watchhouse.local.sqlite`, gitignored) — SQLite database path
    - `WATCHHOUSE_OWNER_SECRET` — bootstrap bearer secret (if omitted, an ephemeral secret is printed once to local stdout)
    - `WATCHHOUSE_POLL_INTERVAL_MS` (default `8000`) — background DAM poll interval
-   - `WATCHHOUSE_ENABLE_RUN_CONTROL=1` — enables the `/api/v1/runs*` mutation routes (still uses safe `createDisabledRunProvider()` until a live DAM run provider is wired)
+   - `WATCHHOUSE_ENABLE_RUN_CONTROL=1` — enables the `/api/v1/runs*` mutation routes (paired with `WATCHHOUSE_LIVE_DAM_RUN=1` + `WATCHHOUSE_SANDBOX_AGENTS` for DAM, or local Bob Shell via `WATCHHOUSE_PROVIDER=bob`)
+   - `WATCHHOUSE_RESEARCH_OPEN_CAP` / `WATCHHOUSE_RESEARCH_WEEKLY_CAP` (default `20`) — default open/weekly research pitch caps per project
 4. Switch any panel to **Live** mode and enter `WATCHHOUSE_OWNER_SECRET` in the in-memory `Owner session required` prompt (or call `POST /api/v1/auth/session` with `Authorization: Bearer <secret>`), which sets an `HttpOnly; SameSite=Strict` cookie.
 
 ---
@@ -95,6 +96,7 @@ See the [onboarding API contract](contracts/ONBOARDING-README.md) and [verificat
 npm test
 npm run typecheck:server
 npm run build
+npm run test:e2e
 openspec validate --all --strict --no-interactive
 ```
 
@@ -128,11 +130,11 @@ All three real adapters are implemented behind safe opt-in env flags so default 
 1. **Live DAM execution provider ([server/runs/dam-run-provider.ts](server/runs/dam-run-provider.ts)):**
    Enable with `WATCHHOUSE_ENABLE_RUN_CONTROL=1`, `WATCHHOUSE_LIVE_DAM_RUN=1`, and `WATCHHOUSE_SANDBOX_AGENTS=<agentId1>,<agentId2>`. Runs bounded `dam run --async --prompt-file -`, `dam run cancel`, `dam run get`, and `dam metrics` (combining dollar spend caps and token caps for zero-cost internal models).
 2. **Real GitHub delivery adapter ([server/delivery/github-adapter.ts](server/delivery/github-adapter.ts)):**
-   Enable with `WATCHHOUSE_GITHUB_REPO=<owner>/<repo>` (uses authenticated `gh` CLI). Posts `dam/peer-review` commit statuses, enforces `shadowComparisonMode: true` without merging until enabled, merges with `--match-head-commit`, and records archive/rollback receipts.
+   Uses async `gh` CLI subprocesses outside SQLite transactions, resolving the repository per project from onboarding metadata (`project_intake.review_json`) with `WATCHHOUSE_GITHUB_REPO=<owner>/<repo>` as fallback, and failing closed when unconfigured. Posts `dam/peer-review` commit statuses, enforces `shadowComparisonMode: true` without merging until enabled, merges with `--match-head-commit`, and records non-destructive archive/rollback audit-issue receipts.
 3. **Live MCP JSON-RPC 2.0 endpoint ([server/mcp/http-server.ts](server/mcp/http-server.ts)):**
    Enable with `WATCHHOUSE_MCP_TOKENS='[{"token":"...","bindingId":"...","participantId":"...","projectId":"..."}]'`. Exposes `POST /api/v1/mcp/rpc` with timing-safe per-agent bearer scoping for `watchhouse_submit_handoff`, `watchhouse_submit_room_position`, and `watchhouse_submit_pr_verdict`.
 
-*(Optional)* Replace the default pass verifier in `server/index.ts` for `server/inbox/` with real read-only provider health checks (e.g., GitHub App token validity / DAM auth status) so **Needs You** verifies external dependencies live.
+*(Optional)* Default Owner Inbox verification callbacks in `server/index.ts` check live run/room/provider health before resuming work so **Needs You** verifies dependencies before clearing blockers.
 
 ---
 
