@@ -104,6 +104,17 @@ export type SendToPlanningRequest = {
   idempotencyKey?: string
 }
 
+export type UpdateBudgetCapsRequest = {
+  projectId: string
+  weekKey?: string
+  openCap: number
+  weeklyCap: number
+}
+
+export type PromotePitchRequest = {
+  idempotencyKey?: string
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -338,6 +349,35 @@ export function validateSendToPlanningRequest(body: unknown): SendToPlanningRequ
   }
   return {
     decisionId: optionalString(body, 'decisionId', 120),
+    idempotencyKey: optionalString(body, 'idempotencyKey', 200),
+  }
+}
+
+export function validateUpdateBudgetCapsRequest(body: unknown): UpdateBudgetCapsRequest {
+  if (!isRecord(body)) {
+    throw new ResearchRequestError('Request body must be a JSON object')
+  }
+  const projectId = requireString(body, 'projectId', 120)
+  const weekKey = optionalString(body, 'weekKey', 30)
+  const openCap = requireFiniteNumber(body, 'openCap')
+  if (!Number.isInteger(openCap) || openCap < 1 || openCap > 1000) {
+    throw new ResearchRequestError('openCap must be an integer between 1 and 1000')
+  }
+  const weeklyCap = requireFiniteNumber(body, 'weeklyCap')
+  if (!Number.isInteger(weeklyCap) || weeklyCap < 1 || weeklyCap > 1000) {
+    throw new ResearchRequestError('weeklyCap must be an integer between 1 and 1000')
+  }
+  return { projectId, weekKey, openCap, weeklyCap }
+}
+
+export function validatePromotePitchRequest(body: unknown): PromotePitchRequest {
+  if (body === undefined) {
+    return {}
+  }
+  if (!isRecord(body)) {
+    throw new ResearchRequestError('Request body must be a JSON object')
+  }
+  return {
     idempotencyKey: optionalString(body, 'idempotencyKey', 200),
   }
 }

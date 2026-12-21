@@ -92,10 +92,30 @@ function MeterBar({
 function BudgetCard({
   budget,
   projectName,
+  live,
+  onSaveCaps,
 }: {
   budget: ResearchBudgetSummary
   projectName: string
+  live?: boolean
+  onSaveCaps?: (next: {
+    projectId: string
+    weekKey: string
+    openCap: number
+    weeklyCap: number
+  }) => Promise<void>
 }) {
+  const [editing, setEditing] = useState(false)
+  const [openCapInput, setOpenCapInput] = useState(String(budget.openCap))
+  const [weeklyCapInput, setWeeklyCapInput] = useState(String(budget.weeklyCap))
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState('')
+
+  useEffect(() => {
+    setOpenCapInput(String(budget.openCap))
+    setWeeklyCapInput(String(budget.weeklyCap))
+  }, [budget.openCap, budget.weeklyCap])
+
   const atCap = isBudgetAtCap(budget)
   const openTone = budget.openPitches >= budget.openCap ? 'danger' : 'default'
   const weeklyTone =
@@ -157,6 +177,102 @@ function BudgetCard({
           tone={tokenTone}
         />
       </div>
+
+      {live && onSaveCaps && (
+        <div className="research-budget-caps-control">
+          {!editing ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setOpenCapInput(String(budget.openCap))
+                setWeeklyCapInput(String(budget.weeklyCap))
+                setSaveError('')
+                setEditing(true)
+              }}
+            >
+              Edit pitch caps
+            </button>
+          ) : (
+            <form
+              className="research-line"
+              onSubmit={async (e) => {
+                e.preventDefault()
+                const openCap = Number(openCapInput)
+                const weeklyCap = Number(weeklyCapInput)
+                if (
+                  !Number.isInteger(openCap) ||
+                  openCap < 1 ||
+                  openCap > 1000 ||
+                  !Number.isInteger(weeklyCap) ||
+                  weeklyCap < 1 ||
+                  weeklyCap > 1000
+                ) {
+                  setSaveError('Caps must be integers between 1 and 1000.')
+                  return
+                }
+                setSaving(true)
+                setSaveError('')
+                try {
+                  await onSaveCaps({
+                    projectId: budget.projectId,
+                    weekKey: budget.weekKey,
+                    openCap,
+                    weeklyCap,
+                  })
+                  setEditing(false)
+                } catch (err) {
+                  setSaveError(
+                    err instanceof Error ? err.message : 'Unable to save caps.',
+                  )
+                } finally {
+                  setSaving(false)
+                }
+              }}
+            >
+              <label>
+                Open cap
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  step={1}
+                  value={openCapInput}
+                  disabled={saving}
+                  onChange={(e) => setOpenCapInput(e.target.value)}
+                />
+              </label>
+              <label>
+                Weekly cap
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  step={1}
+                  value={weeklyCapInput}
+                  disabled={saving}
+                  onChange={(e) => setWeeklyCapInput(e.target.value)}
+                />
+              </label>
+              <button className="btn primary" disabled={saving}>
+                Save caps
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={saving}
+                onClick={() => {
+                  setEditing(false)
+                  setSaveError('')
+                }}
+              >
+                Cancel
+              </button>
+              {saveError && <span role="alert">{saveError}</span>}
+            </form>
+          )}
+        </div>
+      )}
     </article>
   )
 }
@@ -226,7 +342,17 @@ function FeedCard({
   )
 }
 
-function PitchCard({ pitch }: { pitch: ResearchPitch }) {
+function PitchCard({
+  pitch,
+  live,
+  onPromote,
+}: {
+  pitch: ResearchPitch
+  live?: boolean
+  onPromote?: (pitchId: string) => Promise<void>
+}) {
+  const [promoting, setPromoting] = useState(false)
+  const [promoteError, setPromoteError] = useState('')
   const isOverflow = pitch.status === 'backlog_overflow'
   const isReconsideration =
     pitch.status === 'reconsideration' || pitch.linkedDecisionId !== null
@@ -302,6 +428,33 @@ function PitchCard({ pitch }: { pitch: ResearchPitch }) {
               Held in overflow without starting delivery until an open slot or
               weekly budget window clears.
             </p>
+            {live && onPromote && (
+              <div className="research-line">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={promoting}
+                  onClick={async () => {
+                    setPromoting(true)
+                    setPromoteError('')
+                    try {
+                      await onPromote(pitch.pitchId)
+                    } catch (err) {
+                      setPromoteError(
+                        err instanceof Error
+                          ? err.message
+                          : 'Unable to promote pitch.',
+                      )
+                    } finally {
+                      setPromoting(false)
+                    }
+                  }}
+                >
+                  {promoting ? 'Promoting…' : 'Promote to shortlist'}
+                </button>
+                {promoteError && <span role="alert">{promoteError}</span>}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -443,11 +596,14 @@ function ResearchWorkspace({
   const [error, setError] = useState<ResearchApiError | null>(null)
   const [busy, setBusy] = useState(false)
   const [projectFilter, setProjectFilter] = useState('')
+  const [overflowNotice, setOverflowNotice] = useState<string | null>(null)
+  const previousPitchIds = useRef<Set<string> | null>(null)
   const current = useRef<AbortController | null>(null)
 
   async function load(
     operation?: (signal: AbortSignal) => Promise<void>,
     nextProjectId = projectFilter,
+    detectNewOverflow = false,
   ) {
     if (!live) {
       setData(loadResearchFixture(fixtureName))
@@ -465,6 +621,21 @@ function ResearchWorkspace({
       if (signal.aborted) return
       const snapshot = await client.load(signal, nextProjectId || undefined)
       if (signal.aborted) return
+      if (detectNewOverflow && previousPitchIds.current) {
+        const addedOverflow = snapshot.pitches.find(
+          (p) =>
+            !previousPitchIds.current!.has(p.pitchId) &&
+            p.status === 'backlog_overflow',
+        )
+        if (addedOverflow) {
+          setOverflowNotice(
+            `Pitch "${addedOverflow.title}" landed in backlog overflow because the project open/weekly cap was reached. Raise the project cap or free a slot to promote it to the shortlist.`,
+          )
+        } else {
+          setOverflowNotice(null)
+        }
+      }
+      previousPitchIds.current = new Set(snapshot.pitches.map((p) => p.pitchId))
       setData(snapshot)
       setError(null)
     } catch (err) {
@@ -628,11 +799,25 @@ function ResearchWorkspace({
       {view && (
         <>
           {live && data && data.projects.length > 0 && (
-            <NewPitch
-              projects={data.projects}
-              selected={projectFilter}
-              refresh={() => void load()}
-            />
+            <>
+              <NewPitch
+                projects={data.projects}
+                selected={projectFilter}
+                refresh={() => void load(undefined, projectFilter, true)}
+              />
+              {overflowNotice && (
+                <div
+                  className="research-banner research-banner-warn"
+                  role="status"
+                >
+                  <AlertTriangle aria-hidden="true" />
+                  <div>
+                    <strong>Pitch saved to backlog overflow</strong>
+                    <p>{overflowNotice}</p>
+                  </div>
+                </div>
+              )}
+            </>
           )}
           <section
             className="research-section"
@@ -644,7 +829,7 @@ function ResearchWorkspace({
                 Hybrid budget usage &amp; pitch caps
               </h2>
               <span className="muted">
-                Default max 3 open &amp; 3 weekly pitches per project
+                Default max 20 open &amp; 20 weekly pitches per project
               </span>
             </div>
             {view.budgets.length === 0 ? (
@@ -658,6 +843,14 @@ function ResearchWorkspace({
                     projectName={
                       projectNames.get(budget.projectId) ?? budget.projectId
                     }
+                    live={live}
+                    onSaveCaps={async (next) => {
+                      await client.updateBudgetCaps(
+                        next,
+                        AbortSignal.timeout(10_000),
+                      )
+                      await load(undefined, projectFilter)
+                    }}
                   />
                 ))}
               </div>
@@ -715,7 +908,19 @@ function ResearchWorkspace({
               <div className="research-pitches-list">
                 {view.pitches.map((pitch) => (
                   <div key={pitch.pitchId}>
-                    <PitchCard pitch={pitch} />
+                    <PitchCard
+                      pitch={pitch}
+                      live={live}
+                      onPromote={async (pitchId) => {
+                        await client.promotePitch(
+                          pitchId,
+                          {},
+                          AbortSignal.timeout(10_000),
+                        )
+                        setOverflowNotice(null)
+                        await load(undefined, projectFilter)
+                      }}
+                    />
                     {live &&
                       openRoom &&
                       pitch.status !== 'backlog_overflow' && (

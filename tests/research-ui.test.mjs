@@ -184,10 +184,17 @@ test('research client hits documented mutation routes', async () => {
   await client.precheckFeed('feed/1', { contentHash: 'abc' }, signal)
   await client.submitSignal({ title: 'idea' }, signal)
   await client.sendToPlanning('pitch/1', {}, signal)
+  await client.promotePitch('pitch/2', {}, signal)
+  await client.updateBudgetCaps(
+    { projectId: 'atlas', openCap: 10, weeklyCap: 15 },
+    signal,
+  )
 
   assert.equal(calls[0].url, '/api/v1/auth/session')
   assert.equal(calls[0].headers.Authorization, 'Bearer s3cr3t')
   assert.equal(calls[1].url, '/api/v1/research/feeds/feed%2F1/precheck')
   assert.equal(calls[2].url, '/api/v1/research/signals')
   assert.equal(calls[3].url, '/api/v1/research/pitches/pitch%2F1/send-to-planning')
+  assert.equal(calls[4].url, '/api/v1/research/pitches/pitch%2F2/promote')
+  assert.equal(calls[5].url, '/api/v1/research/budgets')
 })

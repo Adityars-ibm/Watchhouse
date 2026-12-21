@@ -4,11 +4,16 @@ import test from 'node:test'
 import { registryFixture } from '../contracts/registry-fixtures.ts'
 import { createSessionManager } from '../server/auth.ts'
 import { createDamPoller } from '../server/dam/poller.ts'
-import { createOwnerInboxService } from '../server/inbox/service.ts'
+import {
+  createInboxRuntimeCallbacks,
+  createOwnerInboxService,
+} from '../server/inbox/service.ts'
 import { InboxPolicyError, validateSecureProviderUrl } from '../server/inbox/validation.ts'
 import { createOfficeServer } from '../server/index.ts'
 import { createRegistryService } from '../server/registry/service.ts'
 import { createMemoryInboxStore } from '../server/store/memory-inbox-store.ts'
+import { createRoomsStore } from '../server/store/rooms-store.ts'
+import { createRunControlStore } from '../server/store/run-control-store.ts'
 import { openRegistryStore } from '../server/store/sqlite-store.ts'
 
 const BOOTSTRAP_SECRET = 'test-bootstrap-secret-inbox-123456'
@@ -430,6 +435,326 @@ test('inbox HTTP endpoints enforce deduplication, verification_failed blocking r
     })
     assert.equal(badOpt.status, 422)
     assert.deepEqual(badOpt.json, { error: 'policy_violation' })
+  } finally {
+    await server.close()
+    registryStore.close()
+  }
+})
+
+test('createInboxRuntimeCallbacks verifies provider/room state and triggers reconcile, cancel, and room resolution', async () => {
+  const now = Date.parse('2026-12-19T12:30:00Z')
+  const clock = () => now
+  const nowIso = new Date(now).toISOString()
+
+  const registryStore = openRegistryStore({ dbPath: ':memory:', clock })
+  const registry = createRegistryService({ store: registryStore, clock })
+  const fx = registryFixture(now)
+  registry.apply({
+    expectedRevision: 0,
+    idempotencyKey: 'seed-inbox-runtime-cb',
+    projects: fx.projects,
+    profiles: fx.profiles,
+    bindings: fx.bindings,
+  })
+  const store = createMemoryInboxStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+    clock,
+  })
+  const runStore = createRunControlStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+    clock,
+  })
+  const roomsStore = createRoomsStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+    clock,
+  })
+
+  // Seed two runs in atlas
+  const seedRun = (runId, assignmentId, idempotencyKey, damSessionId) => {
+    runStore.createAssignmentAndRun({
+      assignment: {
+        assignmentId,
+        projectId: 'atlas',
+        profileId: fx.bindings[0].profileId,
+        bindingId: fx.bindings[0].bindingId,
+        taskLabel: `Task ${runId}`,
+        room: 'backend',
+        isReviewTask: false,
+        estimatedSpendUsd: 0,
+        estimatedTokens: 0,
+        pinnedRevision: 1,
+        status: 'reconciling',
+        idempotencyKey,
+      },
+      run: {
+        runId,
+        assignmentId,
+        projectId: 'atlas',
+        profileId: fx.bindings[0].profileId,
+        bindingId: fx.bindings[0].bindingId,
+        damSessionId,
+        taskLabel: `Task ${runId}`,
+        room: 'backend',
+        isReviewTask: false,
+        state: 'reconciling',
+        blocker: null,
+        pinnedRevision: 1,
+        leaseOwner: null,
+        leaseFencingToken: 1,
+        leaseExpiresAt: null,
+        requiresReconciliation: true,
+        cancelRequestedAt: null,
+        terminalConfirmedAt: null,
+        lastToolSummary: null,
+        handoffSummary: null,
+        spendUsd: 0,
+        spendCapUsd: 10,
+        tokensUsed: 0,
+        tokenCap: 100000,
+        zeroCostModel: false,
+        startedAt: nowIso,
+      },
+      reservedSpendUsd: 0,
+      reservedTokens: 0,
+      outboxKind: 'submit',
+      outboxPayload: {},
+    })
+  }
+  seedRun('run-reconcile-1', 'asgn-1', 'run-idem-1', 'dam-sess-1')
+  seedRun('run-cancel-1', 'asgn-2', 'run-idem-2', 'dam-sess-2')
+
+  // Seed a deadlocked room linked to an inbox request
+  roomsStore.insertRoom({
+    id: 'room-deadlock-1',
+    projectId: 'atlas',
+    projectName: 'Atlas',
+    workRef: 'change-1',
+    kind: 'planning',
+    title: 'Deadlocked design',
+    question: 'Ship option A?',
+    presenterId: 'ada',
+    presenterEvidence: [],
+    requiredRoles: ['backend', 'security'],
+    challengerId: 'nova',
+    deadlineAt: new Date(now + 3_600_000).toISOString(),
+    outcomeRule: 'consensus',
+    phase: 'deadlocked_escalated',
+    round: 2,
+    escalatedInboxRequestId: 'req-room-1',
+    implementationPausedForSpec: false,
+    specAmendmentRequested: false,
+    requiresReDemo: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  })
+
+  let providerOk = false
+  const reconciled = []
+  const commands = []
+  const callbacks = createInboxRuntimeCallbacks({
+    runStore,
+    roomsStore,
+    runSupervisor: {
+      async reconcileRunInternal(runId) {
+        reconciled.push(runId)
+        return runStore.getRun(runId)
+      },
+      async executeRunCommand(runId, command, actor) {
+        commands.push({ runId, command, actor })
+        return {
+          accepted: true,
+          commandId: 'cmd-1',
+          idempotencyKey: command.idempotencyKey,
+          runId,
+          projectId: 'atlas',
+          state: 'cancel_requested',
+          noOp: false,
+          summary: 'ok',
+          recordedAt: nowIso,
+        }
+      },
+      executeProjectCommand(projectId, command, actor) {
+        commands.push({ projectId, command, actor })
+        return {
+          accepted: true,
+          commandId: 'cmd-proj-1',
+          idempotencyKey: command.idempotencyKey,
+          runId: null,
+          projectId,
+          state: command.command === 'pause' ? 'paused' : 'active',
+          noOp: false,
+          summary: 'ok',
+          recordedAt: nowIso,
+        }
+      },
+    },
+    getProviderHealth: () =>
+      providerOk ? { ok: true } : { ok: false, reason: 'DAM offline' },
+    clock,
+  })
+
+  const inbox = createOwnerInboxService({
+    registryStore,
+    runStore,
+    store,
+    clock,
+    ...callbacks,
+  })
+
+  const poller = createMockPoller()
+  await poller.pollOnce()
+  const sessionManager = createSessionManager({
+    bootstrapSecret: BOOTSTRAP_SECRET,
+    ownerId: 'local-owner',
+  })
+  const server = createOfficeServer({
+    poller,
+    sessionManager,
+    registry,
+    inboxService: inbox,
+    port: 0,
+  })
+
+  try {
+    const deadlineAt = new Date(now + 3_600_000).toISOString()
+    inbox.createRequest({
+      ...baseReq({
+        id: 'req-run-1',
+        riskCategory: 'irreversible',
+        deadlineAt,
+        linkedRunIds: ['run-reconcile-1'],
+      }),
+      options: [
+        { id: 'reconcile', label: 'Reconcile', consequence: 'Query provider', requiresOwnerAuth: true },
+        { id: 'cancel', label: 'Cancel', consequence: 'Cancel run', requiresOwnerAuth: true },
+      ],
+      verification: {
+        kind: 'provider_status',
+        description: 'Provider must be healthy',
+        lastCheckedAt: null,
+        passed: null,
+        failureReason: null,
+      },
+    })
+    inbox.createRequest({
+      ...baseReq({
+        id: 'req-run-2',
+        riskCategory: 'irreversible',
+        deadlineAt,
+        linkedRunIds: ['run-cancel-1'],
+      }),
+      options: [
+        { id: 'reconcile', label: 'Reconcile', consequence: 'Query provider', requiresOwnerAuth: true },
+        { id: 'cancel', label: 'Cancel', consequence: 'Cancel run', requiresOwnerAuth: true },
+      ],
+      verification: {
+        kind: 'provider_status',
+        description: 'Provider must be healthy',
+        lastCheckedAt: null,
+        passed: null,
+        failureReason: null,
+      },
+    })
+    inbox.createRequest({
+      ...baseReq({
+        id: 'req-room-1',
+        riskCategory: 'security',
+        deadlineAt,
+        linkedRunIds: [],
+      }),
+      options: [
+        { id: 'require-revision', label: 'Require revision', consequence: 'Send back for revision', requiresOwnerAuth: true },
+        { id: 'defer', label: 'Defer', consequence: 'Defer', requiresOwnerAuth: true },
+      ],
+      verification: {
+        kind: 'manual_attestation',
+        description: 'Explicit owner decision',
+        lastCheckedAt: null,
+        passed: null,
+        failureReason: null,
+      },
+    })
+
+    const { port } = await server.listen()
+    const authRes = await requestJson({
+      port,
+      path: '/api/v1/auth/session',
+      method: 'POST',
+      headers: { Authorization: `Bearer ${BOOTSTRAP_SECRET}` },
+    })
+    const authHeaders = { Cookie: authRes.headers['set-cookie'][0].split(';')[0] }
+
+    // 1. Provider unhealthy -> reply fails verification cleanly and does not reconcile
+    const failRes = await requestJson({
+      port,
+      path: '/api/v1/inbox/req-run-1/reply',
+      method: 'POST',
+      headers: authHeaders,
+      body: { optionId: 'reconcile', note: 'Try now', idempotencyKey: 'cb-fail-1' },
+    })
+    assert.equal(failRes.status, 200)
+    assert.equal(failRes.json.verified, false)
+    assert.equal(failRes.json.resumeDispatched, false)
+    assert.match(failRes.json.summary, /DAM offline/)
+    assert.deepEqual(reconciled, [])
+
+    // 2. Provider healthy -> reconcile triggers reconcileRunInternal
+    providerOk = true
+    const recRes = await requestJson({
+      port,
+      path: '/api/v1/inbox/req-run-1/reply',
+      method: 'POST',
+      headers: authHeaders,
+      body: { optionId: 'reconcile', note: 'Provider back', idempotencyKey: 'cb-rec-1' },
+    })
+    assert.equal(recRes.status, 200)
+    assert.equal(recRes.json.verified, true)
+    assert.deepEqual(reconciled, ['run-reconcile-1'])
+
+    // 3. Cancel option triggers executeRunCommand('cancel')
+    const cancelRes = await requestJson({
+      port,
+      path: '/api/v1/inbox/req-run-2/reply',
+      method: 'POST',
+      headers: authHeaders,
+      body: { optionId: 'cancel', note: 'Stop it', idempotencyKey: 'cb-cancel-1' },
+    })
+    assert.equal(cancelRes.status, 200)
+    assert.equal(cancelRes.json.verified, true)
+    assert.equal(commands.length, 1)
+    assert.equal(commands[0].runId, 'run-cancel-1')
+    assert.equal(commands[0].command.command, 'cancel')
+
+    // 4. Room deadlock escalation applies owner decision to linked Design Room
+    const roomRes = await requestJson({
+      port,
+      path: '/api/v1/inbox/req-room-1/reply',
+      method: 'POST',
+      headers: authHeaders,
+      body: { optionId: 'require-revision', note: 'Revise spec', idempotencyKey: 'cb-room-1' },
+    })
+    assert.equal(roomRes.status, 200)
+    assert.equal(roomRes.json.verified, true)
+    const updatedRoom = roomsStore.getRoom('room-deadlock-1')
+    assert.equal(updatedRoom?.phase, 'decided')
+    assert.equal(updatedRoom?.specAmendmentRequested, true)
+    const roomDecision = roomsStore.getDecisionByRoom('room-deadlock-1')
+    assert.equal(roomDecision?.outcome, 'revise')
+    assert.equal(roomDecision?.prVoteAuthority, false)
+
+    // 5. Re-verifying the now-decided room fails cleanly
+    const reverify = await requestJson({
+      port,
+      path: '/api/v1/inbox/req-room-1/verify',
+      method: 'POST',
+      headers: authHeaders,
+    })
+    assert.equal(reverify.status, 200)
+    assert.equal(reverify.json.verified, false)
+    assert.match(reverify.json.request.verification.failureReason, /already decided/)
   } finally {
     await server.close()
     registryStore.close()

@@ -107,6 +107,32 @@ export function createResearchClient(fetchImpl: typeof fetch = fetch) {
       )
     },
 
+    async promotePitch(
+      pitchId: string,
+      body: Record<string, unknown>,
+      signal: AbortSignal,
+    ) {
+      return json(
+        await send(
+          `/api/v1/research/pitches/${encodeURIComponent(pitchId)}/promote`,
+          signal,
+          { body },
+        ),
+      )
+    },
+
+    async updateBudgetCaps(
+      body: {
+        projectId: string
+        weekKey?: string
+        openCap: number
+        weeklyCap: number
+      },
+      signal: AbortSignal,
+    ) {
+      return json(await send('/api/v1/research/budgets', signal, { body }))
+    },
+
     async session(secret: string, signal: AbortSignal): Promise<void> {
       await send('/api/v1/auth/session', signal, {
         authorization: `Bearer ${secret}`,

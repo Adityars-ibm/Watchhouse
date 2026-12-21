@@ -765,6 +765,7 @@ export function createManager(o: Options) {
     g.pending = undefined
     g.request = undefined
     s.epoch = (s.epoch ?? 0) + 1
+    if (g.status === 'paused') g.status = 'active'
     g.reason = 'Preparing spec revision ' + g.amendment.revision
     ds.updateTrace({
       ...trace,
