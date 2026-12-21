@@ -270,15 +270,21 @@ export function Observer({
     selection?.kind === 'profile'
       ? profiles.find((p) => p.profileId === selection.id)
       : null
-  // Reconcile selections before paint. Never carry a removed ID into a later receipt.
-  if (project && !current && (portfolio || mode === 'fixture')) {
-    filter('')
-    select(null)
-  } else if (
-    selection &&
-    (!receipt || (selection.kind === 'profile' && !inspected))
+  // Reconcile selections outside render. Never carry a removed ID into a later receipt.
+  const shouldResetProject = Boolean(
+    project && !current && (portfolio || mode === 'fixture'),
   )
-    select(null)
+  const shouldResetSelection = Boolean(
+    selection && (!receipt || (selection.kind === 'profile' && !inspected)),
+  )
+  useEffect(() => {
+    if (shouldResetProject) {
+      filter('')
+      select(null)
+    } else if (shouldResetSelection) {
+      select(null)
+    }
+  }, [shouldResetProject, shouldResetSelection])
 
   const inspect = (id: string) => select({ kind: 'profile', id })
   const close = () => select(null)
@@ -517,7 +523,19 @@ export function Observer({
         )}
         {view &&
           (!view.projects.length ? (
-            mode === 'live' ? null : (
+            mode === 'live' ? (
+              home ? (
+                <p className="notice row" role="status">
+                  <Eye />
+                  {home.name} is in Observe mode with no observed agents yet.
+                </p>
+              ) : available.length > 0 ? (
+                <p className="notice row" role="status">
+                  <Eye />
+                  No observed agents to display yet.
+                </p>
+              ) : null
+            ) : (
               <p className="notice row" role="status">
                 <FolderKanban />
                 No projects to display.

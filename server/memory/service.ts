@@ -183,6 +183,12 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
     }
 
     const allRecords = sweepExpiredRecords(nowMs)
+    const indexedIds = query ? store.searchIndex(query) : null
+    const matchesSearch = (record: MemoryRecord): boolean => {
+      if (!query) return true
+      if (indexedIds && indexedIds.has(record.id)) return true
+      return matchesQuery(record, query)
+    }
     const visibleRecords = allRecords.filter((record) => {
       // Expired private notes drop automatically.
       if (isExpiredAt(record, nowMs)) return false
@@ -190,7 +196,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
         return false
       }
       if (record.layer === 'org_lesson') {
-        return matchesQuery(record, query)
+        return matchesSearch(record)
       }
       if (!record.projectId || !authorizedProjects.has(record.projectId)) {
         return false
@@ -198,7 +204,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       if (projectId && record.projectId !== projectId) {
         return false
       }
-      return matchesQuery(record, query)
+      return matchesSearch(record)
     })
 
     const driftConflicts = store
@@ -258,12 +264,15 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
 
     const nowMs = clock()
     const allRecords = sweepExpiredRecords(nowMs)
+    const indexedIds = query ? store.searchIndex(query) : null
 
     const isEligible = (r: MemoryRecord): boolean => {
       if (r.layer === 'private_note') return false
       if (r.trustStatus !== 'reviewed') return false
       if (r.policyWriteBlocked) return false
       if (isExpiredAt(r, nowMs)) return false
+      if (!query) return true
+      if (indexedIds && indexedIds.has(r.id)) return true
       return matchesQuery(r, query)
     }
 
@@ -373,6 +382,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
         reviewedAt: nowIso,
       }
       store.upsertMemoryRecord(record)
+      rebuildIndex()
       store.saveMemoryIdempotency(
         request.idempotencyKey,
         'create_handoff',
@@ -474,6 +484,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       }
 
       store.upsertMemoryRecord(promoted)
+      rebuildIndex()
       store.saveMemoryIdempotency(
         request.idempotencyKey,
         'promote_record',
@@ -621,6 +632,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
         reviewedAt: nowIso,
       }
       store.upsertMemoryRecord(record)
+      rebuildIndex()
       return record
     })
   }

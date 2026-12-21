@@ -470,10 +470,13 @@ function Browser({
   const [draft, setDraft] = useState('')
   const [layer, setLayer] = useState('all')
   const [error, setError] = useState('')
+  const [authRequired, setAuthRequired] = useState(false)
+  const [authBusy, setAuthBusy] = useState(false)
   const [result, setResult] = useState<Result | null>(null)
   function change(next: Scope) {
     setResult(null)
     setError('')
+    setAuthRequired(false)
     if (next.projectId !== scope.projectId) setSeenBindings([])
     setScope(next)
     setDraft(next.query)
@@ -530,6 +533,7 @@ function Browser({
         setProjects([])
         setSeenBindings([])
         setDraft('')
+        setAuthRequired(err instanceof ApiError && err.status === 401)
         setError(
           err instanceof ApiError
             ? err.message
@@ -548,6 +552,7 @@ function Browser({
             setResult(null)
             setProjects([])
             setSeenBindings([])
+            setAuthRequired(true)
             setError('Owner session required.')
           }}
         />
@@ -674,9 +679,68 @@ function Browser({
         />
       )}
       {error ? (
-        <p role="alert" className="mem-card mem-caution">
-          {error}
-        </p>
+        <div className="mem-stack">
+          <p role="alert" className="mem-card mem-caution">
+            {error}
+          </p>
+          {live && authRequired && (
+            <form
+              className="rc-login rc-panel"
+              autoComplete="off"
+              onSubmit={async (e) => {
+                e.preventDefault()
+                if (authBusy) return
+                const input = e.currentTarget.querySelector('input')
+                if (!input) return
+                const secret = input.value
+                input.value = ''
+                if (!secret) return
+                setAuthBusy(true)
+                try {
+                  const res = await fetch('/api/v1/auth/session', {
+                    method: 'POST',
+                    cache: 'no-store',
+                    credentials: 'same-origin',
+                    redirect: 'error',
+                    headers: { Authorization: 'Bearer ' + secret },
+                  })
+                  if (res.status === 200 || res.status === 204) {
+                    setAuthRequired(false)
+                    change({
+                      projectId: '',
+                      query: '',
+                      recall: false,
+                      bindingId: '',
+                    })
+                  } else if (res.status === 401 || res.status === 403) {
+                    setError(
+                      'Invalid owner secret or request rejected. Try again.',
+                    )
+                  } else {
+                    setError('Unable to start owner session.')
+                  }
+                } catch {
+                  setError('Unable to reach Watchhouse backend.')
+                } finally {
+                  setAuthBusy(false)
+                }
+              }}
+            >
+              <label>
+                Owner secret
+                <input
+                  type="password"
+                  autoComplete="off"
+                  required
+                  disabled={authBusy}
+                />
+              </label>
+              <button className="btn primary" disabled={authBusy}>
+                Start owner session
+              </button>
+            </form>
+          )}
+        </div>
       ) : !result ? (
         <p role="status">Loading memory…</p>
       ) : !projects.length ? (

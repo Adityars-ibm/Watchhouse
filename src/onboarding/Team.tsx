@@ -1,6 +1,6 @@
 import { StarterTeam } from './StarterTeam.tsx'
 import { useEffect, useState } from 'react'
-import type { Home } from '../../contracts/onboarding-v1.ts'
+import type { Home, RuntimeState } from '../../contracts/onboarding-v1.ts'
 import type {
   RegistryPlanRequest,
   RegistrySnapshot,
@@ -13,11 +13,13 @@ import { Pixel } from '../office/presentation.tsx'
 
 export function Team({
   home,
+  runtime,
   close,
   registry,
   denied,
 }: {
   home: Home
+  runtime?: RuntimeState
   close: () => void
   registry: () => void
   denied: () => void
@@ -106,6 +108,7 @@ export function Team({
               project={project}
               agents={snapshot.discoveredAgents}
               draft={draft}
+              runtime={runtime}
               stage={(next) => {
                 stage(next)
                 preview(null)
