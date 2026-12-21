@@ -26,6 +26,7 @@ import {
 } from './validation.ts'
 
 export type DeliveryServiceOptions = {
+  canQueueGoal?: (project: string, change: string, prId: string) => boolean
   store: DeliveryStore
   registryStore?: RegistryStore
   adapter?: DeliveryRepoAdapter
@@ -687,6 +688,10 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
 
         const nowIso = new Date(clock()).toISOString()
 
+        if (trace.changeId.startsWith('goal-') &&
+            (trace.autonomyLevel < 3 || trace.riskTier !== 'low' || !options.canQueueGoal?.(trace.projectId, trace.changeId, prId))) {
+          throw new DeliveryPolicyError('Manager policy requires a verified human merge or additional evidence.')
+        }
         // Spec-first check
         if (pr.kind === 'implementation' && !trace.specApproved) {
           throw new DeliveryPolicyError(
@@ -894,6 +899,9 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           return result
         }
 
+        if (changeId.startsWith('goal-')) {
+          throw new DeliveryPolicyError('Verify the GitHub archive and parent closure in Manager.')
+        }
         if (!trace.specApproved) {
           throw new DeliveryPolicyError('Cannot archive change before spec is approved.')
         }

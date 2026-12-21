@@ -1,3 +1,5 @@
+import {githubWorkspace} from './manager/github.ts'
+import { createManager } from './manager/service.ts'
 import { createOnboarding, projectAccess, type Onboarding } from './onboarding/service.ts'
 import { githubReader, IntakeError } from './onboarding/github.ts'
 import { effectiveBindings } from './onboarding/bindings.ts'
@@ -119,6 +121,7 @@ import { createRunControlStore } from './store/run-control-store.ts'
 import { openRegistryStore } from './store/sqlite-store.ts'
 
 export type OfficeServerOptions = {
+  manager?: ReturnType<typeof createManager>
   onboarding?: Onboarding
   poller: DamPoller
   sessionManager: SessionManager
@@ -486,6 +489,26 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       }
       try {
         const body = method === 'POST' ? await readJsonBody(req) : null
+        if (action === 'manager') {
+          if (!options.manager) return sendJson(res, 404, { error: 'Manager disabled.' })
+          if (options.sessionManager.authenticateRequest(req)?.ownerId !== session.ownerId)
+            return sendJson(res, 401, { error: 'Session expired.' })
+          if ((body as { action?: string })?.action === 'publish')
+            return sendJson(
+              res,
+              200,
+              await options.manager.publish(
+                session.ownerId,
+                body as Record<string, unknown>,
+                () => options.sessionManager.authenticateRequest(req)?.ownerId === session.ownerId,
+              ),
+            )
+          return sendJson(
+            res,
+            200,
+            options.manager.command(session.ownerId, body as Record<string, unknown>),
+          )
+        }
         const result = await options.onboarding.handle(
           session.ownerId,
           action,
@@ -1659,17 +1682,19 @@ async function main(): Promise<void> {
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
+  let manager: ReturnType<typeof createManager> | undefined
   const runSupervisor = createRunSupervisor({
     isOwnerAuthorizedForProject,
     registryStore,
     runStore,
     inboxStore: memoryInboxStore,
     provider: runProvider,
+    allowManagerClaim: (project, run, ctx) => manager?.claim(project, run, ctx) ?? false,
     onTeamResult: (run, context, text) =>
-      completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
-    capabilities: runControlEnabled
-      ? fullRunControlCapabilities()
-      : observerOnlyCapabilities(),
+      context.managerId && context.stage
+        ? manager?.result(run.projectId, context.managerId, run.runId, text)
+        : completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
+    capabilities: runControlEnabled ? fullRunControlCapabilities() : observerOnlyCapabilities(),
     enforceBudgetLimits,
   })
   const mcpHandoff = createMcpHandoffService({
@@ -1704,6 +1729,7 @@ async function main(): Promise<void> {
   })
   const githubRepo = process.env.WATCHHOUSE_GITHUB_REPO?.trim()
   const delivery = createDeliveryService({
+    canQueueGoal: (project,change,prId)=>manager?.canQueue(project,change,prId)??false,
     store: deliveryStore,
     registryStore,
     adapter: githubRepo ? createGitHubDeliveryAdapter({ repo: githubRepo }) : undefined,
@@ -1740,6 +1766,35 @@ async function main(): Promise<void> {
         })
       : undefined
 
+  const planning: import('./onboarding/meeting.ts').Planning = {
+    rooms,
+    useReply: (binding, project) =>
+      !mcpTokens.some((t) => t.bindingId === binding && t.projectId === project),
+    supervisor: runSupervisor,
+    enabled: liveDamRunEnabled && sandboxAgents.length > 0,
+    enforced: enforceBudgetLimits,
+    participant: (binding, project, agent) =>
+      sandboxAgents.includes(agent) && bindingToAgentId[binding] === agent
+        ? (mcpTokens.find((t) => t.bindingId === binding && t.projectId === project)?.participantId ??
+          agent)
+        : undefined,
+  }
+  if (process.env.WATCHHOUSE_MANAGER === '1')
+    manager = createManager({
+      inbox: inboxService,
+      deliveryStore,
+      github:
+        githubRepo && process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN
+          ? githubWorkspace(registryStore.db, githubRepo, process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN)
+          : undefined,
+      store: registryStore,
+      registry: baseRegistry,
+      planning,
+      memory: memoryService,
+      delivery,
+      research,
+      ownerId,
+    })
   const onboarding = createOnboarding({
     ownerId,
     store: registryStore,
@@ -1751,19 +1806,10 @@ async function main(): Promise<void> {
       process.env.WATCHHOUSE_IMPORT_TOKEN?.trim() ?? '',
     ),
     research,
-    planning: {
-      rooms,
-      useReply: (binding, project) => !mcpTokens.some(t => t.bindingId === binding && t.projectId === project),
-      supervisor: runSupervisor,
-      enabled: liveDamRunEnabled && sandboxAgents.length > 0,
-      enforced: enforceBudgetLimits,
-      participant: (binding, project, agent) =>
-        sandboxAgents.includes(agent) && bindingToAgentId[binding] === agent
-          ? mcpTokens.find((t) => t.bindingId === binding && t.projectId === project)?.participantId ?? agent
-          : undefined,
-    },
+    planning,
   })
   const officeServer = createOfficeServer({
+    manager,
     onboarding,
     poller,
     sessionManager,
@@ -1819,6 +1865,7 @@ async function main(): Promise<void> {
       if (draining) return
       draining = true
       try {
+        manager?.tick()
         for (let i = 0; i < 5; i += 1) {
           const result = await runSupervisor.claimAndExecuteNext('live-supervisor')
           if (!result.claimed) break

@@ -145,3 +145,7 @@ All three real adapters are implemented behind safe opt-in env flags so default 
   - Milestone C (`04`–`06`): [neon-runs-delivery.md](docs/neon-runs-delivery.md) · [astra-runs-delivery.md](docs/astra-runs-delivery.md) · [neon-memory-inbox-delivery.md](docs/neon-memory-inbox-delivery.md) · [astra-memory-inbox-delivery.md](docs/astra-memory-inbox-delivery.md)
   - Milestone D (`07`): [neon-rooms-delivery.md](docs/neon-rooms-delivery.md) · [astra-rooms-delivery.md](docs/astra-rooms-delivery.md)
   - Milestones E & F (`08`–`09`): [neon-delivery-research-delivery.md](docs/neon-delivery-research-delivery.md) · [astra-delivery-research-delivery.md](docs/astra-delivery-research-delivery.md)
+
+## Phase 2 manager pilot
+
+See [manager setup, delivery gates and recovery](docs/manager-orchestration.md). The coordinator is disabled by default.

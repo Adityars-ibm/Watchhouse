@@ -60,6 +60,7 @@ export type RunSupervisorOptions = {
   leaseTtlMs?: number
   isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   enforceBudgetLimits?: boolean
+  allowManagerClaim?: (project:string, run:string, context:PlanningContext)=>boolean
   onTeamResult?: (run: RunRecord, context: PlanningContext, text: string) => void
 }
 
@@ -573,6 +574,8 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         })
 
       for (const candidate of queuedRuns) {
+        const context = runStore.getOutboxForRun(candidate.runId, 'submit_run')?.payload.planning as PlanningContext | undefined
+        if (context?.managerId && !options.allowManagerClaim?.(candidate.projectId,candidate.runId,context)) continue
         const projectState = runStore.getProjectControlState(candidate.projectId)
         if (projectState.dispatchState !== 'active') continue
 
@@ -1245,6 +1248,47 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     }
 
     if (request.command === 'cancel') {
+      if (existing.state === 'queued' && request.confirmed === true &&
+          (runStore.getOutboxForRun(runId, 'submit_run')?.payload.planning as PlanningContext | undefined)?.managerId) {
+        return runStore.transaction(() => {
+          const now = new Date(clock()).toISOString()
+          runStore.updateRun(runId, { state: 'cancelled', terminalConfirmedAt: now, cancelRequestedAt: now })
+          runStore.settleReservation(runId)
+          const outbox = runStore.getOutboxForRun(runId, 'submit_run')!
+          runStore.upsertOutbox({ ...outbox, status: 'failed' })
+          const event = runStore.appendActivityEvent({
+            projectId: existing.projectId,
+            kind: 'cancelled',
+            actor: 'owner',
+            runId,
+            bindingId: existing.bindingId,
+            summary: 'Cancelled before submission.',
+          })
+          const receipt: CommandReceipt = {
+            schemaVersion: 2,
+            receiptId: 'rcpt-' + randomUUID(),
+            idempotencyKey: request.idempotencyKey,
+            accepted: true,
+            noOp: false,
+            projectId: existing.projectId,
+            runId,
+            state: 'cancelled',
+            sequence: event.sequence,
+            requiresReconciliation: false,
+            confirmedAt: now,
+            summary: event.summary,
+          }
+          runStore.saveInboxRecord({
+            idempotencyKey: request.idempotencyKey,
+            kind: 'run_command:cancel',
+            projectId: existing.projectId,
+            runId,
+            payloadHash,
+            receipt,
+          })
+          return receipt
+        })
+      }
       if (request.confirmed !== true) {
         throw new RunControlPolicyError('Cancel command requires confirmed: true')
       }

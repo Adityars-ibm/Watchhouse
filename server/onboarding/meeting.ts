@@ -139,6 +139,9 @@ export function startPlanning(
   review: Review | null,
   key: string,
   pitch?: ResearchPitch,
+  managerId?: string,
+  meetingRuns?: string[],
+  reservation?: {spend:number,tokens:number},
 ) {
   const { members, view } = readiness(config, owner, project, registry, null)
   if (view.blockers.length) throw new IntakeError(422, view.blockers.join(' '))
@@ -181,7 +184,7 @@ export function startPlanning(
   const { room } = config.rooms.createRoom(
     {
       projectId: project.id,
-      workRef: pitch?.pitchId ?? 'intake-' + project.id,
+      workRef: pitch?.pitchId ?? managerId ?? 'intake-' + project.id,
       kind: 'planning',
       title: pitch?.title ?? 'First planning meeting',
       question: goal,
@@ -205,12 +208,13 @@ export function startPlanning(
           ' · ' +
           b.role,
         room: 'management',
-        estimatedSpendUsd: view.spend,
-        estimatedTokens: view.tokens,
+        estimatedSpendUsd: reservation?.spend ?? view.spend,
+        estimatedTokens: reservation?.tokens ?? view.tokens,
         idempotencyKey: key + '-' + b.bindingId,
       },
       owner,
       {
+        ...(managerId ? {managerId} : {}),
         roomId: room.id,
         role: b.role,
         goal,
@@ -220,6 +224,7 @@ export function startPlanning(
         evidence: evidence.map((e) => e.label),
       },
     )
+    if (receipt.runId) meetingRuns?.push(receipt.runId)
     if (!receipt.accepted)
       throw new IntakeError(422, 'Planning dispatch blocked.')
   }
