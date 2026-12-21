@@ -34,6 +34,6 @@
 
 See [pilot notes](../../../docs/manager-orchestration.md) and [manager checks](../../../tests/manager.test.mjs). Checked tasks refer to local behavior and injected provider evidence only. The policy editor sits in Office beside the project brief and uses Registry grants and revisions. Local checks passed for all 20 level and initiative combinations, the isolated policy preview and simulated pause, resume, freeze, unfreeze, cancellation and rejected preview controls at 390px and 1440px. Keyboard discard restored the goal view. The browser checks used fixture responses. No live task is marked complete.
 
-- `npm test` passed 213 tests, including 17 manager tests.
+- `npm test` passed 217 tests, including 20 manager tests.
 - `npm run typecheck:server` and `npm run build` passed. Vite flagged the main bundle over 500 kB.
 - `openspec validate --all --strict --no-interactive` passed all 12 items.

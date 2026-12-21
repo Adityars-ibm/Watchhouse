@@ -25,7 +25,13 @@ Bob receives each managed run in a fresh working directory with MCP and subagent
 
 ## Recovery and rollback
 
-Freeze the project before stopping workers. Inspect Runs for pending cancellation or uncertain submissions. A stopped coordinator can resume from the same database. Retry only a confirmed terminal failed or malformed step, at most twice. A changed Registry revision requires cancel and restart. Replaying publication reconciles matching issues, refs and drafts. Ambiguous responses park for inspection, including unconfirmed tree or commit writes. Do not clear the effect ledger to force a retry.
+When a demo records a scope change, reconcile any active work and queued merges, then choose **Amend spec after demo**. This cancels superseded queued runs and keeps the original issue and review history. Close superseded drafts on GitHub. Review the new spec against the feedback, open the new spec PR and verify its human merge. Repeat implementation, review and merge verification on the new revision. Revision 2 uses branches ending in `spec-r2` and `implementation-r2`. Create a new demo room with the same work reference and the new implementation head before archive.
+
+A manager can mark a step with `"sensitive": true`. The coordinator also checks goal and task text, dependency results and amendment feedback for sensitive terms. Sensitive steps require owner approval even at L4 and cannot auto-queue. Text matching can miss indirect wording. Use explicit approval rules for projects with sensitive scope.
+
+Results over 64,000 characters pause the goal with a size error. Reduce the payload before retrying. Managed Bob workspaces are removed when the process exits or fails to start.
+
+Freeze the project before stopping workers. Inspect Runs for pending cancellation or uncertain submissions. A stopped coordinator can resume from the same database. Retry only a confirmed terminal failed or malformed step, at most twice. A changed Registry revision requires cancel and restart. Replaying publication reconciles matching issues, refs and drafts. Issue recovery searches every page and requires one matching author, title and body. Tree and commit retries replay the identical request, with the commit identity and date pinned before publication. Uncertain issues, refs or PRs without a unique match stay parked. Do not clear the effect ledger to force a retry.
 
 Disable the coordinator by unsetting `WATCHHOUSE_MANAGER` and restarting the server. Preserve the database for reconciliation. Managed queue entries remain fenced while disabled. Existing manual flows remain available.
 

@@ -1,12 +1,43 @@
 import type { DeliverySnapshot } from '../../contracts/delivery-v1.ts'
 import type { DesignRoomView } from '../../contracts/rooms-v1.ts'
 
+import type { Goal } from '../../contracts/manager-v1.ts'
+
+export function version(g: Goal) {
+  return String(g.registry) + (g.amendment ? '-r' + g.amendment.revision : '')
+}
+
+export function demoState(
+  rooms: DesignRoomView[],
+  project: string,
+  change: string,
+  amendment?: Goal['amendment'],
+) {
+  const demos = rooms.filter(
+    (r) => r.projectId === project && r.kind === 'demo' && r.workRef === change,
+  )
+  const pending = demos
+    .flatMap((r) => {
+      if (!r.implementationPausedForSpec && !r.specAmendmentRequested) return []
+      const feedback = (r.demoFeedback ?? []).filter((f) => f.reopensSpecGate)
+      return feedback.length
+        ? feedback.map((f) => ({ key: r.id + ':' + f.id, summary: f.summary }))
+        : [{ key: r.id, summary: 'Amend the specification after demo feedback.' }]
+    })
+    .filter((f) => !amendment?.handled.includes(f.key))
+  const latest = demos
+    .filter((r) => !amendment?.priorDemos.includes(r.id))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
+  return { pending, latest, ids: demos.map((r) => r.id) }
+}
+
 export function verified(
   snapshot: DeliverySnapshot,
   project: string,
   room: DesignRoomView | undefined,
   rooms: DesignRoomView[],
   change?: string,
+  goal?: Goal,
 ) {
   const wait = (reason: string, spec = false) => ({ spec, done: false, reason })
   if (
@@ -30,7 +61,11 @@ export function verified(
   )
     return wait('Waiting for approved OpenSpec merge.')
   const prs = snapshot.candidates.filter(
-    (p) => p.projectId === project && p.changeId === trace.changeId && trace.prIds.includes(p.prId),
+    (p) =>
+      p.projectId === project &&
+      p.changeId === trace.changeId &&
+      trace.prIds.includes(p.prId) &&
+      (!goal || p.policyVersion === version(goal)),
   )
   const merged = prs.filter(
     (p) =>
@@ -63,11 +98,8 @@ export function verified(
   )
   if (!merged.some((p) => p.kind === 'spec'))
     return wait('Verify two independent approvals and a merged spec.')
-  const demo = rooms
-    .filter((r) => r.projectId === project && r.kind === 'demo' && r.workRef === trace.changeId)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
-  if (demo?.implementationPausedForSpec || demo?.specAmendmentRequested)
-    return wait('Demo reopened the spec gate.')
+  const { latest: demo, pending } = demoState(rooms, project, trace.changeId, goal?.amendment)
+  if (pending.length) return wait('Demo reopened the spec gate.')
   if (!demo || demo.requiresReDemo || demo.decision?.outcome !== 'accept')
     return wait('Record an accepted demo in Rooms.', true)
   const implementations = merged.filter((p) => p.kind === 'implementation')

@@ -57,6 +57,7 @@ export function permission(
   now: number,
   binding?: ProjectBindingConfig,
   task?: string,
+  sensitive = false,
 ): { rule: Rule; reason: string } {
   const grant = grants[action]
   if (project.autonomyLevel < floor[action] || (action === 'queue' && project.riskTier !== 'low'))
@@ -87,6 +88,7 @@ export function permission(
     if (r.rule === 'disabled') return { rule: 'disabled', reason: scope }
     if (r.rule === 'approval') reason = scope
   }
+  if (sensitive) return { rule: 'approval', reason: 'Sensitive work requires owner approval' }
   return reason ? { rule: 'approval', reason } : { rule: 'automatic', reason: 'Within grants' }
 }
 export type Step = {
@@ -96,6 +98,7 @@ export type Step = {
   depends: string[]
   instruction: string
   check: string
+  sensitive?: boolean
   attempt?: number
   run?: string
   output?: string
@@ -109,6 +112,13 @@ export type Goal = {
   status: 'active' | 'paused' | 'cancelling' | 'cancelled' | 'completed' | 'failed'
   steps: Step[]
   reason: string
+  amendment?: {
+    revision: number
+    handled: string[]
+    priorDemos: string[]
+    feedback: string[]
+    previousSpec: string
+  }
   meetingRuns?: string[]
   room?: string
   approved: string[]
@@ -124,6 +134,7 @@ export type ManagerView = {
   revision: number
   registry: number
   policy: Policy
+  amendmentRequested?: boolean
   goal?: Goal
   bindings: { id: string; role: string }[]
   effective: { action: Action; rule: Rule; reason: string }[]

@@ -20,7 +20,7 @@ import { sanitizeSummary } from '../runs/validation.ts'
 import type { PlanningContext } from '../runs/provider.ts'
 import type { githubWorkspace } from './github.ts'
 import type { DeliveryStore } from '../store/delivery-store.ts'
-import { verified, recordHumanMerge } from './delivery.ts'
+import { demoState, version, verified, recordHumanMerge } from './delivery.ts'
 
 import type { OwnerInboxService } from '../inbox/service.ts'
 type Options = {
@@ -66,6 +66,13 @@ export function createManager(o: Options) {
  CREATE TABLE IF NOT EXISTS manager_history(project TEXT,goal TEXT,revision INTEGER,state TEXT NOT NULL,PRIMARY KEY(project,revision));
  CREATE TABLE IF NOT EXISTS manager_results(project TEXT,goal TEXT,run TEXT PRIMARY KEY,output TEXT NOT NULL);
  `)
+  if (
+    !db
+      .prepare('PRAGMA table_info(manager_results)')
+      .all()
+      .some((row) => row.name === 'error')
+  )
+    db.exec('ALTER TABLE manager_results ADD COLUMN error TEXT')
   function load(project: string): State {
     const row = db.prepare('SELECT state FROM manager_projects WHERE project=?').get(project)
     if (row) {
@@ -180,17 +187,50 @@ export function createManager(o: Options) {
       .replace(/^\x60{3}(?:json|markdown|diff)?\s*/i, '')
       .replace(/\x60{3}$/, '')
       .trim()
-    db.prepare('INSERT OR IGNORE INTO manager_results VALUES(?,?,?,?)').run(
+    db.prepare(
+      'INSERT OR IGNORE INTO manager_results(project,goal,run,output,error) VALUES(?,?,?,?,?)',
+    ).run(
       id,
       goal,
       run,
       value.length <= 64000 && !sanitizeSummary(value, 65000).includes('[redacted]') ? value : '',
+      value.length > 64000
+        ? 'Result exceeds 64,000 characters. Reduce the output and retry.'
+        : null,
+    )
+  }
+  function sensitive(g: Goal, step?: Step) {
+    // Plans are topologically ordered. Include indirect dependencies in the approval scope.
+    const steps = step ? [step] : g.steps
+    if (step) {
+      const dependencies = new Set(step.depends)
+      for (const prior of [...g.steps].reverse()) {
+        if (!dependencies.has(prior.id)) continue
+        steps.push(prior)
+        for (const id of prior.depends) dependencies.add(id)
+      }
+    }
+    const text = [
+      g.title,
+      g.rationale,
+      g.amendment?.previousSpec,
+      ...(g.amendment?.feedback ?? []),
+      ...steps.flatMap((x) => [x.id, x.instruction, x.check, x.output]),
+    ]
+      .join(' ')
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .replace(/[_-]/g, ' ')
+    return (
+      steps.some((x) => x.sensitive) ||
+      /\b(auth(?:entication|orization)?|oauth2?|sign in|log in|login|passwords?|credentials?|secrets?|api keys?|access tokens?|private keys?|prod(?:uction)?|money|payments?|billing|refunds?|financial|transactions?|pii|sensitive (?:schemas?|data)|(?:personal|private|customer|user) data|schema migrations?)\b/i.test(
+        text,
+      )
     )
   }
   function allowed(c: Context, s: State, g: Goal, t: Step) {
     const b = c.team.find((x) => x.bindingId === t.binding)
     check(b, 'Assigned agent unavailable.')
-    const decision = permission(c.project, s.policy, t.action, clock(), b, t.id)
+    const decision = permission(c.project, s.policy, t.action, clock(), b, t.id, sensitive(g, t))
     return decision
   }
   function claim(id: string, run: string, ctx: PlanningContext) {
@@ -218,6 +258,7 @@ export function createManager(o: Options) {
             list.find((x) => x.id === g.room),
             list,
             'goal-' + g.id,
+            g,
           ).spec
         )
           return false
@@ -309,11 +350,11 @@ export function createManager(o: Options) {
         continue
       }
       const row = db
-        .prepare('SELECT output FROM manager_results WHERE project=? AND goal=? AND run=?')
+        .prepare('SELECT output,error FROM manager_results WHERE project=? AND goal=? AND run=?')
         .get(id, g.id, t.run!)
       if (!row?.output) {
         g.status = 'paused'
-        g.reason = 'Missing or unsafe result. Inspect Runs.'
+        g.reason = String(row?.error ?? 'Missing or unsafe result. Inspect Runs.')
         return
       }
       const output = String(row.output)
@@ -350,6 +391,7 @@ export function createManager(o: Options) {
         room(),
         rooms.getSnapshot({ projectId: id, ownerId }).rooms,
         'goal-' + g.id,
+        g,
       )
     if (g.steps.every((t) => t.output)) {
       if (grouped) {
@@ -474,7 +516,15 @@ export function createManager(o: Options) {
         .filter((r) => r.projectId === id && r.trustStatus === 'reviewed')
         .slice(0, 4)
         .map((r) => r.summary.slice(0, 400))
-      if (t.action === 'spec') evidence.push(room()!.decision!.rationale)
+      if (t.action === 'spec') {
+        evidence.push(room()!.decision!.rationale)
+        if (g.amendment)
+          evidence.push(
+            'Revise the prior spec using demo feedback',
+            g.amendment.previousSpec,
+            ...g.amendment.feedback,
+          )
+      }
       if (t.action === 'spec' || t.action === 'implement')
         evidence.push('OpenSpec change ID: goal-' + g.id)
       const profile = reg.profiles.find((p) => p.id === binding.profileId)
@@ -519,7 +569,13 @@ export function createManager(o: Options) {
           isReviewTask: t.action === 'review',
           estimatedSpendUsd: s.policy.spend,
           estimatedTokens: s.policy.tokens,
-          idempotencyKey: g.id + '-' + t.id + '-' + (t.attempt ?? 0),
+          idempotencyKey:
+            g.id +
+            '-' +
+            t.id +
+            '-' +
+            (t.attempt ?? 0) +
+            (g.amendment ? '-r' + g.amendment.revision : ''),
         },
         ownerId,
         {
@@ -547,7 +603,7 @@ export function createManager(o: Options) {
       projectId: c.id,
       projectName: c.project.name,
       priority: 'high',
-      riskCategory: 'spending',
+      riskCategory: sensitive(g, task) ? 'security' : 'spending',
       title: 'Approve ' + g.pending + ' · ' + g.title.slice(0, 80),
       whatIsBlocked: task?.instruction ?? 'Two planning participants',
       whatWasTried: [g.rationale ?? 'Checked team and project permission'],
@@ -635,6 +691,76 @@ export function createManager(o: Options) {
         })
       }
     }
+  }
+  function demos(project: string, g: Goal) {
+    return demoState(
+      rooms.getSnapshot({ projectId: project, ownerId }).rooms,
+      project,
+      'goal-' + g.id,
+      g.amendment,
+    )
+  }
+  function amend(c: Context, s: State, g: Goal, cancellations: string[]) {
+    ready(c, s.policy, g.provider)
+    const ds = o.deliveryStore
+    const trace = ds?.getTrace('goal-' + g.id)
+    const spec = g.steps.find((t) => t.action === 'spec')
+    check(
+      ds &&
+        trace &&
+        trace.projectId === c.id &&
+        !trace.archivedOnce &&
+        trace.stage !== 'rolled_back' &&
+        spec?.output &&
+        g.registry === c.reg.revision,
+      'An active specification and delivery trace are required.',
+    )
+    const { pending, ids } = demos(c.id, g)
+    check(pending.length, 'No new demo amendment requested.')
+    check(
+      !trace.prIds.some((id) => ds.getPr(id)?.mergeQueueStatus === 'queued'),
+      'Reconcile queued merges first.',
+    )
+    const prior = g.amendment
+    g.amendment = {
+      revision: (prior?.revision ?? 1) + 1,
+      handled: [...(prior?.handled ?? []), ...pending.map((f) => f.key)],
+      priorDemos: ids,
+      feedback: pending.map((f) => sanitizeSummary(f.summary, 500)),
+      previousSpec: spec.output.slice(0, 6000),
+    }
+    const reset = new Set<string>()
+    for (const t of g.steps) {
+      if (t !== spec && !t.depends.some((id) => reset.has(id))) continue
+      if (t.run) {
+        const run = c.runs.runs.find((r) => r.runId === t.run && r.projectId === c.id)
+        check(
+          run &&
+            !run.requiresReconciliation &&
+            ['queued', 'completed', 'failed', 'cancelled'].includes(run.state),
+          'Reconcile active work before amending.',
+        )
+        if (run.state === 'queued') cancellations.push(t.run)
+      }
+      reset.add(t.id)
+      delete t.output
+      delete t.run
+      delete t.attempt
+    }
+    g.approved = g.approved.filter((id) => !reset.has(id))
+    g.pending = undefined
+    g.request = undefined
+    s.epoch = (s.epoch ?? 0) + 1
+    g.reason = 'Preparing spec revision ' + g.amendment.revision
+    ds.updateTrace({
+      ...trace,
+      stage: 'spec_pr',
+      specApproved: false,
+      approvedSpecDigest: null,
+      specDriftDetected: false,
+      implementationPrsMerged: 0,
+      updatedAt: new Date(clock()).toISOString(),
+    })
   }
   function command(owner: string, input: Request): ManagerView {
     check(
@@ -729,7 +855,8 @@ export function createManager(o: Options) {
               }
             } else {
               check(g.status !== 'cancelling', 'Cancellation pending.')
-              if (action === 'retry') {
+              if (action === 'amend') amend(c, s, g, cancellations)
+              else if (action === 'retry') {
                 check(g.status === 'paused' && g.registry === c.reg.revision, 'Pause before retry.')
                 const t = g.steps.find((x) => x.id === input.step)
                 check(t && t.run && !t.output && (t.attempt ?? 0) < 2, 'No retry available.')
@@ -784,6 +911,8 @@ export function createManager(o: Options) {
         registry: c.reg.revision,
         policy,
         goal: s.goal,
+        amendmentRequested:
+          !!s.goal?.room && !terminal(s.goal) && demos(id, s.goal).pending.length > 0,
         events: s.events,
         bindings: c.team.map((b) => ({ id: b.bindingId, role: b.role })),
         effective: actions.map((action) => ({
@@ -809,7 +938,8 @@ export function createManager(o: Options) {
           {
             command: 'cancel',
             confirmed: true,
-            reason: 'Goal cancelled by owner',
+            reason:
+              input.action === 'amend' ? 'Superseded by spec amendment' : 'Goal cancelled by owner',
             idempotencyKey: 'cancel-' + run,
           },
           ownerId,
@@ -856,6 +986,7 @@ export function createManager(o: Options) {
     const repository = JSON.parse(String(c.intake.review_json)).report.repository
     const change = 'goal-' + g.id
     const target = {
+      revision: g.amendment?.revision,
       repo: repository.name,
       repositoryId: repository.id,
       change,
@@ -874,6 +1005,7 @@ export function createManager(o: Options) {
           current.intake.review_json === c.intake.review_json,
         'Project or session changed.',
       )
+      check(!demos(id, g!).pending.length, 'Demo reopened the spec gate. Amend the spec first.')
       const binding = current.team.find((b) => b.bindingId === g!.steps[0].binding)
       check(
         binding &&
@@ -890,6 +1022,7 @@ export function createManager(o: Options) {
     }
     guard()
     const snapshot = delivery.getSnapshot({ projectId: id })
+    const candidates = snapshot.candidates.filter((p) => p.policyVersion === version(g))
     const trace = snapshot.traces.find((t) => t.decisionId === intent.decisionId)
     if (input.stage === 'issue') {
       check(!trace || trace.changeId === change, 'An existing decision already has a trace.')
@@ -915,7 +1048,7 @@ export function createManager(o: Options) {
         'Publish this goal’s parent issue first.',
       )
       if (input.stage === 'archive') {
-        const implementation = snapshot.candidates.find(
+        const implementation = candidates.find(
           (p) =>
             p.changeId === change && p.kind === 'implementation' && p.mergeQueueStatus === 'merged',
         )
@@ -960,6 +1093,8 @@ export function createManager(o: Options) {
           id,
           room,
           rooms.getSnapshot({ projectId: id, ownerId }).rooms,
+          change,
+          g,
         )
         check(evidence.done, evidence.reason)
         const ds = o.deliveryStore
@@ -972,7 +1107,7 @@ export function createManager(o: Options) {
           ds.updateTrace(archive)
         })
       } else if (input.stage === 'verify') {
-        const pr = snapshot.candidates.find(
+        const pr = candidates.find(
           (p) =>
             p.changeId === change &&
             p.projectId === id &&
@@ -989,14 +1124,20 @@ export function createManager(o: Options) {
         const spec = g.steps.find((t) => t.action === 'spec')
         check(spec?.output, 'No spec result.')
         const work = g.steps.filter((t) => t.action === 'implement')
-        const mergedSpec = snapshot.candidates.find(
+        const mergedSpec = candidates.find(
           (p) => p.changeId === change && p.kind === 'spec' && p.mergeQueueStatus === 'merged',
         )
         const digest = 'sha256:' + hash(spec.output)
         if (stage === 'implementation') {
           check(
-            verified(snapshot, id, room, rooms.getSnapshot({ projectId: id, ownerId }).rooms)
-              .spec &&
+            verified(
+              snapshot,
+              id,
+              room,
+              rooms.getSnapshot({ projectId: id, ownerId }).rooms,
+              change,
+              g,
+            ).spec &&
               mergedSpec?.mergedCommitSha &&
               trace.approvedSpecDigest === digest &&
               work.length &&
@@ -1005,7 +1146,7 @@ export function createManager(o: Options) {
           )
         }
         check(
-          !snapshot.candidates.some((p) => p.changeId === change && p.kind === stage),
+          !candidates.some((p) => p.changeId === change && p.kind === stage),
           'PR already registered.',
         )
         const raw =
@@ -1030,10 +1171,10 @@ export function createManager(o: Options) {
           headSha: pr.head,
           baseSha: pr.base,
           specDigest: digest,
-          policyVersion: String(g.registry),
+          policyVersion: version(g),
           ciPassed: false,
           ownerDecisionSatisfied: false,
-          idempotencyKey: change + '-' + stage,
+          idempotencyKey: change + '-' + stage + (g.amendment ? '-r' + g.amendment.revision : ''),
         })
       }
     }
@@ -1056,7 +1197,8 @@ export function createManager(o: Options) {
       const binding = c.team.find((b) => b.bindingId === g.steps[0].binding)
       if (
         !binding ||
-        permission(c.project, s.policy, 'queue', clock(), binding, prId).rule !== 'automatic'
+        permission(c.project, s.policy, 'queue', clock(), binding, prId, sensitive(g)).rule !==
+          'automatic'
       )
         return false
       const candidate = delivery
@@ -1064,16 +1206,13 @@ export function createManager(o: Options) {
         .candidates.find((p) => p.prId === prId && p.changeId === change)
       if (
         !candidate ||
-        candidate.policyVersion !== String(g.registry) ||
+        candidate.policyVersion !== version(g) ||
         candidate.eligibleApprovalCount < 2
       )
         return false
+      const { latest: demo, pending } = demos(project, g)
+      if (pending.length) return false
       if (candidate.kind === 'spec') return true
-      const demos = rooms
-        .getSnapshot({ projectId: project, ownerId })
-        .rooms.filter((r) => r.projectId === project && r.workRef === change && r.kind === 'demo')
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      const demo = demos[0]
       return (
         !!demo &&
         demo.decision?.outcome === 'accept' &&

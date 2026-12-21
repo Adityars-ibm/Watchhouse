@@ -253,7 +253,9 @@ test('GitHub timeout reconciles issue without a second write', async (t) => {
       url.endsWith('/user')
         ? { id: 3 }
         : url.includes('issues?')
-          ? [issue]
+          ? url.endsWith('&page=1')
+            ? Array(100).fill({ ...issue, title: 'Different' })
+            : [issue]
           : { id: 8, full_name: target.repo, default_branch: 'main' },
     )
   })
@@ -415,12 +417,14 @@ test('publication is pinned to a repository, review branch and staged files', as
   }
   const writes = []
   const remote = githubWorkspace(store.db, t1.repo, 'fixture', async (url, req) => {
+    if (url.endsWith('/user')) return Response.json({ id: 7, login: 'owner' })
     if (url.endsWith('/project'))
       return Response.json({ id: 8, full_name: t1.repo, default_branch: 'main' })
     if (url.endsWith('/commits/main'))
       return Response.json({ sha: 'a', commit: { tree: { sha: 'b' } } })
     if (req.method === 'POST') {
       writes.push(JSON.parse(req.body))
+      if (writes.length === 1 || writes.length === 3) throw Error('timeout')
       return Response.json({ number: 6, sha: 'f' })
     }
     throw Error('unexpected request')
@@ -440,14 +444,27 @@ test('publication is pinned to a repository, review branch and staged files', as
     ),
   )
   assert.equal(writes.length, 0)
+  for (let i = 0; i < 2; i++)
+    await assert.rejects(
+      remote.publish(t1, 'implementation', raw, 2, () => {}, 'a'),
+      /timeout/,
+    )
   for (let i = 0; i < 2; i++) await remote.publish(t1, 'implementation', raw, 2, () => {}, 'a')
-  assert.equal(writes.length, 4)
-  assert.equal(writes[2].ref, 'refs/heads/watchhouse/goal-test/implementation')
-  assert.equal(writes[3].draft, true)
+  assert.equal(writes.length, 6)
+  assert.deepEqual(writes[0], writes[1])
+  assert.deepEqual(writes[2], writes[3])
+  assert.ok(writes[2].author.date)
+  assert.deepEqual(writes[2].author, writes[2].committer)
+  assert.equal(writes[4].ref, 'refs/heads/watchhouse/goal-test/implementation')
+  assert.equal(writes[5].draft, true)
+  await remote.publish({ ...t1, revision: 2 }, 'implementation', raw, 2, () => {}, 'a')
+  assert.equal(writes[8].ref, 'refs/heads/watchhouse/goal-test/implementation-r2')
 })
 import { createDeliveryStore } from '../server/store/delivery-store.ts'
 import { createDeliveryService } from '../server/delivery/service.ts'
-test('L2 walkthrough requires human merges, survives restart and parks on demo amendment', async (t) => {
+test('L2 republishes after amendment before claim', (t) => amendmentWalkthrough(t, false))
+test('L2 republishes after amendment after merge', (t) => amendmentWalkthrough(t, true))
+async function amendmentWalkthrough(t, afterMerge) {
   const h = fixture(t, 2)
   const id = h.project.id
   const ds = createDeliveryStore(h.store)
@@ -468,9 +485,16 @@ test('L2 walkthrough requires human merges, survives restart and parks on demo a
   h.options.planning.rooms = { getSnapshot: () => ({ rooms }) }
   const github = {
     issue: async () => 1,
-    publish: async (_, stage) => ({
-      number: stage === 'spec' ? 2 : 3,
-      head: (stage === 'spec' ? 'a' : 'b').repeat(40),
+    publish: async (target, stage) => ({
+      number: (stage === 'spec' ? 2 : 3) + (target.revision ? 2 : 0),
+      head: (target.revision
+        ? stage === 'spec'
+          ? 'f'
+          : 'c'
+        : stage === 'spec'
+          ? 'a'
+          : 'b'
+      ).repeat(40),
       base: 'c'.repeat(40),
     }),
     merged: async () => 'd'.repeat(40),
@@ -543,29 +567,62 @@ test('L2 walkthrough requires human merges, survives restart and parks on demo a
   m = h.restart()
   h.tick()
   const demo = {
+    id: 'scope',
+    demoFeedback: [{ id: 'feedback', summary: 'Add mail search', reopensSpecGate: true }],
     projectId: id,
     kind: 'demo',
     workRef: change,
     createdAt: '2026-05-01',
     specAmendmentRequested: true,
   }
+  if (afterMerge) {
+    await h.run()
+    h.tick()
+    await publish('implementation')
+    await humanMerge('pr-3')
+  }
   rooms.push(demo)
   assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
-  demo.specAmendmentRequested = false
+  await assert.rejects(publish('implementation'), /reopened/)
+  assert.equal(h.status().amendmentRequested, true)
+  h.cmd('amend')
+  assert.equal(h.status().amendmentRequested, false)
+  assert.equal(ds.getTrace(change).specApproved, false)
+  m = h.restart()
+  h.tick()
+  await h.run()
+  assert.ok(h.submitted.at(-1).planning.evidence.includes('Add mail search'))
+  h.tick()
+  await publish('spec')
+  await assert.rejects(publish('spec'), /already registered/)
+  await humanMerge('pr-4')
+  assert.throws(() => h.cmd('amend'), /No new/)
+  h.tick()
   await h.run()
   h.tick()
   await publish('implementation')
-  await humanMerge('pr-3')
+  await humanMerge('pr-5')
+  assert.deepEqual(ds.getTrace(change).prIds, [
+    'pr-2',
+    ...(afterMerge ? ['pr-3'] : []),
+    'pr-4',
+    'pr-5',
+  ])
   await assert.rejects(publish('archive'), /demo/)
-  Object.assign(demo, {
+  rooms.push({
+    ...demo,
+    id: 'fresh',
+    createdAt: '2026-05-02',
+    specAmendmentRequested: false,
+    demoFeedback: [],
     decision: { outcome: 'accept' },
-    presenterEvidence: [{ kind: 'commit', label: 'b'.repeat(40) }],
+    presenterEvidence: [{ kind: 'commit', label: 'c'.repeat(40) }],
   })
   await publish('archive')
   h.tick()
   assert.equal(h.status().goal.status, 'completed', h.status().goal.reason)
   assert.equal(ds.listReceipts({ changeId: change }).filter((r) => r.kind === 'archived').length, 1)
-})
+}
 test('registry revisions, runtime mismatch, budget and emergency freeze block dispatch', async (t) => {
   const h = fixture(t)
   h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
@@ -797,4 +854,54 @@ test('dynamic flags, stale provider commands and unattended runtime changes fail
   selected = 'bob'
   h.tick()
   assert.equal(h.status().goal.provider, 'bob')
+})
+
+test('L4 requires owner approval for sensitive goals and newly discovered sensitive steps', async (t) => {
+  for (const title of [
+    'authentication',
+    'Rotate credentials',
+    'Deploy to production',
+    'Move money',
+    'Sensitive schema',
+    'sensitive data',
+  ]) {
+    const h = fixture(t, 4)
+    h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+    h.cmd('start', { title })
+    h.tick()
+    assert.equal(h.status().goal.pending, 'manager', title)
+    assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
+  }
+  for (const extra of [{ instruction: 'Check payments' }, { sensitive: true }]) {
+    const h = fixture(t, 4)
+    h.options.answer = () => JSON.stringify({ ...plan, steps: [{ ...plan.steps[0], ...extra }] })
+    h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+    h.cmd('start', { title: 'Research mail' })
+    h.tick()
+    await h.run()
+    h.tick()
+    assert.equal(h.status().goal.pending, 'sources')
+    h.cmd('approve', { step: 'sources' })
+    h.tick()
+    await h.run()
+    assert.equal(h.submitted.length, 2)
+  }
+})
+test('oversized outputs pause with a specific reason and support retry', async (t) => {
+  const h = fixture(t)
+  h.options.answer = () => 'x'.repeat(64001)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Research mail' })
+  h.tick()
+  await h.run()
+  h.restart()
+  h.tick()
+  assert.match(h.status().goal.reason, /64,000/)
+  assert.equal(h.store.db.prepare('SELECT output FROM manager_results').get().output, '')
+  h.cmd('retry', { step: 'manager' })
+  h.options.answer = () => JSON.stringify(plan)
+  h.tick()
+  await h.run()
+  h.tick()
+  assert.equal(h.status().goal.status, 'active')
 })

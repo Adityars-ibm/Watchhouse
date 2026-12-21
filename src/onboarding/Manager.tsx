@@ -306,6 +306,11 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
                 <strong>{g.title}</strong>
                 <p>Delivery reference · goal-{g.id}</p>
                 <p aria-live="polite">{g.reason}</p>
+                {g.amendment && (
+                  <p>
+                    Spec revision {g.amendment.revision} · {g.amendment.feedback.join(' · ')}
+                  </p>
+                )}
                 <p>{g.rationale}</p>
                 {g.steps.map((t) => (
                   <details key={t.id}>
@@ -381,6 +386,9 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
                 <>
                   {g.pending && g.status === 'active' && <p>Review {g.pending} in Inbox.</p>}
                   {g.status === 'paused' ? button('Resume', 'resume') : button('Pause', 'pause')}
+                  {view.amendmentRequested &&
+                    g.steps.some((t) => t.action === 'spec' && t.output) &&
+                    button('Amend spec after demo', 'amend', true)}
                   {button('Cancel goal', 'cancel', true)}
                 </>
               )}

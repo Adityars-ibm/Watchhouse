@@ -124,6 +124,7 @@ export function parsePlan(raw: string, team: ProjectBindingConfig[]) {
         s.depends.every((d: unknown) => typeof d === 'string' && seen.has(d)),
       'Order tasks after dependencies.',
     )
+    check(s.sensitive === undefined || typeof s.sensitive === 'boolean', 'Invalid sensitivity.')
     seen.add(s.id)
     steps.push({
       id: s.id,
@@ -132,6 +133,7 @@ export function parsePlan(raw: string, team: ProjectBindingConfig[]) {
       depends: s.depends,
       instruction: clean(s.instruction),
       check: clean(s.check),
+      ...(s.sensitive ? { sensitive: true } : {}),
     })
   }
   check(steps.filter((s) => s.action === 'spec').length <= 1, 'Only one spec per goal.')

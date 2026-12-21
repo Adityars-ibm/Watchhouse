@@ -55,6 +55,7 @@ export function documents(raw: string, stage: 'spec' | 'implementation', change:
   return files
 }
 export type Target = {
+  revision?: number
   repo: string
   repositoryId: string
   change: string
@@ -69,6 +70,9 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
   )
   db.exec(
     'CREATE TABLE IF NOT EXISTS manager_writes(effect TEXT PRIMARY KEY,digest TEXT NOT NULL,receipt TEXT)',
+  )
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS manager_commit_authors(effect TEXT PRIMARY KEY,author TEXT NOT NULL)',
   )
   async function api(path: string, body?: unknown, guard?: () => void) {
     if (body) guard!()
@@ -101,7 +105,12 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
     )
     return info.default_branch as string
   }
-  // Reserve before I/O. Lost responses can only be resolved by a matching read.
+  function fingerprint(path: string, body: object) {
+    return createHash('sha256')
+      .update(JSON.stringify([path, body]))
+      .digest('hex')
+  }
+  // Reserve before I/O. Only identical, content-addressed objects can be replayed.
   async function write(
     key: string,
     path: string,
@@ -109,14 +118,15 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
     guard: () => void,
     recover?: () => Promise<unknown>,
   ) {
-    const digest = createHash('sha256')
-      .update(JSON.stringify([path, body]))
-      .digest('hex')
+    const digest = fingerprint(path, body)
     const prior = db.prepare('SELECT * FROM manager_writes WHERE effect=?').get(key)
     if (prior) {
       check(prior.digest === digest, 'Publication changed. Reconcile the existing attempt.')
       if (prior.receipt) return JSON.parse(String(prior.receipt))
-      const found = await recover?.()
+      const found =
+        path === '/git/trees' || path === '/git/commits'
+          ? { sha: (await api(base + path, body, guard)).sha }
+          : await recover?.()
       check(found, 'Uncertain GitHub operation. Check the remote before reconciliation.')
       db.prepare('UPDATE manager_writes SET receipt=? WHERE effect=?').run(
         JSON.stringify(found),
@@ -140,11 +150,18 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
     const key = t.repositoryId + ':issue:' + t.decision
     const receipt = await write(key, '/issues', { title: t.title, body }, guard, async () => {
       const user = await api('user')
-      const list = await api(base + '/issues?state=all&per_page=100')
-      const found = list.filter(
-        (x: { user: { id: number }; body: string; title: string; pull_request?: unknown }) =>
-          !x.pull_request && x.user.id === user.id && x.body === body && x.title === t.title,
-      )
+      const found = []
+      for (let page = 1; ; page++) {
+        const list = await api(base + '/issues?state=all&per_page=100&page=' + page)
+        found.push(
+          ...list.filter(
+            (x: { user: { id: number }; body: string; title: string; pull_request?: unknown }) =>
+              !x.pull_request && x.user.id === user.id && x.body === body && x.title === t.title,
+          ),
+        )
+        if (found.length > 1) return null
+        if (list.length < 100) break
+      }
       return found.length === 1 ? { number: found[0].number } : null
     })
     check(Number.isSafeInteger(receipt.number), 'Unverified GitHub issue.')
@@ -163,20 +180,46 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
     const branch = await identity(t)
     const head = await api(base + '/commits/' + encodeURIComponent(branch))
     check(!expectedBase || head.sha === expectedBase, 'Base changed. Review the new revision.')
-    const prefix = t.repositoryId + ':' + t.change + ':' + stage
-    const name = 'watchhouse/' + t.change + '/' + stage
+    const label = t.revision ? stage + '-r' + t.revision : stage
+    const prefix = t.repositoryId + ':' + t.change + ':' + label
+    const name = 'watchhouse/' + t.change + '/' + label
     const tree = await write(
       prefix + ':tree',
       '/git/trees',
       { base_tree: head.commit.tree.sha, tree: files },
       guard,
     )
-    const commit = await write(
-      prefix + ':commit',
-      '/git/commits',
-      { message: stage + ' for #' + parent, tree: tree.sha, parents: [head.sha] },
-      guard,
-    )
+    // GitHub defaults dates to the request time. Pin both identities before the first POST.
+    const key = prefix + ':commit'
+    const authorRow = () =>
+      db.prepare('SELECT author FROM manager_commit_authors WHERE effect=?').get(key)
+    const legacy = db.prepare('SELECT receipt FROM manager_writes WHERE effect=?').get(key)
+    if (!authorRow() && !legacy?.receipt) {
+      guard()
+      const user = await api('user')
+      check(user.login && Number.isSafeInteger(user.id), 'Missing GitHub identity.')
+      const identity = {
+        name: user.login,
+        email: user.id + '+' + user.login + '@users.noreply.github.com',
+        date: new Date().toISOString(),
+      }
+      db.prepare('INSERT OR IGNORE INTO manager_commit_authors VALUES(?,?)').run(
+        key,
+        JSON.stringify(identity),
+      )
+    }
+    const saved = authorRow()
+    const author = saved && JSON.parse(String(saved.author))
+    const content = { message: stage + ' for #' + parent, tree: tree.sha, parents: [head.sha] }
+    const payload = { ...content, author, committer: author }
+    // A pre-upgrade timeout could leave an unreachable commit without a pinned date.
+    // Upgrade only its exact pending request, before any ref has been written.
+    if (legacy && !legacy.receipt && saved) {
+      db.prepare(
+        'UPDATE manager_writes SET digest=? WHERE effect=? AND digest=? AND receipt IS NULL',
+      ).run(fingerprint('/git/commits', payload), key, fingerprint('/git/commits', content))
+    }
+    const commit = await write(key, '/git/commits', payload, guard)
     const ref = 'refs/heads/' + name
     await write(prefix + ':ref', '/git/refs', { ref, sha: commit.sha }, guard, async () => {
       const current = await api(base + '/git/ref/heads/' + name)

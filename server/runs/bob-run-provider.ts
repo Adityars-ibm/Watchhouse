@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ControlRunState } from '../../contracts/run-control-v2.ts'
@@ -370,6 +370,14 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         ? mkdtempSync(join(agentRoot, 'goal-'))
         : agentRoot
 
+      function cleanup() {
+        if (agentWorkspace === agentRoot) return
+        try {
+          rmSync(agentWorkspace, { recursive: true, force: true, maxRetries: 3 })
+        } catch {
+          console.warn('Could not remove managed Bob workspace')
+        }
+      }
       const sessionId = `bob-${input.runId}`
       const nowIso = new Date(clock()).toISOString()
 
@@ -413,6 +421,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       try {
         handle = starter(bobBin, args, { cwd: agentWorkspace })
       } catch {
+        cleanup()
         state.state = 'failed'
         state.updatedAt = new Date(clock()).toISOString()
         state.summary = 'Failed to start local Bob Shell process'
@@ -451,6 +460,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       })
 
       handle.onExit((exitCode, signal) => {
+        cleanup()
         clearTimers(state)
         state.handle = null
         state.updatedAt = new Date(clock()).toISOString()
