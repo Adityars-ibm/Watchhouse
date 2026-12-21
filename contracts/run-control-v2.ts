@@ -78,6 +78,7 @@ export type SupervisedRunView = {
   damSessionId: string | null
   taskLabel: string
   room: ControlRoomId | null
+  isReviewTask: boolean
   state: ControlRunState
   blocker: string | null
   leaseFencingToken: number | null
@@ -174,6 +175,23 @@ export type CommandReceipt = {
   requiresReconciliation: boolean
   confirmedAt: string
   summary: string
+}
+
+export type RunDetailHandoff = {
+  idempotencyKey: string
+  status: string
+  summary: string
+  createdAt: string
+  details: Record<string, unknown> | null
+}
+
+export type RunDetail = {
+  run: SupervisedRunView
+  finalText: string | null
+  outputTruncated: boolean
+  inputSummary: Record<string, unknown>
+  activityEvents: ActivityFeedItem[]
+  handoffs: RunDetailHandoff[]
 }
 
 // Structured callback submitted by an agent over its per-agent scoped MCP connection.

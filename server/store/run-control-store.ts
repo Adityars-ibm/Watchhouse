@@ -101,6 +101,16 @@ export type McpHandoffRecord = {
   payloadHash: string
   summary: string
   createdAt: string
+  detailsJson: string | null
+}
+
+export type RunOutputRecord = {
+  runId: string
+  finalText: string
+  outputTruncated: boolean
+  inputSummaryJson: string
+  createdAt: string
+  updatedAt: string
 }
 
 export type RunReservationTotals = {
@@ -175,9 +185,17 @@ export type RunControlStore = {
     bindingId: string | null
     summary: string
   }): ActivityFeedItem
-  listActivityEvents(limit?: number): ActivityFeedItem[]
+  listActivityEvents(limit?: number, runId?: string): ActivityFeedItem[]
   getMcpHandoff(idempotencyKey: string): McpHandoffRecord | null
   saveMcpHandoff(input: Omit<McpHandoffRecord, 'createdAt'>): McpHandoffRecord
+  getRunOutput(runId: string): RunOutputRecord | null
+  upsertRunOutput(input: {
+    runId: string
+    finalText: string
+    outputTruncated: boolean
+    inputSummaryJson?: string
+  }): RunOutputRecord
+  listRunHandoffs(runId: string): McpHandoffRecord[]
 }
 
 type ProjectStateRow = {
@@ -266,6 +284,16 @@ type McpHandoffRow = {
   payload_hash: string
   summary: string
   created_at: string
+  details_json: string | null
+}
+
+type RunOutputRow = {
+  run_id: string
+  final_text: string
+  output_truncated: number
+  input_summary_json: string
+  created_at: string
+  updated_at: string
 }
 
 function rowToProjectState(row: ProjectStateRow): ProjectControlStateRecord {
@@ -338,6 +366,21 @@ function rowToActivity(row: ActivityRow): ActivityFeedItem {
     runId: row.run_id,
     bindingId: row.binding_id,
     summary: row.summary,
+  }
+}
+
+function rowToMcpHandoff(row: McpHandoffRow): McpHandoffRecord {
+  return {
+    idempotencyKey: row.idempotency_key,
+    runId: row.run_id,
+    assignmentId: row.assignment_id,
+    bindingId: row.binding_id,
+    leaseFencingToken: row.lease_fencing_token,
+    status: row.status,
+    payloadHash: row.payload_hash,
+    summary: row.summary,
+    createdAt: row.created_at,
+    detailsJson: row.details_json ?? null,
   }
 }
 
@@ -812,8 +855,16 @@ export function createRunControlStore(options: RunControlStoreOptions): RunContr
     })
   }
 
-  function listActivityEvents(limit = 50): ActivityFeedItem[] {
+  function listActivityEvents(limit = 50, runId?: string): ActivityFeedItem[] {
     const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)))
+    if (runId) {
+      const rows = db
+        .prepare(
+          'SELECT * FROM activity_events WHERE run_id = ? ORDER BY timestamp DESC, sequence DESC LIMIT ?',
+        )
+        .all(runId, safeLimit) as ActivityRow[]
+      return rows.reverse().map(rowToActivity)
+    }
     const rows = db
       .prepare(
         'SELECT * FROM activity_events ORDER BY timestamp DESC, sequence DESC LIMIT ?',
@@ -827,17 +878,7 @@ export function createRunControlStore(options: RunControlStoreOptions): RunContr
       .prepare('SELECT * FROM mcp_handoffs WHERE idempotency_key = ?')
       .get(idempotencyKey) as McpHandoffRow | undefined
     if (!row) return null
-    return {
-      idempotencyKey: row.idempotency_key,
-      runId: row.run_id,
-      assignmentId: row.assignment_id,
-      bindingId: row.binding_id,
-      leaseFencingToken: row.lease_fencing_token,
-      status: row.status,
-      payloadHash: row.payload_hash,
-      summary: row.summary,
-      createdAt: row.created_at,
-    }
+    return rowToMcpHandoff(row)
   }
 
   function saveMcpHandoff(input: Omit<McpHandoffRecord, 'createdAt'>): McpHandoffRecord {
@@ -845,8 +886,8 @@ export function createRunControlStore(options: RunControlStoreOptions): RunContr
     db.prepare(
       `INSERT INTO mcp_handoffs (
         idempotency_key, run_id, assignment_id, binding_id, lease_fencing_token,
-        status, payload_hash, summary, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        status, payload_hash, summary, created_at, details_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       input.idempotencyKey,
       input.runId,
@@ -857,8 +898,66 @@ export function createRunControlStore(options: RunControlStoreOptions): RunContr
       input.payloadHash,
       input.summary,
       createdAt,
+      input.detailsJson ?? null,
     )
     return { ...input, createdAt }
+  }
+
+  function getRunOutput(runId: string): RunOutputRecord | null {
+    const row = db
+      .prepare('SELECT * FROM run_outputs WHERE run_id = ?')
+      .get(runId) as RunOutputRow | undefined
+    if (!row) return null
+    return {
+      runId: row.run_id,
+      finalText: row.final_text,
+      outputTruncated: row.output_truncated === 1,
+      inputSummaryJson: row.input_summary_json,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }
+  }
+
+  function upsertRunOutput(input: {
+    runId: string
+    finalText: string
+    outputTruncated: boolean
+    inputSummaryJson?: string
+  }): RunOutputRecord {
+    const nowIso = new Date(clock()).toISOString()
+    const hasExplicitSummary = input.inputSummaryJson !== undefined
+    const summaryForInsert = input.inputSummaryJson ?? '{}'
+    db.prepare(
+      `INSERT INTO run_outputs (
+        run_id, final_text, output_truncated, input_summary_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id) DO UPDATE SET
+        final_text = excluded.final_text,
+        output_truncated = excluded.output_truncated,
+        input_summary_json = CASE
+          WHEN ? = 0 THEN run_outputs.input_summary_json
+          WHEN excluded.input_summary_json = '{}' AND run_outputs.input_summary_json NOT IN ('', '{}')
+            THEN run_outputs.input_summary_json
+          ELSE excluded.input_summary_json
+        END,
+        updated_at = excluded.updated_at`,
+    ).run(
+      input.runId,
+      input.finalText,
+      input.outputTruncated ? 1 : 0,
+      summaryForInsert,
+      nowIso,
+      nowIso,
+      hasExplicitSummary ? 1 : 0,
+    )
+    return getRunOutput(input.runId)!
+  }
+
+  function listRunHandoffs(runId: string): McpHandoffRecord[] {
+    const rows = db
+      .prepare('SELECT * FROM mcp_handoffs WHERE run_id = ? ORDER BY created_at ASC')
+      .all(runId) as McpHandoffRow[]
+    return rows.map(rowToMcpHandoff)
   }
 
   return {
@@ -882,5 +981,8 @@ export function createRunControlStore(options: RunControlStoreOptions): RunContr
     listActivityEvents,
     getMcpHandoff,
     saveMcpHandoff,
+    getRunOutput,
+    upsertRunOutput,
+    listRunHandoffs,
   }
 }

@@ -1,15 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeft, FlaskConical, Radio, RotateCcw } from 'lucide-react'
 import type {
   CommandReceipt,
   RunControlSnapshot,
+  RunDetail,
 } from '../../contracts/run-control-v2.ts'
 import { Pixel } from '../office/presentation.tsx'
-import { runsClient, RunsError, type Submission } from './client.ts'
+import { runsClient, RunsError, allowed, type Intent, type Submission } from './client.ts'
 import { scenarios, simulate } from './fixtures.ts'
-import { isRunControlSnapshot } from './validation.ts'
+import { canRunControl, isRunControlSnapshot, isTerminalRun } from './validation.ts'
 import { Dashboard } from './Dashboard.tsx'
-import type { BindingOption } from './Controls.tsx'
+import { RunDetailDrawer } from './RunDetail.tsx'
+import { Controls, type BindingOption } from './Controls.tsx'
 
 type Scenario = keyof typeof scenarios
 export function Runs({
@@ -94,13 +96,44 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
   const [api] = useState(() => runsClient())
   const current = useRef<AbortController | null>(null)
   const denied = useRef(false)
+  const [intent, setIntent] = useState<Intent | null>(null)
+  // Run detail drawer state
+  const [detailRunId, setDetailRunId] = useState<string | null>(null)
+  const [detail, setDetail] = useState<RunDetail | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailError, setDetailError] = useState<string | null>(null)
+  const detailAbort = useRef<AbortController | null>(null)
+  const detailRef = useRef<RunDetail | null>(null)
+  const detailRunIdRef = useRef<string | null>(null)
+  detailRunIdRef.current = detailRunId
+
+  const updateDetail = useCallback((next: RunDetail | null) => {
+    detailRef.current = next
+    setDetail(next)
+  }, [])
+
+  // Clear disallowed control intents if snapshot state changes underneath.
+  const activeIntent = data && intent && allowed(data, intent) ? intent : null
+  useEffect(() => {
+    if (intent && (!data || !allowed(data, intent))) {
+      setIntent(null)
+    }
+  }, [data, intent])
+
+  // Abort any in-flight run detail fetch on unmount.
+  useEffect(() => {
+    return () => {
+      detailAbort.current?.abort()
+      detailAbort.current = null
+    }
+  }, [])
 
   // A command supersedes an older GET. Only the current request can publish a
   // snapshot, and no write is automatically retried after a lost response.
   async function refresh(
     operation?: (signal: AbortSignal) => Promise<CommandReceipt | void>,
-  ) {
-    if (!operation && current.current) return
+  ): Promise<{ ok: boolean; snapshot?: RunControlSnapshot }> {
+    if (!operation && current.current) return { ok: false }
     current.current?.abort()
     const active = new AbortController()
     current.current = active
@@ -111,9 +144,9 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
     }
     try {
       const result = await operation?.(signal)
-      if (signal.aborted) return
+      if (signal.aborted) return { ok: false }
       const next = await api.load(signal)
-      if (signal.aborted) return
+      if (signal.aborted) return { ok: false }
       set(next)
       denied.current = false
       fail(null)
@@ -162,14 +195,16 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
           // Best-effort enrichment only; never fail Runs if registry is unavailable.
         }
       }
+      if (signal.aborted) return { ok: false }
       // A later poll may confirm a previously pending command or revoke access.
       ack(
         result && next.projects.some((p) => p.projectId === result.projectId)
           ? result
           : null,
       )
+      return { ok: true, snapshot: next }
     } catch (e) {
-      if (signal.aborted) return
+      if (signal.aborted) return { ok: false }
       const problem = e instanceof RunsError ? e : new RunsError(503)
       denied.current = problem.status === 401 || problem.status === 403
       if (denied.current || (!operation && !data)) {
@@ -177,6 +212,7 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
       }
       ack(null)
       fail(problem)
+      return { ok: false }
     } finally {
       if (!signal.aborted) {
         current.current = null
@@ -184,10 +220,60 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
       }
     }
   }
+
+  const fetchRunDetail = useCallback(
+    (runId: string, { silent }: { silent: boolean }) => {
+      detailAbort.current?.abort()
+      const ac = new AbortController()
+      detailAbort.current = ac
+      if (!silent) {
+        updateDetail(null)
+        setDetailError(null)
+        setDetailLoading(true)
+      }
+      api.loadRunDetail(runId, ac.signal).then(
+        (d) => {
+          if (ac.signal.aborted) return
+          updateDetail(d)
+          setDetailError(null)
+          setDetailLoading(false)
+        },
+        (err) => {
+          if (ac.signal.aborted) return
+          if (!silent || (err instanceof RunsError && err.status === 404)) {
+            setDetailError(
+              err instanceof RunsError ? err.message : 'Failed to load run detail.',
+            )
+          }
+          setDetailLoading(false)
+        },
+      )
+    },
+    [api, updateDetail],
+  )
+
+  const fetchRunDetailRef = useRef(fetchRunDetail)
+  fetchRunDetailRef.current = fetchRunDetail
+
   useEffect(() => {
     if (!live) return
     const poll = () => {
-      if (!document.hidden && !denied.current) void refresh()
+      if (document.hidden || denied.current) return
+      void refresh().then((res) => {
+        if (!res.ok || !res.snapshot) return
+        const openId = detailRunIdRef.current
+        if (!openId) return
+        const prevDetail = detailRef.current
+        // Once terminal state for this open run has been loaded, stop polling it.
+        if (prevDetail?.run.runId === openId && isTerminalRun(prevDetail.run.state)) {
+          return
+        }
+        // If still active or newly transitioned to terminal, perform one silent
+        // background fetch so finalText and terminal events are loaded cleanly.
+        if (res.snapshot.runs.some((r) => r.runId === openId)) {
+          fetchRunDetailRef.current(openId, { silent: true })
+        }
+      })
     }
     poll()
     const timer = setInterval(poll, 10_000)
@@ -195,6 +281,8 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
     return () => {
       current.current?.abort()
       current.current = null
+      detailAbort.current?.abort()
+      detailAbort.current = null
       clearInterval(timer)
       document.removeEventListener('visibilitychange', poll)
     }
@@ -220,6 +308,54 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
     fail(null)
     return true
   }
+
+  const openRunDetail = useCallback(
+    (runId: string) => {
+      setDetailRunId(runId)
+      if (!live) {
+        detailAbort.current?.abort()
+        detailAbort.current = null
+        setDetailError(null)
+        setDetailLoading(false)
+        const run = data?.runs.find((r) => r.runId === runId) ?? null
+        updateDetail(
+          run
+            ? {
+                run,
+                finalText: null,
+                outputTruncated: false,
+                inputSummary: {},
+                activityEvents: [],
+                handoffs: [],
+              }
+            : null,
+        )
+        return
+      }
+      const sameOpen = detailRef.current?.run.runId === runId
+      if (sameOpen && isTerminalRun(detailRef.current!.run.state)) {
+        return
+      }
+      fetchRunDetail(runId, { silent: sameOpen })
+    },
+    [live, data, fetchRunDetail, updateDetail],
+  )
+
+  const closeDetail = useCallback(() => {
+    detailAbort.current?.abort()
+    detailAbort.current = null
+    setDetailRunId(null)
+    updateDetail(null)
+    setDetailError(null)
+    setDetailLoading(false)
+  }, [updateDetail])
+
+  // Derive run capabilities from the live snapshot (snapshot is authoritative).
+  const detailRunInSnapshot = detailRunId ? data?.runs.find((r) => r.runId === detailRunId) ?? null : null
+  const detailProject = detailRunInSnapshot ? data?.projects.find((p) => p.projectId === detailRunInSnapshot.projectId) ?? null : null
+  const canDetailCancel = !!(detailRunInSnapshot && detailProject && data && canRunControl(detailProject, data.capabilities, detailRunInSnapshot, 'cancel'))
+  const canDetailReconcile = !!(detailRunInSnapshot && detailProject && data && canRunControl(detailProject, data.capabilities, detailRunInSnapshot, 'reconcile'))
+
   return (
     <>
       <div className="rc-title rc-line">
@@ -312,8 +448,58 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
             send={send}
             busy={busy}
             bindingOptions={bindingOptions}
+            onOpenRunDetail={openRunDetail}
+            onOpenControl={setIntent}
           />
         </div>
+      )}
+      {activeIntent && data && (
+        <Controls
+          data={data}
+          intent={activeIntent}
+          close={() => setIntent(null)}
+          busy={busy}
+          bindingOptions={bindingOptions}
+          send={(req) => {
+            if (send(req)) setIntent(null)
+          }}
+        />
+      )}
+      {detailRunId && (
+        <RunDetailDrawer
+          detail={detail}
+          loading={detailLoading}
+          error={detailError}
+          onClose={closeDetail}
+          canCancel={canDetailCancel}
+          canReconcile={canDetailReconcile}
+          onCancel={
+            canDetailCancel && detailRunInSnapshot && detailProject
+              ? () => {
+                  closeDetail()
+                  setIntent({
+                    kind: 'run',
+                    projectId: detailRunInSnapshot.projectId,
+                    runId: detailRunInSnapshot.runId,
+                    command: 'cancel',
+                  })
+                }
+              : undefined
+          }
+          onReconcile={
+            canDetailReconcile && detailRunInSnapshot && detailProject
+              ? () => {
+                  closeDetail()
+                  setIntent({
+                    kind: 'run',
+                    projectId: detailRunInSnapshot.projectId,
+                    runId: detailRunInSnapshot.runId,
+                    command: 'reconcile',
+                  })
+                }
+              : undefined
+          }
+        />
       )}
     </>
   )

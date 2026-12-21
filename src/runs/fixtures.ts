@@ -123,6 +123,7 @@ export function simulate(
       damSessionId: null,
       taskLabel: body.taskLabel,
       room: body.room ?? null,
+      isReviewTask: Boolean(body.isReviewTask),
       state: queued ? 'queued' : 'running',
       blocker: queued ? summary : null,
       leaseFencingToken: queued ? null : sequence,

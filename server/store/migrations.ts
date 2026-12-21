@@ -698,6 +698,22 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 9,
+    name: '009_run_details',
+    sql: `
+      CREATE TABLE IF NOT EXISTS run_outputs (
+        run_id TEXT PRIMARY KEY,
+        final_text TEXT NOT NULL,
+        output_truncated INTEGER NOT NULL DEFAULT 0,
+        input_summary_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      ALTER TABLE mcp_handoffs ADD COLUMN details_json TEXT;
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync, clock: () => number = Date.now): void {

@@ -10,14 +10,17 @@ import {
 } from '../contracts/run-control-fixtures.ts'
 import {
   isRunControlSnapshot,
+  isRunDetail,
+  isTerminalRun,
   isCommandReceipt,
   canProjectControl,
   canRunControl,
   requiresConfirmation,
   orderedActivity,
   budgetReached,
+  formatRunDuration,
 } from '../src/runs/validation.ts'
-import { runsClient, validSubmission } from '../src/runs/client.ts'
+import { runsClient, RunsError, validSubmission } from '../src/runs/client.ts'
 import { simulate } from '../src/runs/fixtures.ts'
 
 const at = '2026-12-19T12:01:00Z'
@@ -372,4 +375,177 @@ test('unlimited zero caps allow dispatch even after nonzero token usage', () => 
   }
   assert.equal(budgetReached(s.projects[0].budget), false)
   assert.equal(validSubmission(s, dispatch('agent-atlas-ada')), true)
+})
+
+test('isTerminalRun classifies terminal vs non-terminal run states', () => {
+  for (const state of ['completed', 'failed', 'cancelled']) {
+    assert.equal(isTerminalRun(state), true, state)
+  }
+  for (const state of [
+    'queued',
+    'running',
+    'waiting',
+    'blocked',
+    'paused',
+    'cancel_requested',
+    'reconciling',
+    'stalled',
+    'unknown',
+  ]) {
+    assert.equal(isTerminalRun(state), false, state)
+  }
+})
+
+test('formatRunDuration stops ticking for terminal runs without terminalConfirmedAt and guards NaN', () => {
+  const start = '2026-12-19T12:00:00Z'
+  const end = '2026-12-19T12:02:05Z'
+  const nowMs = Date.parse('2026-12-19T12:05:00Z')
+  // Active run falls back to nowMs
+  assert.equal(formatRunDuration(start, null, false, '—', nowMs), '5m 0s')
+  // Terminal run with confirmed timestamp uses it
+  assert.equal(formatRunDuration(start, end, true, '—', nowMs), '2m 5s')
+  // Terminal run without terminalConfirmedAt returns fallback instead of ticking
+  assert.equal(formatRunDuration(start, null, true, '—', nowMs), '—')
+  assert.equal(formatRunDuration(start, null, true, '', nowMs), '')
+  // Invalid timestamps return fallback instead of NaNh NaNm
+  assert.equal(formatRunDuration('not-a-date', null, false, '—', nowMs), '—')
+  assert.equal(formatRunDuration(start, 'bad-end', true, '—', nowMs), '—')
+})
+
+test('isRunDetail validates valid payloads (including empty finalText and handoffs) and rejects malformed ones', () => {
+  const snap = runControlFixture()
+  const baseDetail = {
+    run: snap.runs[0],
+    finalText: 'Line 1\nLine 2',
+    outputTruncated: false,
+    inputSummary: { promptBytes: 120 },
+    activityEvents: [snap.activity[0]],
+    handoffs: [
+      {
+        idempotencyKey: 'h-1',
+        status: 'progress',
+        summary: 'Working on task',
+        createdAt: '2026-12-19T12:00:30Z',
+        details: { artifacts: ['a.ts'] },
+      },
+      {
+        idempotencyKey: 'h-2',
+        status: 'completed',
+        summary: 'Finished task',
+        createdAt: '2026-12-19T12:01:00Z',
+        details: null,
+      },
+    ],
+  }
+  assert.equal(isRunDetail(baseDetail), true)
+  assert.equal(isRunDetail({ ...baseDetail, finalText: null }), true)
+  assert.equal(isRunDetail({ ...baseDetail, finalText: '' }), true)
+  // Extra future fields allowed by lenient has()
+  assert.equal(isRunDetail({ ...baseDetail, extraServerField: 'ok' }), true)
+
+  for (const invalid of [
+    null,
+    [],
+    { ...baseDetail, finalText: 123 },
+    { ...baseDetail, outputTruncated: 'no' },
+    { ...baseDetail, inputSummary: null },
+    { ...baseDetail, inputSummary: [] },
+    { ...baseDetail, activityEvents: [{ ...snap.activity[0], kind: 'bad' }] },
+    {
+      ...baseDetail,
+      handoffs: [{ ...baseDetail.handoffs[0], createdAt: 'invalid-date' }],
+    },
+    {
+      ...baseDetail,
+      handoffs: [{ ...baseDetail.handoffs[0], details: ['array'] }],
+    },
+    { ...baseDetail, run: { ...snap.runs[0], state: 'bogus' } },
+  ]) {
+    assert.equal(isRunDetail(invalid), false)
+  }
+})
+
+test('loadRunDetail handles 200, malformed 200, and 404 errors cleanly', async () => {
+  const snap = runControlFixture()
+  const validDetail = {
+    run: snap.runs[0],
+    finalText: 'Done',
+    outputTruncated: false,
+    inputSummary: {},
+    activityEvents: [],
+    handoffs: [],
+  }
+  const seen = []
+  const okClient = runsClient(async (url, init) => {
+    seen.push({ url, init })
+    return Response.json(validDetail, { status: 200 })
+  })
+  const loaded = await okClient.loadRunDetail(
+    'run/special',
+    new AbortController().signal,
+  )
+  assert.deepEqual(loaded, validDetail)
+  assert.equal(seen[0].url, '/api/v1/runs/run%2Fspecial')
+  assert.equal(seen[0].init.cache, 'no-store')
+
+  const badShapeClient = runsClient(async () =>
+    Response.json({ bad: true }, { status: 200 }),
+  )
+  await assert.rejects(
+    badShapeClient.loadRunDetail('run-1', new AbortController().signal),
+    (err) => err instanceof RunsError && err.status === 200,
+  )
+
+  const notFoundClient = runsClient(async () =>
+    Response.json({ error: 'not_found' }, { status: 404 }),
+  )
+  await assert.rejects(
+    notFoundClient.loadRunDetail('missing', new AbortController().signal),
+    (err) =>
+      err instanceof RunsError &&
+      err.status === 404 &&
+      err.message === 'Run not found.',
+  )
+})
+
+test('simulate dispatch sets isReviewTask from request body rather than copying existing run', () => {
+  const s = runControlFixture()
+  const atlasRun = s.runs.find((r) => r.projectId === 'atlas')
+  atlasRun.isReviewTask = true
+  const res = simulate(
+    s,
+    {
+      kind: 'dispatch',
+      projectId: 'atlas',
+      body: {
+        bindingId: atlasRun.bindingId,
+        projectId: 'atlas',
+        taskLabel: 'Non-review task',
+        isReviewTask: false,
+        idempotencyKey: 'disp-review-flag',
+      },
+    },
+    at,
+  )
+  assert.ok(res)
+  assert.equal(res.snapshot.runs[0].isReviewTask, false)
+
+  atlasRun.isReviewTask = false
+  const resReview = simulate(
+    s,
+    {
+      kind: 'dispatch',
+      projectId: 'atlas',
+      body: {
+        bindingId: atlasRun.bindingId,
+        projectId: 'atlas',
+        taskLabel: 'Review task',
+        isReviewTask: true,
+        idempotencyKey: 'disp-review-flag-2',
+      },
+    },
+    at,
+  )
+  assert.ok(resReview)
+  assert.equal(resReview.snapshot.runs[0].isReviewTask, true)
 })

@@ -782,3 +782,158 @@ test('reservedReviewPercent reserves slot for review tasks on multi-slot profile
     h.close()
   }
 })
+
+test('getRunDetail redacts secrets while preserving newlines, preserves inputSummary on upsert, handles malformed JSON, and keeps newest 200 events', async () => {
+  const h = createHarness({
+    isOwnerAuthorizedForProject: (ownerId, projectId) =>
+      ownerId === 'local-owner' || projectId !== 'beacon',
+    providerOverrides: {
+      reconcile: async (input) => ({
+        found: true,
+        damSessionId: input.damSessionId ?? 'sess-detail-1',
+        state: 'completed',
+        summary: 'Reconciled with output',
+        finalText:
+          'Line 1: summary\n  Line 2: Bearer super-secret-jwt-token\nLine 3: ghp_1234567890abcdef1234\nLine 4: done',
+      }),
+    },
+  })
+  try {
+    const disp = h.supervisor.dispatch({
+      projectId: 'atlas',
+      bindingId: 'agent-atlas-ada',
+      taskLabel: 'Detail view test',
+      room: 'backend',
+      isReviewTask: true,
+      idempotencyKey: 'disp-detail-1',
+    })
+    const claim = await h.supervisor.claimAndExecuteNext('worker-detail')
+    assert.equal(claim.claimed, true)
+
+    // Pre-populate non-empty input_summary_json (e.g. from dispatch metadata)
+    h.runStore.upsertRunOutput({
+      runId: disp.runId,
+      finalText: 'initial',
+      outputTruncated: false,
+      inputSummaryJson: JSON.stringify({ promptBytes: 512, mode: 'review' }),
+    })
+
+    // Worker progress update with multiline secret should redact without collapsing newlines
+    // and must NOT overwrite existing input_summary_json with '{}'.
+    h.supervisor.recordWorkerProgress(disp.runId, claim.leaseFencingToken, {
+      state: 'running',
+      finalText:
+        'Step 1:\n  token=sk-secretvalue12345678\n  key=AIzaSyDummyKeyValue12345\nStep 2:\n  ok',
+    })
+
+    let detail = h.supervisor.getRunDetail(disp.runId)
+    assert.equal(detail.run.isReviewTask, true)
+    assert.deepEqual(detail.inputSummary, { promptBytes: 512, mode: 'review' })
+    assert.equal(detail.finalText?.includes('sk-secretvalue'), false)
+    assert.equal(detail.finalText?.includes('AIzaSyDummyKeyValue'), false)
+    assert.equal(
+      detail.finalText,
+      'Step 1:\n  token=[redacted]\n  key=[redacted]\nStep 2:\n  ok',
+    )
+
+    // Passing explicit '{}' to upsertRunOutput also must not clobber existing non-empty input_summary_json.
+    h.runStore.upsertRunOutput({
+      runId: disp.runId,
+      finalText: 'kept summary',
+      outputTruncated: false,
+      inputSummaryJson: '{}',
+    })
+    assert.deepEqual(h.supervisor.getRunDetail(disp.runId).inputSummary, {
+      promptBytes: 512,
+      mode: 'review',
+    })
+
+    // Submit MCP handoff and verify details_json is persisted & parsed.
+    h.mcp.submitHandoff(
+      {
+        runId: disp.runId,
+        assignmentId: claim.run.assignmentId,
+        bindingId: 'agent-atlas-ada',
+        leaseFencingToken: claim.leaseFencingToken,
+        status: 'progress',
+        verifiedProgress: 'Verified intermediate step',
+        artifacts: ['server/runs/supervisor.ts'],
+        rejectedPaths: ['legacy-path'],
+        openQuestions: ['none'],
+        nextCheck: 'final reconcile',
+        idempotencyKey: 'mcp-detail-1',
+      },
+      'agent-atlas-ada',
+    )
+
+    // Reconcile to terminal state with multiline finalText containing Bearer + ghp_ secrets.
+    await h.supervisor.executeRunCommand(disp.runId, {
+      command: 'reconcile',
+      reason: 'Fetch final output',
+      idempotencyKey: 'recon-detail-1',
+    })
+
+    detail = h.supervisor.getRunDetail(disp.runId)
+    assert.equal(detail.run.state, 'completed')
+    assert.deepEqual(detail.inputSummary, { promptBytes: 512, mode: 'review' })
+    assert.equal(
+      detail.finalText,
+      'Line 1: summary\n  Line 2: [redacted]\nLine 3: [redacted]\nLine 4: done',
+    )
+    assert.equal(detail.handoffs.length, 1)
+    assert.deepEqual(detail.handoffs[0].details, {
+      artifacts: ['server/runs/supervisor.ts'],
+      rejectedPaths: ['legacy-path'],
+      openQuestions: ['none'],
+      nextCheck: 'final reconcile',
+    })
+
+    // Malformed JSON resilience + read-time secret redaction for legacy rows.
+    h.registryStore.db
+      .prepare('UPDATE mcp_handoffs SET details_json = ? WHERE idempotency_key = ?')
+      .run('{broken-json', 'mcp-detail-1')
+    h.registryStore.db
+      .prepare('UPDATE run_outputs SET input_summary_json = ?, final_text = ? WHERE run_id = ?')
+      .run('{broken-summary', 'legacy\nsk-legacysecret123456', disp.runId)
+
+    const resilient = h.supervisor.getRunDetail(disp.runId)
+    assert.equal(resilient.handoffs[0].details, null)
+    assert.deepEqual(resilient.inputSummary, {})
+    assert.equal(resilient.finalText, 'legacy\n[redacted]')
+
+    // Activity events: when >200 events exist, listActivityEvents(200, runId) returns the NEWEST 200 in ascending order.
+    for (let i = 0; i < 205; i += 1) {
+      h.advance(1000)
+      h.runStore.appendActivityEvent({
+        projectId: 'atlas',
+        kind: 'mcp_handoff',
+        actor: 'agent_mcp',
+        runId: disp.runId,
+        bindingId: 'agent-atlas-ada',
+        summary: `Event #${i}`,
+      })
+    }
+    const detailAfterMany = h.supervisor.getRunDetail(disp.runId)
+    assert.equal(detailAfterMany.activityEvents.length, 200)
+    assert.equal(detailAfterMany.activityEvents[0].summary, 'Event #5')
+    assert.equal(detailAfterMany.activityEvents[199].summary, 'Event #204')
+
+    // Missing run -> 404; unauthorized project -> 403.
+    assert.throws(
+      () => h.supervisor.getRunDetail('nonexistent-run'),
+      (err) => err.statusCode === 404,
+    )
+    const beaconDisp = h.supervisor.dispatch({
+      projectId: 'beacon',
+      bindingId: 'agent-beacon-ada',
+      taskLabel: 'Beacon run',
+      idempotencyKey: 'disp-beacon-detail',
+    })
+    assert.throws(
+      () => h.supervisor.getRunDetail(beaconDisp.runId, 'other-owner'),
+      (err) => err instanceof RunControlForbiddenError && err.statusCode === 403,
+    )
+  } finally {
+    h.close()
+  }
+})

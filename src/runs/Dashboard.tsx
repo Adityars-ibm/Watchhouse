@@ -18,6 +18,8 @@ import type {
 import {
   budgetReached,
   canProjectControl,
+  formatRunDuration,
+  isTerminalRun,
   canRunControl,
   orderedActivity,
 } from './validation.ts'
@@ -30,7 +32,24 @@ const money = new Intl.NumberFormat('en-US', {
   maximumFractionDigits: 6,
 })
 const tokens = new Intl.NumberFormat('en-US')
-const time = (v: string) => v.slice(11, 19) + ' UTC'
+
+function humanTime(iso: string): string {
+  return iso.slice(11, 19) + ' UTC'
+}
+
+function humanDate(iso: string): string {
+  try {
+    return new Date(iso).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+  } catch {
+    return iso.slice(0, 16).replace('T', ' ')
+  }
+}
+
 function Meter({
   name,
   used,
@@ -187,16 +206,47 @@ function Run({
   p,
   data,
   open,
-}: { row: SupervisedRunView; p: ProjectControlStatus } & Actions) {
+  onOpenDetail,
+}: {
+  row: SupervisedRunView
+  p: ProjectControlStatus
+  onOpenDetail: (runId: string) => void
+} & Actions) {
   const profile = data.profiles.find((x) => x.profileId === row.profileId)
   const note =
     statusNotes[row.state] ??
     (row.requiresReconciliation ? 'Reconciliation required.' : null)
+  // For active runs fall back to Date.now() so the displayed duration is live;
+  // terminal runs without terminalConfirmedAt render empty instead of ticking.
+  const terminal = isTerminalRun(row.state)
+  const dur = formatRunDuration(
+    row.startedAt,
+    terminal ? row.terminalConfirmedAt : null,
+    terminal,
+    '',
+  )
   return (
-    <article className="rc-run" id={'rc-run-' + row.runId} tabIndex={-1}>
+    <article
+      className="rc-run"
+      id={'rc-run-' + row.runId}
+      tabIndex={0}
+      role="button"
+      aria-label={`Open run detail: ${row.taskLabel}`}
+      onClick={() => onOpenDetail(row.runId)}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onOpenDetail(row.runId)
+        }
+      }}
+    >
       <div className="rc-work">
         <div className="rc-task">
           <Badge state={row.state} />
+          {row.isReviewTask && (
+            <span className="rc-badge rc-review-badge">Review</span>
+          )}
           <h3>{row.taskLabel}</h3>
         </div>
         <p>
@@ -206,6 +256,8 @@ function Run({
         <small>
           Pinned r{row.pinnedRevision} · Fence {row.leaseFencingToken ?? '—'} ·{' '}
           {row.runId}
+          {dur && ` · ${dur}`}
+          {row.startedAt && ` · Started ${humanDate(row.startedAt)}`}
         </small>
         {note && !row.blocker && <p className="rc-note">{note}</p>}
         {row.blocker && <p className="rc-blocker">{row.blocker}</p>}
@@ -215,7 +267,7 @@ function Run({
         <p>
           <span>Handoff</span> {row.handoffSummary ?? 'None reported'}
         </p>
-        <details>
+        <details onClick={(e) => e.stopPropagation()}>
           <summary>Assignment details</summary>
           <small>Binding · {row.bindingId}</small>
           <small>Assignment · {row.assignmentId}</small>
@@ -229,7 +281,10 @@ function Run({
           )}
         </details>
       </div>
-      <div className="rc-run-side">
+      <div
+        className="rc-run-side"
+        onClick={(e) => e.stopPropagation()}
+      >
         <Budget usage={row.usage} />
         {(['cancel', 'reconcile'] as const)
           .filter((cmd) => canRunControl(p, data.capabilities, row, cmd))
@@ -318,7 +373,7 @@ function Feed({ data }: { data: RunControlSnapshot }) {
                 {project?.projectName} #{e.sequence}
               </b>
               <time title={e.timestamp} dateTime={e.timestamp}>
-                {time(e.timestamp)}
+                {humanTime(e.timestamp)}
               </time>
             </div>
             <small>
@@ -353,14 +408,20 @@ export function Dashboard({
   send,
   busy,
   bindingOptions = [],
+  onOpenRunDetail,
+  onOpenControl,
 }: {
   data: RunControlSnapshot
   send: (req: Submission) => boolean
   busy: boolean
   bindingOptions?: BindingOption[]
+  onOpenRunDetail: (runId: string) => void
+  onOpenControl?: (intent: Intent) => void
 }) {
-  const [intent, open] = useState<Intent | null>(null)
-  const close = () => open(null)
+  const [localIntent, setLocalIntent] = useState<Intent | null>(null)
+  const open = onOpenControl ?? setLocalIntent
+  const intent = onOpenControl ? null : localIntent
+  const close = () => setLocalIntent(null)
   if (intent && !allowed(data, intent)) close()
   const observer =
     !data.capabilities.runControl ||
@@ -390,6 +451,7 @@ export function Dashboard({
                 key={row.runId}
                 p={data.projects.find((p) => p.projectId === row.projectId)!}
                 {...{ row, data, open }}
+                onOpenDetail={onOpenRunDetail}
               />
             ))}
             {!data.runs.length && <p className="empty">No runs reported.</p>}

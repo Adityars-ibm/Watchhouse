@@ -153,6 +153,12 @@ export function createMcpHandoffService(options: McpHandoffServiceOptions): McpH
         summary: sanitizeSummary(`MCP ${payload.status} handoff: ${sanitizedSummary}`, 240),
       })
 
+      const detailsObj = {
+        artifacts: payload.artifacts,
+        rejectedPaths: payload.rejectedPaths,
+        openQuestions: payload.openQuestions,
+        nextCheck: payload.nextCheck,
+      }
       runStore.saveMcpHandoff({
         idempotencyKey: payload.idempotencyKey,
         runId: run.runId,
@@ -162,6 +168,7 @@ export function createMcpHandoffService(options: McpHandoffServiceOptions): McpH
         status: payload.status,
         payloadHash,
         summary: event.summary,
+        detailsJson: JSON.stringify(detailsObj),
       })
 
       return {
