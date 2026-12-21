@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { RuntimeState } from '../../contracts/onboarding-v1.ts'
 import type {
   RegistryRole,
   RegistryPlanRequest,
@@ -20,14 +21,17 @@ export function StarterTeam({
   project,
   agents,
   draft,
+  runtime,
   stage,
 }: {
   project: ProjectConfig
   agents: DiscoveredDamAgent[]
   draft: RegistryPlanRequest
+  runtime?: RuntimeState
   stage: (next: RegistryPlanRequest) => void
 }) {
   const [error, setError] = useState('')
+  const isBob = runtime?.provider === 'bob'
   const isUnavailable = (a: DiscoveredDamAgent) => {
     const state = a.state?.toLowerCase()
     return state === 'hibernated' || state === 'stopped'
@@ -49,7 +53,25 @@ export function StarterTeam({
         ),
     )
     .sort((a, b) => stateRank(a) - stateRank(b))
-  if (available.length < 2 || project.autonomyLevel !== 0) return null
+  if (project.autonomyLevel !== 0) {
+    return (
+      <p className="intake-note">
+        Quick team setup is only available while the project is in Observe mode
+        (autonomy level 0). Use the controls below to add or edit team members.
+      </p>
+    )
+  }
+  if (available.length < 2) {
+    return (
+      <p className="intake-note">
+        Quick team setup needs at least 2 available unassigned agents (currently{' '}
+        {available.length} available).{' '}
+        {isBob
+          ? 'Verify your local Bob Shell agents or assign profiles individually below.'
+          : 'Connect DAM, switch to Bob Shell, or assign profiles individually below.'}
+      </p>
+    )
+  }
   return (
     <details className="workflow">
       <summary>Set up a team from discovered agents</summary>
@@ -108,10 +130,14 @@ export function StarterTeam({
               retirementReason: null,
               isolation: {
                 boundaryId: id,
-                workspaceType: 'container',
+                workspaceType: isBob ? 'sandbox' : 'container',
                 credentialBoundary: 'isolated',
                 verified: true,
-                proof: String(f.get('proof')).trim() + ' · ' + id,
+                proof:
+                  (String(f.get('proof') ?? '').trim() ||
+                    (isBob ? 'Bob Shell local runtime' : '')) +
+                  ' · ' +
+                  id,
               },
             })
           }
@@ -196,23 +222,42 @@ export function StarterTeam({
             />
           </label>
         </div>
-        <label>
-          Isolation evidence reference
-          <input
-            required
-            name="proof"
-            pattern=".*\S.*"
-            maxLength={140}
-            placeholder="Reference only, no credentials"
-          />
-        </label>
-        <label>
-          <span>
-            <input type="checkbox" required style={{ width: 'auto' }} /> I
-            verified separate DAM containers and project-isolated credentials
-            for these agents.
-          </span>
-        </label>
+        {isBob ? (
+          <>
+            <p className="intake-note">
+              Using local Bob Shell runtime on this machine. DAM container
+              isolation attestation is not required.
+            </p>
+            <label>
+              Local runtime note (optional)
+              <input
+                name="proof"
+                maxLength={140}
+                placeholder="Optional note, no credentials"
+              />
+            </label>
+          </>
+        ) : (
+          <>
+            <label>
+              Isolation evidence reference
+              <input
+                required
+                name="proof"
+                pattern=".*\S.*"
+                maxLength={140}
+                placeholder="Reference only, no credentials"
+              />
+            </label>
+            <label>
+              <span>
+                <input type="checkbox" required style={{ width: 'auto' }} /> I
+                verified separate DAM containers and project-isolated
+                credentials for these agents.
+              </span>
+            </label>
+          </>
+        )}
         {error && <p role="alert">{error}</p>}
         <button className="btn">Stage team</button>
       </form>

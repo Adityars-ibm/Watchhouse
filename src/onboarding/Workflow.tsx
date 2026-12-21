@@ -5,9 +5,86 @@ import type {
 } from '../../contracts/research-v1.ts'
 import type { DesignRoomView } from '../../contracts/rooms-v1.ts'
 import type { Home } from '../../contracts/onboarding-v1.ts'
-import { onboardingClient } from './client.ts'
+import { onboardingClient, SetupError } from './client.ts'
 import { createResearchClient } from '../research/client.ts'
+import { ApiError } from '../memory/shared.ts'
 import './workflow.css'
+
+class WorkflowError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+function isAuthError(error: unknown): boolean {
+  return (
+    (error instanceof WorkflowError && error.status === 401) ||
+    (error instanceof SetupError && error.status === 401) ||
+    (error instanceof ApiError && error.status === 401)
+  )
+}
+
+function InlineSessionForm({
+  onAuthenticated,
+  onError,
+}: {
+  onAuthenticated: () => void
+  onError: (msg: string) => void
+}) {
+  const [authBusy, setAuthBusy] = useState(false)
+  return (
+    <form
+      className="rc-login rc-panel"
+      autoComplete="off"
+      onSubmit={async (e) => {
+        e.preventDefault()
+        if (authBusy) return
+        const input = e.currentTarget.querySelector('input')
+        if (!input) return
+        const secret = input.value
+        input.value = ''
+        if (!secret) return
+        setAuthBusy(true)
+        onError('')
+        try {
+          const res = await fetch('/api/v1/auth/session', {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            redirect: 'error',
+            headers: { Authorization: 'Bearer ' + secret },
+          })
+          if (res.status === 200 || res.status === 204) {
+            onAuthenticated()
+          } else if (res.status === 401 || res.status === 403) {
+            onError('Invalid owner secret or request rejected. Try again.')
+          } else {
+            onError('Unable to start owner session.')
+          }
+        } catch {
+          onError('Unable to reach Watchhouse backend.')
+        } finally {
+          setAuthBusy(false)
+        }
+      }}
+    >
+      <label>
+        Owner secret
+        <input
+          type="password"
+          autoComplete="off"
+          required
+          disabled={authBusy}
+        />
+      </label>
+      <button className="btn primary" disabled={authBusy}>
+        Start owner session
+      </button>
+    </form>
+  )
+}
 
 async function team(body: Record<string, unknown>, signal: AbortSignal) {
   const response = await fetch('/api/v1/onboarding/team', {
@@ -19,7 +96,8 @@ async function team(body: Record<string, unknown>, signal: AbortSignal) {
   })
   const result = await response.json()
   if (!response.ok)
-    throw new Error(
+    throw new WorkflowError(
+      response.status,
       response.status === 401
         ? 'Sign in again.'
         : result.error || 'Unable to update team.',
@@ -41,6 +119,7 @@ export function NewPitch({
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [authRequired, setAuthRequired] = useState(false)
   return (
     <details className="workflow research-section">
       <summary>New research pitch</summary>
@@ -82,6 +161,7 @@ export function NewPitch({
             form.closest('details')?.removeAttribute('open')
             refresh()
           } catch (err) {
+            setAuthRequired(isAuthError(err))
             setError(message(err))
           } finally {
             setBusy(false)
@@ -148,6 +228,15 @@ export function NewPitch({
           Save pitch
         </button>
       </form>
+      {authRequired && (
+        <InlineSessionForm
+          onAuthenticated={() => {
+            setAuthRequired(false)
+            setError('')
+          }}
+          onError={setError}
+        />
+      )}
     </details>
   )
 }
@@ -165,9 +254,11 @@ export function PlanPitch({
   }>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [authRequired, setAuthRequired] = useState(false)
   async function plan() {
     setBusy(true)
     setError('')
+    setAuthRequired(false)
     try {
       const signal = AbortSignal.timeout(15000)
       if (!preview) {
@@ -192,6 +283,7 @@ export function PlanPitch({
         throw new Error('Missing room. Refresh and retry.')
       open(result.roomId)
     } catch (err) {
+      setAuthRequired(isAuthError(err))
       setError(message(err))
     } finally {
       setBusy(false)
@@ -217,6 +309,15 @@ export function PlanPitch({
         </>
       )}
       {error && <p role="alert">{error}</p>}
+      {authRequired && (
+        <InlineSessionForm
+          onAuthenticated={() => {
+            setAuthRequired(false)
+            setError('')
+          }}
+          onError={setError}
+        />
+      )}
       <div className="work-row">
         {(!m || !m.blockers.length) && (
           <button className="btn primary" disabled={busy} onClick={plan}>
@@ -264,10 +365,12 @@ export function TeamWork({ room }: { room: DesignRoomView }) {
   const [data, setData] = useState<Status>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [authRequired, setAuthRequired] = useState(false)
   const [controller] = useState(() => new AbortController())
   async function update(command?: Record<string, unknown>) {
     setBusy(true)
     setError('')
+    setAuthRequired(false)
     const signal = AbortSignal.any([
       controller.signal,
       AbortSignal.timeout(15000),
@@ -281,6 +384,7 @@ export function TeamWork({ room }: { room: DesignRoomView }) {
         throw new Error('Invalid team response.')
       setData(status)
     } catch (err) {
+      setAuthRequired(isAuthError(err))
       setError(message(err))
       if (!command) setData(undefined)
     } finally {
@@ -380,6 +484,16 @@ export function TeamWork({ room }: { room: DesignRoomView }) {
         for inspection. No code is executed or pushed.
       </p>
       {error && <p role="alert">{error}</p>}
+      {authRequired && (
+        <InlineSessionForm
+          onAuthenticated={() => {
+            setAuthRequired(false)
+            setError('')
+            void update()
+          }}
+          onError={setError}
+        />
+      )}
       {data && !data.team.length && (
         <p>
           Assign sandbox agents in Meet your team and check live run settings.

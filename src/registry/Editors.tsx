@@ -500,10 +500,10 @@ function BindingForm({
                 ? { reversibleOnly: false }
                 : {}),
             ...(restricted ? { restrictActionsTo: list(get('actions')) } : {}),
-            ...(get('maxSpendUsd')
+            ...(Number(get('maxSpendUsd')) > 0
               ? { maxSpendUsd: Number(get('maxSpendUsd')) }
               : {}),
-            ...(get('maxTokens')
+            ...(Number(get('maxTokens')) > 0
               ? { maxTokens: Number(get('maxTokens')) }
               : {}),
           },
@@ -678,7 +678,7 @@ function BindingForm({
           value={f?.restrictActionsTo?.join(', ')}
         />
       )}
-      <p>Leave caps blank to inherit project limits.</p>
+      <p>Leave caps blank (or 0) to inherit project limits.</p>
       <div className="rg-pair">
         <Field
           name="maxSpendUsd"

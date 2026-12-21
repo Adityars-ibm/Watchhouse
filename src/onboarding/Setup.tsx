@@ -403,6 +403,7 @@ export function Setup({
         ) : step === 'team' && home ? (
           <Team
             home={home}
+            runtime={data.runtime}
             denied={denied}
             close={close}
             registry={() => visit('registry')}
@@ -549,7 +550,7 @@ export function Setup({
                       <div className="intake-fact">
                         {attach
                           ? 'Keep existing team, brief and limits.'
-                          : 'Observe only · No agents assigned · $0 budget'}
+                          : 'Observe only · No agents assigned · No spend cap'}
                       </div>
                       <p>No runs or GitHub writes will start.</p>
                     </>

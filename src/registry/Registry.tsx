@@ -142,6 +142,7 @@ function Workspace({
   const [edit, open] = useState<Edit | null>(null)
   const [action, confirm] = useState<Action | null>(null)
   const [busy, working] = useState(live)
+  const [authRequired, setAuthRequired] = useState(false)
   const [error, fail] = useState('')
   const [message, tell] = useState('')
   const [requestKey, key] = useState('')
@@ -157,11 +158,14 @@ function Workspace({
     close()
     try {
       await job()
+      setAuthRequired(false)
     } catch (e) {
       if (controller.signal.aborted) return
       const problem = e instanceof RegistryError ? e : new RegistryError(503)
-      if (problem.status === 401 || problem.status === 403) set(null)
-      else
+      if (problem.status === 401 || problem.status === 403) {
+        set(null)
+        if (problem.status === 401) setAuthRequired(true)
+      } else
         set(
           (old) =>
             old && {
@@ -215,6 +219,45 @@ function Workspace({
         <p role="alert" className="notice">
           {error}
         </p>
+      )}
+      {live && authRequired && (
+        <form
+          className="rc-login rc-panel"
+          autoComplete="off"
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (busy) return
+            const input = e.currentTarget.querySelector('input')
+            if (!input) return
+            const secret = input.value
+            input.value = ''
+            if (!secret) return
+            void run(async () => {
+              const res = await fetch('/api/v1/auth/session', {
+                method: 'POST',
+                cache: 'no-store',
+                credentials: 'same-origin',
+                redirect: 'error',
+                headers: { Authorization: 'Bearer ' + secret },
+              })
+              if (!res.ok) throw new RegistryError(res.status)
+              await load()
+            })
+          }}
+        >
+          <label>
+            Owner secret
+            <input
+              type="password"
+              autoComplete="off"
+              required
+              disabled={busy}
+            />
+          </label>
+          <button className="btn primary" disabled={busy}>
+            Start owner session
+          </button>
+        </form>
       )}
       {busy && <p role="status">Checking registry…</p>}
       {message && (

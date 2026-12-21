@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Activity,
   Layers3,
@@ -422,7 +422,10 @@ export function Dashboard({
   const open = onOpenControl ?? setLocalIntent
   const intent = onOpenControl ? null : localIntent
   const close = () => setLocalIntent(null)
-  if (intent && !allowed(data, intent)) close()
+  const invalidIntent = Boolean(intent && !allowed(data, intent))
+  useEffect(() => {
+    if (invalidIntent) close()
+  }, [invalidIntent])
   const observer =
     !data.capabilities.runControl ||
     (!!data.projects.length && data.projects.every((p) => !p.autonomyLevel))
@@ -446,14 +449,20 @@ export function Dashboard({
               <ListChecks />
               Supervised runs <small>{data.runs.length}</small>
             </h2>
-            {data.runs.map((row) => (
-              <Run
-                key={row.runId}
-                p={data.projects.find((p) => p.projectId === row.projectId)!}
-                {...{ row, data, open }}
-                onOpenDetail={onOpenRunDetail}
-              />
-            ))}
+            {data.runs.map((row) => {
+              const project = data.projects.find(
+                (p) => p.projectId === row.projectId,
+              )
+              if (!project) return null
+              return (
+                <Run
+                  key={row.runId}
+                  p={project}
+                  {...{ row, data, open }}
+                  onOpenDetail={onOpenRunDetail}
+                />
+              )
+            })}
             {!data.runs.length && <p className="empty">No runs reported.</p>}
           </section>
         </div>
@@ -462,7 +471,7 @@ export function Dashboard({
           <Feed data={data} />
         </div>
       </div>
-      {intent && (
+      {intent && !invalidIntent && (
         <Controls
           data={data}
           intent={intent}

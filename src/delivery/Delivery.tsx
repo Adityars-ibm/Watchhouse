@@ -1757,11 +1757,11 @@ function DeliveryWorkspace({
                 type="password"
                 autoComplete="off"
                 required
-                disabled={busy}
+                disabled={anyBusy}
                 placeholder="Paste owner secret"
               />
             </label>
-            <button className="btn primary" disabled={busy}>
+            <button className="btn primary" disabled={anyBusy}>
               Start owner session
             </button>
           </div>
