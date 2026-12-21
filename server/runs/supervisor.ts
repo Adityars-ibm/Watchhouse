@@ -1779,6 +1779,20 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           reconcileResult.finalText ?? '',
         )
       }
+      if (
+        nextState === 'completed' &&
+        !TERMINAL_STATES.has(current.state) &&
+        reconcileResult.finalText?.trim()
+      ) {
+        options.onPrivateNote?.({
+          projectId: current.projectId,
+          bindingId: current.bindingId,
+          assignmentId: current.assignmentId,
+          runId: current.runId,
+          taskLabel: current.taskLabel,
+          finalText: reconcileResult.finalText,
+        })
+      }
       if (outbox && reconcileResult.found) {
         runStore.upsertOutbox({
           outboxId: outbox.outboxId,

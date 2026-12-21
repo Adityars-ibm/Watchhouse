@@ -8,6 +8,7 @@ import { createBobCliAdapter } from '../server/dam/bob-cli-adapter.ts'
 import {
   DEFAULT_BOB_AGENTS,
   createBobRunProvider,
+  defaultBobProcessStarter,
   formatBobAgentLabel,
   sweepStaleGoalWorkspaces,
 } from '../server/runs/bob-run-provider.ts'
@@ -123,6 +124,11 @@ test('BobRunProvider submit and reconcile transition running -> completed with p
     assert.equal(spawnCall.command, 'bob')
     assert.ok(spawnCall.args.includes('--format'))
     assert.ok(spawnCall.args.includes('json'))
+    assert.ok(spawnCall.args.includes('--trust'))
+    assert.equal(
+      spawnCall.args[spawnCall.args.indexOf('--disable-tool-groups') + 1],
+      'subagent,mcp',
+    )
     assert.ok(spawnCall.args.includes('--disable-mcp'))
     assert.ok(spawnCall.args.includes('--disable-subagents'))
     assert.equal(spawnCall.args[spawnCall.args.indexOf('--max-turns') + 1], '4')
@@ -700,9 +706,14 @@ test('BobRunProvider supports configured project/binding workspaces with boundar
     },
   })
 
-  // Project workspace used, --disable-mcp omitted, directory preserved on exit
+  // Project workspace used, --disable-mcp omitted, --disable-tool-groups subagent only, directory preserved on exit
   await provider.submit(makeSubmitInput({ runId: 'r-proj', projectId: 'proj-1' }))
   assert.equal(spawns[0].opts.cwd, realpathSync(projectRepo))
+  assert.ok(spawns[0].args.includes('--trust'))
+  assert.equal(
+    spawns[0].args[spawns[0].args.indexOf('--disable-tool-groups') + 1],
+    'subagent',
+  )
   assert.equal(spawns[0].args.includes('--disable-mcp'), false)
   procs[0].emitStdout(`${JSON.stringify({ type: 'result', status: 'success', last_message: 'Done' })}\n`)
   procs[0].emitExit(0)
@@ -948,4 +959,38 @@ test('createRuntimeController routes mid-flight dam -> bob -> dam strictly by se
     damSessionId: null,
   })
   assert.ok(damCalls.includes('reconcile:null'))
+})
+
+test('defaultBobProcessStarter ignores stdin so child processes receive immediate EOF', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'bob-stdin-eof-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+
+  const handle = defaultBobProcessStarter(
+    process.execPath,
+    [
+      '-e',
+      'let data = ""; process.stdin.on("data", (c) => { data += c; }); process.stdin.on("end", () => { process.stdout.write("EOF:" + data.length); }); process.stdin.resume();',
+    ],
+    { cwd },
+  )
+
+  let stdout = ''
+  handle.onStdout((chunk) => {
+    stdout += chunk
+  })
+
+  const exit = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      handle.kill('SIGKILL')
+      reject(new Error('Child process hung waiting on stdin'))
+    }, 3_000)
+    handle.onExit((code, signal) => {
+      clearTimeout(timer)
+      resolve({ code, signal })
+    })
+  })
+
+  assert.equal(exit.code, 0)
+  assert.equal(exit.signal, null)
+  assert.equal(stdout, 'EOF:0')
 })

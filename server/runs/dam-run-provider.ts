@@ -357,7 +357,7 @@ export function buildStructuredPrompt(input: ProviderSubmitInput): string {
     .filter(Boolean)
 
   return [
-    'DamTown Supervised Run Assignment',
+    'Watchhouse Supervised Run Assignment',
     `runId: ${runId}`,
     `assignmentId: ${assignmentId}`,
     `room: ${room}`,

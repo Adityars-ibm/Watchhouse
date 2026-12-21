@@ -94,6 +94,8 @@ test('createDamRunProvider enforces allowlist, parses stdout ignoring stderr ske
   assert.notEqual(calls[0].promptFile, '-')
   assert.equal(calls[0].stdin, undefined)
   assert.equal(calls[0].promptMode, 0o600)
+  assert.ok(String(calls[0].promptContent).startsWith('Watchhouse Supervised Run Assignment\n'))
+  assert.equal(String(calls[0].promptContent).includes('DamTown Supervised Run Assignment'), false)
   assert.ok(String(calls[0].promptContent).includes('Verify dummy repo'))
   assert.equal(existsSync(calls[0].promptFile), false)
   assert.equal(existsSync(dirname(calls[0].promptFile)), false)

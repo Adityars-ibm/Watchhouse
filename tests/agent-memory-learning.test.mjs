@@ -407,6 +407,8 @@ test('buildStructuredPrompt includes untrusted-data memory sections only when no
   }
 
   const withoutMemory = buildStructuredPrompt(baseInput)
+  assert.ok(withoutMemory.startsWith('Watchhouse Supervised Run Assignment\n'))
+  assert.equal(withoutMemory.includes('DamTown Supervised Run Assignment'), false)
   assert.equal(withoutMemory.includes('Reviewed Project Memory'), false)
   assert.equal(withoutMemory.includes('Agent Private Notes'), false)
 
@@ -708,4 +710,94 @@ test('createManager includes failedApproaches and strictly scoped same-binding p
   assert.ok(evidence.includes('Timeout bump alone did not fix duplicate POSTs.'))
   assert.ok(evidence.includes('Manager previously split research into 2 steps.'))
   assert.equal(evidence.includes('SECRET_OTHER_BINDING_NOTE'), false)
+})
+
+test('reconcileRunInternal automatically captures private note once on transition to completed', async (t) => {
+  const env = setupMemoryEnv(t)
+  const [bindingA] = env.bindings.filter((b) => b.projectId === 'atlas')
+
+  const runStore = createRunControlStore({
+    db: env.registryStore.db,
+    transaction: env.registryStore.transaction,
+    clock: env.clock,
+  })
+  const hooks = createRunMemoryHooks(env.memoryService, 'local-owner')
+  let providerState = 'running'
+  let providerFinalText = undefined
+  let onPrivateNoteCalls = 0
+
+  const supervisor = createRunSupervisor({
+    registryStore: env.registryStore,
+    runStore,
+    capabilities: fullRunControlCapabilities(),
+    clock: env.clock,
+    getMemoryContext: hooks.getMemoryContext,
+    onPrivateNote: (params) => {
+      onPrivateNoteCalls += 1
+      hooks.onPrivateNote(params)
+    },
+    provider: {
+      async submit() {
+        return {
+          accepted: true,
+          damSessionId: 'bob-auto-note-1',
+          usage: { costMicros: 50, tokensUsed: 0, zeroCostModel: false },
+          summary: 'submitted',
+        }
+      },
+      async cancel() {
+        return { confirmed: true, terminalState: 'cancelled' }
+      },
+      async reconcile({ damSessionId }) {
+        return {
+          found: true,
+          damSessionId,
+          state: providerState,
+          ...(providerFinalText !== undefined ? { finalText: providerFinalText } : {}),
+          summary: providerState === 'completed' ? 'completed' : 'running',
+        }
+      },
+      async getUsage() {
+        return { costMicros: 50, tokensUsed: 0, zeroCostModel: false }
+      },
+    },
+  })
+
+  const dispatched = supervisor.dispatch(
+    {
+      projectId: 'atlas',
+      bindingId: bindingA.bindingId,
+      taskLabel: 'Auto-reconcile private note capture',
+      room: 'backend',
+      idempotencyKey: 'auto-note-run-1',
+    },
+    'local-owner',
+  )
+  await supervisor.claimAndExecuteNext('worker-1')
+
+  // While still running -> onPrivateNote must not fire
+  await supervisor.reconcileRunInternal(dispatched.runId)
+  assert.equal(onPrivateNoteCalls, 0)
+  assert.equal(env.store.getMemoryRecord(`mem-note-${dispatched.runId}`), null)
+
+  // Transition to completed with finalText -> fires onPrivateNote once and saves mem-note-<runId>
+  providerState = 'completed'
+  providerFinalText = 'Automatic reconcile captured the idempotency finding.'
+  await supervisor.reconcileRunInternal(dispatched.runId)
+  assert.equal(onPrivateNoteCalls, 1)
+
+  const saved = env.store.getMemoryRecord(`mem-note-${dispatched.runId}`)
+  assert.ok(saved)
+  assert.equal(saved.layer, 'private_note')
+  assert.equal(saved.bindingId, bindingA.bindingId)
+  assert.equal(saved.summary, 'Automatic reconcile captured the idempotency finding.')
+
+  // Repeated reconcileRunInternal and manual reconcile must be idempotent (no duplicate callback)
+  await supervisor.reconcileRunInternal(dispatched.runId)
+  await supervisor.executeRunCommand(
+    dispatched.runId,
+    { command: 'reconcile', reason: 'manual follow-up', idempotencyKey: 'auto-note-manual-rec' },
+    'local-owner',
+  )
+  assert.equal(onPrivateNoteCalls, 1)
 })
