@@ -167,3 +167,37 @@ export function validatePromoteMemoryRequest(raw: unknown): PromoteMemoryRequest
     idempotencyKey: asNonEmptyString(raw.idempotencyKey, 'idempotencyKey'),
   }
 }
+
+export type CreatePrivateNoteRequest = {
+  projectId: string
+  bindingId: string
+  title: string
+  summary: string
+  assignmentId: string | null
+  sources: MemorySourceRef[]
+}
+
+export function validateCreatePrivateNoteRequest(raw: unknown): CreatePrivateNoteRequest {
+  if (!isRecord(raw)) {
+    throw new MemoryRequestError('Request body must be a JSON object')
+  }
+  let assignmentId: string | null = null
+  if (raw.assignmentId !== null && raw.assignmentId !== undefined) {
+    assignmentId = asSafeId(raw.assignmentId, 'assignmentId')
+  }
+  let sources: MemorySourceRef[] = []
+  if (raw.sources !== undefined) {
+    if (!Array.isArray(raw.sources)) {
+      throw new MemoryRequestError('sources must be an array')
+    }
+    sources = raw.sources.map((s, idx) => parseSourceRef(s, idx))
+  }
+  return {
+    projectId: asSafeId(raw.projectId, 'projectId'),
+    bindingId: asSafeId(raw.bindingId, 'bindingId'),
+    title: sanitizeSummary(asNonEmptyString(raw.title, 'title'), 160),
+    summary: sanitizeSummary(asNonEmptyString(raw.summary, 'summary'), 400),
+    assignmentId,
+    sources,
+  }
+}

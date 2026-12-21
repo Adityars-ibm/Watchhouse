@@ -111,6 +111,10 @@ function validRecord(v: unknown): v is MemoryRecord {
   return v.projectId !== null
 }
 
+export function isMemoryRecord(v: unknown): v is MemoryRecord {
+  return validRecord(v)
+}
+
 const snapshot = shape<MemorySnapshot>({
   schemaVersion: choice(1),
   source: choice('fixture', 'live'),
@@ -175,10 +179,12 @@ export function filteredSnapshot(
   projectId: string,
   query: string,
   nowMs = Date.parse(snapshot.snapshotAt),
+  bindingId?: string,
 ): MemorySnapshot {
   const projects = snapshot.projects.filter((p) => p.id === projectId)
   if (!projects.length) throw new Error('Project unavailable.')
   const needle = query.trim().toLowerCase()
+  const binding = bindingId?.trim() ?? ''
   const matches = (...values: (string | null)[]) =>
     values.some((v) => v?.toLowerCase().includes(needle))
   return {
@@ -187,6 +193,7 @@ export function filteredSnapshot(
     records: snapshot.records.filter(
       (r) =>
         visible(r, projectId, nowMs) &&
+        (!binding || r.bindingId === binding) &&
         matches(
           r.title,
           r.summary,

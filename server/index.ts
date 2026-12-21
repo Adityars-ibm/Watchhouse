@@ -57,6 +57,7 @@ import {
   MemoryPolicyError,
   MemoryRequestError,
   validateCreateHandoffRequest,
+  validateCreatePrivateNoteRequest,
   validatePromoteMemoryRequest,
 } from './memory/validation.ts'
 import {
@@ -112,6 +113,7 @@ import {
   RunControlNotFoundError,
   RunControlPolicyError,
   RunControlRequestError,
+  sanitizeSummary,
   validateDispatchRunRequest,
   validateProjectControlCommandRequest,
   validateRunCommandRequest,
@@ -882,6 +884,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
           options.memoryService.getSnapshot({
             projectId: params.get('projectId'),
             query: params.get('q'),
+            bindingId: params.get('bindingId'),
             ownerId: session.ownerId,
           }),
         )
@@ -944,6 +947,37 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const body = await readJsonBody(req)
         const parsed = validateCreateHandoffRequest(body)
         sendJson(res, 200, options.memoryService.createHandoff(parsed, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/memory/private-notes') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.memoryService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateCreatePrivateNoteRequest(body)
+        sendJson(
+          res,
+          200,
+          options.memoryService.recordPrivateNote({
+            ...parsed,
+            ownerId: session.ownerId,
+          }),
+        )
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1550,6 +1584,73 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
   }
 }
 
+const BASIC_SECRET_MARKER_RE = /\b(?:password|secret|api[_-]?key|token)\s*[:=]\s*\S+/i
+
+export function createRunMemoryHooks(
+  memoryService: MemoryService,
+  ownerId: string,
+) {
+  return {
+    getMemoryContext({ projectId, bindingId }: { projectId: string; bindingId: string }) {
+      const recalled = memoryService.recall({ projectId, ownerId })
+      const seenIds = new Set<string>()
+      const projectMemory: string[] = []
+      for (const record of [
+        ...recalled.decisions,
+        ...recalled.handoffs,
+        ...recalled.failedApproaches,
+      ]) {
+        if (projectMemory.length >= 4) break
+        if (seenIds.has(record.id)) continue
+        seenIds.add(record.id)
+        const line = sanitizeSummary(record.summary, 400)
+        if (line) projectMemory.push(line)
+      }
+      const agentPrivateNotes = memoryService
+        .listAgentPrivateNotes({ projectId, bindingId, ownerId, limit: 4 })
+        .map((record) => sanitizeSummary(record.summary, 400))
+        .filter(Boolean)
+      return { projectMemory, agentPrivateNotes }
+    },
+    onPrivateNote({
+      projectId,
+      bindingId,
+      assignmentId,
+      runId,
+      taskLabel,
+      finalText,
+    }: {
+      projectId: string
+      bindingId: string
+      assignmentId: string
+      runId: string
+      taskLabel: string
+      finalText: string
+    }) {
+      const trimmed = finalText?.trim() ?? ''
+      if (!trimmed) return
+      if (sanitizeSummary(trimmed, 150000).includes('[redacted]')) return
+      if (BASIC_SECRET_MARKER_RE.test(trimmed)) return
+      memoryService.recordPrivateNote({
+        id: `mem-note-${runId}`,
+        projectId,
+        bindingId,
+        assignmentId,
+        title: sanitizeSummary(`Run note · ${taskLabel}`, 160),
+        summary: sanitizeSummary(trimmed, 400),
+        sources: [
+          {
+            kind: 'run',
+            label: `Run ${runId}`,
+            uri: null,
+            recordedAt: new Date().toISOString(),
+          },
+        ],
+      })
+    },
+  }
+}
+
 function logRedacted(entry: DamAdapterLogEvent | PollerLogEvent): void {
   const line = JSON.stringify({
     ts: new Date().toISOString(),
@@ -1756,6 +1857,12 @@ async function main(): Promise<void> {
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
+  const memoryService = createMemoryService({
+    isOwnerAuthorizedForProject,
+    registryStore,
+    store: memoryInboxStore,
+  })
+  const runMemoryHooks = createRunMemoryHooks(memoryService, ownerId)
   let manager: ReturnType<typeof createManager> | undefined
   const runSupervisor = createRunSupervisor({
     isOwnerAuthorizedForProject,
@@ -1769,6 +1876,8 @@ async function main(): Promise<void> {
       context.managerId && context.stage
         ? manager?.result(run.projectId, context.managerId, run.runId, text)
         : completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
+    getMemoryContext: runMemoryHooks.getMemoryContext,
+    onPrivateNote: runMemoryHooks.onPrivateNote,
     capabilities:
       runControlEnabled || bobAvailable
         ? fullRunControlCapabilities()
@@ -1779,11 +1888,6 @@ async function main(): Promise<void> {
     registryStore,
     runStore,
     enabled: runControlEnabled,
-  })
-  const memoryService = createMemoryService({
-    isOwnerAuthorizedForProject,
-    registryStore,
-    store: memoryInboxStore,
   })
   const inboxService = createOwnerInboxService({
     registryStore,

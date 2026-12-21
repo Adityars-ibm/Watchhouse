@@ -15,7 +15,7 @@ import {
   expiresAtMs,
   expiryLabel,
 } from '../src/memory/validation.ts'
-import { loadLive } from '../src/memory/client.ts'
+import { createPrivateNote, loadLive } from '../src/memory/client.ts'
 import { httpsUrl } from '../src/memory/shared.ts'
 
 test('Memory v1 validates all four scenarios and rejects malformed nested values', () => {
@@ -185,4 +185,114 @@ test('Memory live reads use scoped GETs and reject fixture payloads, mismatched 
     await assert.rejects(read({}, status), { status })
   scope.projectId = ''
   await assert.rejects(read(b), /Select a project/)
+})
+
+test('Memory filteredSnapshot filters strictly by bindingId and preserves all visible records when omitted', () => {
+  const s = untrustedLessonFixture()
+  const nowMs = Date.parse(s.snapshotAt)
+  const allAtlas = filteredSnapshot(s, 'atlas', '', nowMs)
+  assert.equal(allAtlas.records.length, 5)
+  assert.deepEqual(
+    filteredSnapshot(s, 'atlas', '', nowMs, '').records.map((r) => r.id),
+    allAtlas.records.map((r) => r.id),
+  )
+  assert.deepEqual(
+    filteredSnapshot(s, 'atlas', '', nowMs, '   ').records.map((r) => r.id),
+    allAtlas.records.map((r) => r.id),
+  )
+  assert.deepEqual(
+    filteredSnapshot(s, 'atlas', '', nowMs, 'agent-atlas-nova').records.map(
+      (r) => r.id,
+    ),
+    ['mem-untrusted-1'],
+  )
+  assert.deepEqual(
+    filteredSnapshot(s, 'atlas', '', nowMs, 'agent-atlas-ada').records.map(
+      (r) => r.id,
+    ),
+    ['mem-handoff-atlas-1', 'mem-dec-atlas-1'],
+  )
+  assert.deepEqual(
+    filteredSnapshot(s, 'atlas', '', nowMs, 'agent-beacon-ada').records,
+    [],
+  )
+  assert.deepEqual(
+    filteredSnapshot(s, 'atlas', '', nowMs, 'agent-atlas').records,
+    [],
+  )
+})
+
+test('Memory live loads include bindingId only in Project memory mode and createPrivateNote posts validated JSON', async () => {
+  const signal = new AbortController().signal
+  const s = memoryFixture()
+  s.source = 'live'
+  const paths = []
+  const fetchGet = async (path, options) => {
+    paths.push(path)
+    assert.equal(options.method, 'GET')
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.credentials, 'same-origin')
+    const payload = path.includes('/recall')
+      ? buildRecall(s, 'atlas', '')
+      : s
+    return Response.json(payload, { status: 200 })
+  }
+  await loadLive(
+    { projectId: 'atlas', query: '', recall: false, bindingId: ' agent-atlas-ada ' },
+    signal,
+    fetchGet,
+  )
+  assert.equal(
+    paths.at(-1),
+    '/api/v1/memory?projectId=atlas&q=&bindingId=agent-atlas-ada',
+  )
+  await loadLive(
+    { projectId: 'atlas', query: '', recall: false, bindingId: '   ' },
+    signal,
+    fetchGet,
+  )
+  assert.equal(paths.at(-1), '/api/v1/memory?projectId=atlas&q=')
+  await loadLive(
+    { projectId: 'atlas', query: '', recall: true, bindingId: 'agent-atlas-ada' },
+    signal,
+    fetchGet,
+  )
+  assert.equal(paths.at(-1), '/api/v1/memory/recall?projectId=atlas&q=')
+
+  const note = {
+    ...s.records.at(-1),
+    id: 'mem-priv-atlas-new',
+    projectId: 'atlas',
+    bindingId: 'agent-atlas-ada',
+    title: 'Check retry header',
+    summary: 'Follow up with idempotency header trace.',
+  }
+  const body = {
+    projectId: 'atlas',
+    bindingId: 'agent-atlas-ada',
+    title: note.title,
+    summary: note.summary,
+  }
+  const created = await createPrivateNote(body, signal, async (path, options) => {
+    assert.equal(path, '/api/v1/memory/private-notes')
+    assert.equal(options.method, 'POST')
+    assert.equal(options.credentials, 'same-origin')
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.headers['Content-Type'], 'application/json')
+    assert.deepEqual(JSON.parse(options.body), body)
+    return Response.json(note, { status: 200 })
+  })
+  assert.deepEqual(created, note)
+  await assert.rejects(
+    createPrivateNote(body, signal, async () =>
+      Response.json({ ...note, bindingId: 'other-agent' }, { status: 200 }),
+    ),
+    /Invalid memory/,
+  )
+  await assert.rejects(
+    createPrivateNote(body, signal, async () =>
+      Response.json({}, { status: 403 }),
+    ),
+    { status: 403 },
+  )
 })

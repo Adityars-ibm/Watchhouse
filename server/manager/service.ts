@@ -512,10 +512,24 @@ export function createManager(o: Options) {
         'Reservation exceeds agent limits.',
       )
       const memoryItems = memory.recall({ projectId: id, ownerId })
-      const evidence = [...memoryItems.decisions, ...memoryItems.handoffs]
-        .filter((r) => r.projectId === id && r.trustStatus === 'reviewed')
-        .slice(0, 4)
-        .map((r) => r.summary.slice(0, 400))
+      const seenMemoryIds = new Set<string>()
+      const addReviewed = (records: typeof memoryItems.decisions, cap: number): string[] => {
+        const out: string[] = []
+        for (const r of records) {
+          if (out.length >= cap) break
+          if (r.projectId !== id || r.trustStatus !== 'reviewed' || seenMemoryIds.has(r.id)) continue
+          seenMemoryIds.add(r.id)
+          out.push(r.summary.slice(0, 400))
+        }
+        return out
+      }
+      const evidence = [
+        ...addReviewed([...memoryItems.decisions, ...memoryItems.handoffs], 4),
+        ...addReviewed(memoryItems.failedApproaches, 2),
+        ...memory
+          .listAgentPrivateNotes({ projectId: id, bindingId: t.binding, ownerId, limit: 3 })
+          .map((r) => r.summary.slice(0, 400)),
+      ]
       if (t.action === 'spec') {
         evidence.push(room()!.decision!.rationale)
         if (g.amendment)

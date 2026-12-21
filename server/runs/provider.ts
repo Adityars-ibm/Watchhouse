@@ -18,9 +18,15 @@ export type PlanningContext = {
   managerId?: string
   stage?: 'manage' | 'research' | 'implement' | 'spec' | 'prototype' | 'review'
 }
+export type ProviderMemoryContext = {
+  projectMemory: string[]
+  agentPrivateNotes: string[]
+}
+
 export type ProviderSubmitInput = {
   maxCostUsd?: number
   planning?: PlanningContext
+  memoryContext?: ProviderMemoryContext
   runId: string
   assignmentId: string
   projectId: string
