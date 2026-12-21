@@ -1177,7 +1177,7 @@ export function createManager(o: Options) {
           mergedSpec?.mergedCommitSha ?? undefined,
         )
         guard()
-        delivery.registerPr({
+        await delivery.registerPr({
           changeId: change,
           projectId: id,
           prId: 'pr-' + pr.number,

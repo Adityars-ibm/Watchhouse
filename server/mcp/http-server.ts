@@ -550,12 +550,12 @@ export function createWatchhouseMcpHandler(
     return matched
   }
 
-  function handleToolCall(
+  async function handleToolCall(
     res: ServerResponse,
     id: JsonRpcId,
     params: Record<string, unknown> | undefined,
     principal: McpTokenPrincipal,
-  ): void {
+  ): Promise<void> {
     if (!params || typeof params.name !== 'string' || params.name.trim().length === 0) {
       sendJsonRpcError(
         res,
@@ -745,7 +745,23 @@ export function createWatchhouseMcpHandler(
           ...args,
           reviewerId: principal.participantId,
         })
-        const result = deliveryService.submitVerdict(prId, payload)
+        const candidate = deliveryService
+          .getSnapshot({
+            projectId: principal.projectId,
+            ownerId: options.ownerId,
+          })
+          .candidates.find((c) => c.prId === prId && c.projectId === principal.projectId)
+        if (!candidate) {
+          sendJsonRpcError(
+            res,
+            403,
+            id,
+            JSON_RPC_FORBIDDEN,
+            'Forbidden: pull request outside authenticated principal project scope',
+          )
+          return
+        }
+        const result = await deliveryService.submitVerdict(prId, payload, options.ownerId)
         sendToolResult(res, id, {
           prId: result.candidate.prId,
           changeId: result.candidate.changeId,
@@ -831,7 +847,7 @@ export function createWatchhouseMcpHandler(
         sendJsonRpcResult(res, rpc.id, { tools: MCP_TOOLS })
         return
       case 'tools/call':
-        handleToolCall(res, rpc.id, rpc.params, principal)
+        await handleToolCall(res, rpc.id, rpc.params, principal)
         return
       default:
         sendJsonRpcError(
