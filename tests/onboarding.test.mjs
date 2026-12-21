@@ -693,6 +693,57 @@ test('team workflow links a pitch to blind DAM results, owner decisions, scoped 
   assert.equal(h.submits.length,5)
 })
 
+test('teamAction enforces runtime enabled and enforced predicates whether supplied as booleans or functions', async (t) => {
+  const h = harness()
+  t.after(() => h.store.close())
+  const { projectId } = await h.save()
+  const [manager] = assign(h, projectId)
+  const { projects, profiles, bindings, revision: expectedRevision } = h.registry.getSnapshot()
+  projects[0].autonomyLevel = 2
+  Object.assign(projects[0].limits, { maxTokens: 0, maxSpendUsd: 0, allowedActions: ['observe', 'plan', 'implement', 'review'] })
+  h.registry.apply({ projects, profiles, bindings, expectedRevision, idempotencyKey: 'guard-test' })
+  h.planning.useReply = () => true
+  const signal = validateIngestSignalRequest({ projectId, title: 'Check greetings', source: 'README.md', reach: 1, impact: 1, effort: 1, confidence: 1 })
+  const { pitch } = h.research.ingestSignal(signal)
+  const team = (action, extra = {}) => h.call('team', { action, projectId, revision: h.store.getRevision(), ...extra })
+  const { roomId } = await team('plan', { pitchId: pitch.pitchId })
+  const finish = async () => {
+    const { run } = await h.supervisor.claimAndExecuteNext('test-worker')
+    await h.supervisor.executeRunCommand(run.runId, { command: 'reconcile', reason: 'test', idempotencyKey: crypto.randomUUID() })
+  }
+  await finish(); await finish()
+  h.rooms.revealRound(roomId)
+  h.rooms.recordDecision(roomId, { outcome: 'accept', rationale: 'Useful', dissent: [], actionItems: [], idempotencyKey: 'accept-guard' })
+
+  const work = (action, source, b = manager) => team(action, { source, roomId, binding: b.bindingId, key: crypto.randomUUID(), spend: 0, tokens: 0 })
+
+  // Function returning false for enabled
+  h.planning.enabled = () => false
+  h.planning.enforced = () => true
+  await assert.rejects(work('spec'), /Check sandbox access and live provider settings/)
+
+  // Function returning false for enforced
+  h.planning.enabled = () => true
+  h.planning.enforced = () => false
+  await assert.rejects(work('spec'), /Check sandbox access and live provider settings/)
+
+  // Boolean false for enabled
+  h.planning.enabled = false
+  h.planning.enforced = true
+  await assert.rejects(work('spec'), /Check sandbox access and live provider settings/)
+
+  // Boolean false for enforced
+  h.planning.enabled = true
+  h.planning.enforced = false
+  await assert.rejects(work('spec'), /Check sandbox access and live provider settings/)
+
+  // Both functions returning true -> succeeds
+  h.planning.enabled = () => true
+  h.planning.enforced = () => true
+  const spec = await work('spec')
+  assert.ok(spec.runId)
+})
+
 test('room participant IDs reject display labels before they can break live snapshots',()=>{
   assert.throws(()=>validateSubmitPositionRequest({round:1,stance:'accept',severity:'info',participantId:'Agent DP',role:'manager',summary:'OK',evidence:[],idempotencyKey:'id'}),/stable identifier/)
 })

@@ -2006,15 +2006,7 @@ async function main(): Promise<void> {
         )
         for (const run of targets) {
           try {
-            await runSupervisor.executeRunCommand(
-              run.runId,
-              {
-                command: 'reconcile',
-                reason: 'Periodic live run reconciliation',
-                idempotencyKey: `auto-reconcile-${run.runId}-${Date.now()}`,
-              },
-              ownerId,
-            )
+            await runSupervisor.reconcileRunInternal(run.runId)
           } catch (error) {
             console.error(
               JSON.stringify({

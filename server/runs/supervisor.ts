@@ -104,6 +104,7 @@ export type RunSupervisor = {
     request: RunCommandRequest,
     ownerId?: string,
   ): Promise<CommandReceipt>
+  reconcileRunInternal(runId: string): Promise<RunRecord | null>
 }
 
 export function observerOnlyCapabilities(): ServerCapabilities {
@@ -1635,6 +1636,165 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     }
   }
 
+  async function reconcileRunInternal(runId: string): Promise<RunRecord | null> {
+    const existing = runStore.getRun(runId)
+    if (!existing) return null
+
+    const regSnapshot = registryStore.getSnapshot()
+    const project = regSnapshot.projects.find((p) => p.id === existing.projectId)
+    if (!project) return null
+
+    const reconcileResult = await provider.reconcile({
+      runId,
+      assignmentId: existing.assignmentId,
+      projectId: existing.projectId,
+      bindingId: existing.bindingId,
+      damSessionId: existing.damSessionId,
+    })
+
+    return runStore.transaction(() => {
+      const current = runStore.getRun(runId)
+      if (!current) return null
+      const nowIso = new Date(clock()).toISOString()
+
+      const initialSpendUsd = current.spendUsd
+      const initialTokensUsed = current.tokensUsed
+
+      if (reconcileResult.usage) {
+        runStore.recordUsage({
+          runId,
+          projectId: current.projectId,
+          spendUsd: reconcileResult.usage.costMicros / 1_000_000,
+          tokensUsed: reconcileResult.usage.tokensUsed,
+          zeroCostModel: reconcileResult.usage.zeroCostModel,
+        })
+      }
+
+      const refreshed = runStore.getRun(runId)!
+      const projectState = runStore.getProjectControlState(current.projectId)
+      const isTerminal = TERMINAL_STATES.has(reconcileResult.state)
+      const budgetExhausted =
+        enforceBudgetLimits &&
+        ((project.limits.maxSpendUsd > 0 &&
+          !refreshed.zeroCostModel &&
+          projectState.spendUsd >= project.limits.maxSpendUsd) ||
+          (project.limits.maxTokens > 0 &&
+            projectState.tokensUsed >= project.limits.maxTokens))
+
+      let nextState: ControlRunState = reconcileResult.found
+        ? reconcileResult.state
+        : 'unknown'
+      let blocker: string | null = null
+      let requiresReconciliation = !reconcileResult.found
+
+      if (budgetExhausted && !isTerminal) {
+        nextState = 'blocked'
+        blocker = refreshed.zeroCostModel
+          ? `Token budget exhausted (${projectState.tokensUsed} / ${project.limits.maxTokens} tokens on zero-cost model)`
+          : `Budget exhausted ($${projectState.spendUsd.toFixed(2)} / $${project.limits.maxSpendUsd.toFixed(2)})`
+        requiresReconciliation = false
+      } else if (!reconcileResult.found) {
+        blocker = 'Provider could not locate run during reconciliation.'
+      } else if (nextState === 'blocked' || nextState === 'failed') {
+        blocker = sanitizeSummary(
+          reconcileResult.summary ?? `Provider reported run ${nextState}.`,
+          240,
+        )
+      }
+
+      const handoffSummary =
+        nextState === 'completed' &&
+        reconcileResult.finalText?.trim() &&
+        !refreshed.handoffSummary
+          ? sanitizeSummary(reconcileResult.finalText.trim(), 280)
+          : refreshed.handoffSummary
+
+      const updated = runStore.updateRun(runId, {
+        damSessionId: reconcileResult.damSessionId ?? refreshed.damSessionId,
+        state: nextState,
+        blocker,
+        requiresReconciliation,
+        leaseExpiresAt:
+          nextState === 'running'
+            ? new Date(clock() + leaseTtlMs).toISOString()
+            : refreshed.leaseExpiresAt,
+        terminalConfirmedAt: isTerminal ? nowIso : refreshed.terminalConfirmedAt,
+        lastToolSummary: reconcileResult.summary
+          ? sanitizeSummary(reconcileResult.summary, 160)
+          : refreshed.lastToolSummary,
+        handoffSummary,
+      })
+
+      if (reconcileResult.finalText?.trim()) {
+        persistRunFinalText(runId, reconcileResult.finalText.trim())
+      }
+
+      const outbox = runStore.getOutboxForRun(runId, 'submit_run')
+      if (
+        outbox?.payload.planning &&
+        nextState === 'completed' &&
+        !TERMINAL_STATES.has(current.state) &&
+        current.damSessionId &&
+        current.damSessionId === reconcileResult.damSessionId
+      ) {
+        options.onTeamResult?.(
+          current,
+          outbox.payload.planning as PlanningContext,
+          reconcileResult.finalText ?? '',
+        )
+      }
+      if (outbox && reconcileResult.found) {
+        runStore.upsertOutbox({
+          outboxId: outbox.outboxId,
+          runId,
+          projectId: current.projectId,
+          kind: outbox.kind,
+          status: 'acknowledged',
+          leaseFencingToken: current.leaseFencingToken,
+          attempts: outbox.attempts,
+          payload: outbox.payload,
+        })
+      }
+
+      if (isTerminal) {
+        runStore.settleReservation(runId)
+      }
+
+      if (budgetExhausted && current.state !== 'blocked') {
+        runStore.appendActivityEvent({
+          projectId: current.projectId,
+          kind: 'budget_exhausted',
+          actor: 'supervisor',
+          runId,
+          bindingId: current.bindingId,
+          summary: blocker ?? 'Budget exhausted.',
+        })
+      }
+
+      const stateChanged = current.state !== updated.state
+      const usageChanged =
+        refreshed.spendUsd !== initialSpendUsd ||
+        refreshed.tokensUsed !== initialTokensUsed
+
+      if (stateChanged || usageChanged) {
+        runStore.appendActivityEvent({
+          projectId: current.projectId,
+          kind: 'reconciled',
+          actor: 'supervisor',
+          runId,
+          bindingId: current.bindingId,
+          summary: sanitizeSummary(
+            reconcileResult.summary ??
+              (reconcileResult.found
+                ? `Reconciled run state from provider: ${nextState}.`
+                : 'Reconciliation did not locate provider run; marked unknown.'),
+          ),
+        })
+      }
+
+      return updated
+    })
+  }
   return {
     getSnapshot,
     getRunDetail,
@@ -1644,5 +1804,6 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     recordWorkerProgress,
     executeProjectCommand,
     executeRunCommand,
+    reconcileRunInternal,
   }
 }

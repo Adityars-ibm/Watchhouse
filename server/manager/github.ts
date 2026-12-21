@@ -74,7 +74,7 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
   db.exec(
     'CREATE TABLE IF NOT EXISTS manager_commit_authors(effect TEXT PRIMARY KEY,author TEXT NOT NULL)',
   )
-  async function api(path: string, body?: unknown, guard?: () => void) {
+  async function api(path: string, body?: unknown, guard?: () => void): Promise<any> {
     if (body) guard!()
     const res = await transport('https://api.github.com/' + path, {
       headers: {

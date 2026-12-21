@@ -937,3 +937,75 @@ test('getRunDetail redacts secrets while preserving newlines, preserves inputSum
     h.close()
   }
 })
+
+test('reconcileRunInternal only appends supervisor activity events on state/usage change and writes zero run_inbox rows on periodic ticks', async () => {
+  let currentState = 'running'
+  let currentUsage = { costMicros: 500_000, tokensUsed: 10_000, zeroCostModel: false }
+  const h = createHarness({
+    providerOverrides: {
+      reconcile: async (input) => ({
+        found: true,
+        damSessionId: input.damSessionId ?? 'sess-1',
+        state: currentState,
+        usage: currentUsage,
+        summary: 'Provider status check',
+      }),
+    },
+  })
+  try {
+    const disp = h.supervisor.dispatch({
+      projectId: 'atlas',
+      bindingId: 'agent-atlas-ada',
+      taskLabel: 'Reconcile spam check',
+      idempotencyKey: 'disp-recon-spam-1',
+    })
+    await h.supervisor.claimAndExecuteNext('worker-1')
+
+    const countInbox = () =>
+      h.registryStore.db.prepare("SELECT count(*) as c FROM run_inbox WHERE kind LIKE 'run_command:%'").get().c
+    const countActivity = () =>
+      h.registryStore.db.prepare("SELECT count(*) as c FROM activity_events WHERE kind = 'reconciled'").get().c
+
+    const initialInbox = countInbox()
+    const initialActivity = countActivity()
+
+    // 1st tick: state and usage unchanged ('running', 10_000 tokens) -> 0 activity events, 0 inbox rows
+    await h.supervisor.reconcileRunInternal(disp.runId)
+    assert.equal(countInbox(), initialInbox)
+    assert.equal(countActivity(), initialActivity)
+
+    // Repeat 5 periodic ticks with unchanged state -> 0 inbox rows, 0 activity events added
+    for (let i = 0; i < 5; i++) {
+      await h.supervisor.reconcileRunInternal(disp.runId)
+    }
+    assert.equal(countInbox(), initialInbox)
+    assert.equal(countActivity(), initialActivity)
+
+    // Usage changes -> appends 1 supervisor activity event, 0 inbox rows
+    currentUsage = { costMicros: 800_000, tokensUsed: 15_000, zeroCostModel: false }
+    await h.supervisor.reconcileRunInternal(disp.runId)
+    assert.equal(countInbox(), initialInbox)
+    assert.equal(countActivity(), initialActivity + 1)
+    const latestEvent = h.runStore.listActivityEvents(1)[0]
+    assert.equal(latestEvent.actor, 'supervisor')
+    assert.equal(latestEvent.kind, 'reconciled')
+
+    // Another tick with same usage -> 0 added
+    await h.supervisor.reconcileRunInternal(disp.runId)
+    assert.equal(countInbox(), initialInbox)
+    assert.equal(countActivity(), initialActivity + 1)
+
+    // State changes to completed -> appends 1 supervisor activity event, 0 inbox rows
+    currentState = 'completed'
+    await h.supervisor.reconcileRunInternal(disp.runId)
+    assert.equal(countInbox(), initialInbox)
+    assert.equal(countActivity(), initialActivity + 2)
+
+    // Another tick after completion -> 0 added
+    await h.supervisor.reconcileRunInternal(disp.runId)
+    assert.equal(countInbox(), initialInbox)
+    assert.equal(countActivity(), initialActivity + 2)
+  } finally {
+    h.close()
+  }
+})
