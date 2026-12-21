@@ -1,3 +1,5 @@
+import { githubWorkspace } from './manager/github.ts'
+import { createManager } from './manager/service.ts'
 import { createOnboarding, projectAccess, type Onboarding } from './onboarding/service.ts'
 import { githubReader, IntakeError } from './onboarding/github.ts'
 import { effectiveBindings } from './onboarding/bindings.ts'
@@ -122,6 +124,7 @@ import { createRunControlStore } from './store/run-control-store.ts'
 import { openRegistryStore } from './store/sqlite-store.ts'
 
 export type OfficeServerOptions = {
+  manager?: ReturnType<typeof createManager>
   onboarding?: Onboarding
   poller: DamPoller
   sessionManager: SessionManager
@@ -489,6 +492,26 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       }
       try {
         const body = method === 'POST' ? await readJsonBody(req) : null
+        if (action === 'manager') {
+          if (!options.manager) return sendJson(res, 404, { error: 'Manager disabled.' })
+          if (options.sessionManager.authenticateRequest(req)?.ownerId !== session.ownerId)
+            return sendJson(res, 401, { error: 'Session expired.' })
+          if ((body as { action?: string })?.action === 'publish')
+            return sendJson(
+              res,
+              200,
+              await options.manager.publish(
+                session.ownerId,
+                body as Record<string, unknown>,
+                () => options.sessionManager.authenticateRequest(req)?.ownerId === session.ownerId,
+              ),
+            )
+          return sendJson(
+            res,
+            200,
+            options.manager.command(session.ownerId, body as Record<string, unknown>),
+          )
+        }
         const result = await options.onboarding.handle(
           session.ownerId,
           action,
@@ -1576,7 +1599,10 @@ async function main(): Promise<void> {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
-  const bobAgents = bobAgentsEnv.length > 0 ? bobAgentsEnv : [...DEFAULT_BOB_AGENTS]
+  const managerEnabled = process.env.WATCHHOUSE_MANAGER === '1'
+  const bobAgents = bobAgentsEnv.length > 0
+    ? bobAgentsEnv
+    : [...DEFAULT_BOB_AGENTS, ...(managerEnabled ? ['bob-architect'] : [])]
 
   const bobRunProvider = createBobRunProvider({
     allowedAgentIds: bobAgents,
@@ -1698,20 +1724,26 @@ async function main(): Promise<void> {
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
+  const runtime = () => runtimeController.getState().provider
   const runProvider = runtimeController.runProvider
   const enforceBudgetLimits = process.env.WATCHHOUSE_ENFORCE_BUDGETS === '1'
   const memoryInboxStore = createMemoryInboxStore({
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
+  let manager: ReturnType<typeof createManager> | undefined
   const runSupervisor = createRunSupervisor({
     isOwnerAuthorizedForProject,
     registryStore,
     runStore,
     inboxStore: memoryInboxStore,
     provider: runProvider,
+    runtime,
+    allowManagerClaim: (project, run, ctx) => manager?.claim(project, run, ctx) ?? false,
     onTeamResult: (run, context, text) =>
-      completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
+      context.managerId && context.stage
+        ? manager?.result(run.projectId, context.managerId, run.runId, text)
+        : completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
     capabilities:
       runControlEnabled || bobAvailable
         ? fullRunControlCapabilities()
@@ -1750,6 +1782,7 @@ async function main(): Promise<void> {
   })
   const githubRepo = process.env.WATCHHOUSE_GITHUB_REPO?.trim()
   const delivery = createDeliveryService({
+    canQueueGoal: (project,change,prId)=>manager?.canQueue(project,change,prId)??false,
     store: deliveryStore,
     registryStore,
     adapter: githubRepo ? createGitHubDeliveryAdapter({ repo: githubRepo }) : undefined,
@@ -1786,6 +1819,39 @@ async function main(): Promise<void> {
         })
       : undefined
 
+  const planning: import('./onboarding/meeting.ts').Planning = {
+    rooms,
+    supervisor: runSupervisor,
+    useReply: (binding, project) =>
+      runtime() === 'bob' ||
+      !mcpTokens.some((t) => t.bindingId === binding && t.projectId === project),
+    enabled: () =>
+      runtime() === 'bob' ? bobAvailable : liveDamRunEnabled && sandboxAgents.length > 0,
+    enforced: () => runtime() === 'bob' || enforceBudgetLimits,
+    participant: (binding, project, agent) => {
+      if (bindingToAgentId[binding] !== agent) return undefined
+      if (runtime() === 'bob') return bobAgents.includes(agent) ? agent : undefined
+      if (!sandboxAgents.includes(agent)) return undefined
+      return mcpTokens.find((t) => t.bindingId === binding && t.projectId === project)?.participantId ?? agent
+    },
+  }
+  if (managerEnabled)
+    manager = createManager({
+      runtime,
+      inbox: inboxService,
+      deliveryStore,
+      github:
+        githubRepo && process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN
+          ? githubWorkspace(registryStore.db, githubRepo, process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN)
+          : undefined,
+      store: registryStore,
+      registry: baseRegistry,
+      planning,
+      memory: memoryService,
+      delivery,
+      research,
+      ownerId,
+    })
   const onboarding = createOnboarding({
     ownerId,
     store: registryStore,
@@ -1806,31 +1872,10 @@ async function main(): Promise<void> {
       process.env.WATCHHOUSE_IMPORT_TOKEN?.trim() ?? '',
     ),
     research,
-    planning: {
-      rooms,
-      useReply: (binding, project) => !mcpTokens.some(t => t.bindingId === binding && t.projectId === project),
-      supervisor: runSupervisor,
-      enabled: () =>
-        runtimeController.getState().provider === 'bob'
-          ? bobAvailable
-          : liveDamRunEnabled && sandboxAgents.length > 0,
-      enforced: () =>
-        runtimeController.getState().provider === 'bob'
-          ? true
-          : enforceBudgetLimits,
-      participant: (binding, project, agent) => {
-        if (runtimeController.getState().provider === 'bob') {
-          return bobAgents.includes(agent) && bindingToAgentId[binding] === agent
-            ? agent
-            : undefined
-        }
-        return sandboxAgents.includes(agent) && bindingToAgentId[binding] === agent
-          ? mcpTokens.find((t) => t.bindingId === binding && t.projectId === project)?.participantId ?? agent
-          : undefined
-      },
-    },
+    planning,
   })
   const officeServer = createOfficeServer({
+    manager,
     onboarding,
     poller,
     sessionManager,
@@ -1887,9 +1932,11 @@ async function main(): Promise<void> {
 
     let draining = false
     const drainQueue = async (): Promise<void> => {
-      if (draining || !activeRuntimeEnabled()) return
+      if (draining) return
       draining = true
       try {
+        manager?.tick()
+        if (!activeRuntimeEnabled()) return
         for (let i = 0; i < 5; i += 1) {
           const result = await runSupervisor.claimAndExecuteNext('live-supervisor')
           if (!result.claimed) break

@@ -1,0 +1,296 @@
+import { checkSpec } from './spec.ts'
+import { createHash } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import { check } from './plan.ts'
+
+// Only regular UTF-8 files. No local checkout, hooks, symlinks or execution.
+export function documents(raw: string, stage: 'spec' | 'implementation', change: string) {
+  const data = JSON.parse(raw)
+  check(
+    Array.isArray(data?.files) && data.files.length > 0 && data.files.length <= 24,
+    'Expected a bounded file proposal.',
+  )
+  const seen = new Set<string>()
+  const root = 'openspec/changes/' + change + '/'
+  const files = data.files.map((f: unknown) => {
+    check(
+      f &&
+        typeof f === 'object' &&
+        'path' in f &&
+        'content' in f &&
+        typeof f.path === 'string' &&
+        typeof f.content === 'string' &&
+        !f.content.includes('\0'),
+      'Invalid proposed file.',
+    )
+    const path = f.path
+    check(
+      path.length < 220 &&
+        /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$/.test(path) &&
+        !seen.has(path.toLowerCase()),
+      'Duplicate or unsafe file.',
+    )
+    seen.add(path.toLowerCase())
+    check(
+      stage === 'spec'
+        ? path.startsWith(root) && path.endsWith('.md')
+        : /^(src|tests|docs)\//.test(path),
+      'File outside the allowed scope.',
+    )
+    return { path, content: f.content, mode: '100644', type: 'blob' }
+  }) as { path: string; content: string; mode: string; type: string }[]
+  if (stage === 'spec')
+    check(
+      ['proposal.md', 'tasks.md', 'design.md'].every((p) =>
+        files.some((f) => f.path === root + p && f.content.trim()),
+      ) &&
+        files.some(
+          (f) =>
+            f.path.startsWith(root + 'specs/') &&
+            f.path.endsWith('/spec.md') &&
+            f.content.includes('#### Scenario:'),
+        ),
+      'Incomplete OpenSpec package.',
+    )
+  return files
+}
+export type Target = {
+  revision?: number
+  repo: string
+  repositoryId: string
+  change: string
+  decision: string
+  title: string
+  summary: string
+}
+export function githubWorkspace(db: DatabaseSync, repo: string, token: string, transport = fetch) {
+  check(
+    /^[\w-]+\/[\w.-]+$/.test(repo) && !repo.endsWith('/..') && token,
+    'Configure the approved repository and scoped token.',
+  )
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS manager_writes(effect TEXT PRIMARY KEY,digest TEXT NOT NULL,receipt TEXT)',
+  )
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS manager_commit_authors(effect TEXT PRIMARY KEY,author TEXT NOT NULL)',
+  )
+  async function api(path: string, body?: unknown, guard?: () => void) {
+    if (body) guard!()
+    const res = await transport('https://api.github.com/' + path, {
+      headers: {
+        Authorization: 'Bearer ' + token,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+      },
+      redirect: 'error',
+      method: body ? 'POST' : 'GET',
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(12000),
+    })
+    check(
+      res.ok,
+      'GitHub request failed (' + res.status + '). Check access and reconcile before retry.',
+    )
+    return res.json()
+  }
+  const base = 'repos/' + repo
+  async function identity(t: Target) {
+    check(t.repo === repo, 'Repository outside configured scope.')
+    const info = await api(base)
+    check(
+      String(info.id) === t.repositoryId &&
+        info.full_name === repo &&
+        typeof info.default_branch === 'string',
+      'Repository changed.',
+    )
+    return info.default_branch as string
+  }
+  function fingerprint(path: string, body: object) {
+    return createHash('sha256')
+      .update(JSON.stringify([path, body]))
+      .digest('hex')
+  }
+  // Reserve before I/O. Only identical, content-addressed objects can be replayed.
+  async function write(
+    key: string,
+    path: string,
+    body: object,
+    guard: () => void,
+    recover?: () => Promise<unknown>,
+  ) {
+    const digest = fingerprint(path, body)
+    const prior = db.prepare('SELECT * FROM manager_writes WHERE effect=?').get(key)
+    if (prior) {
+      check(prior.digest === digest, 'Publication changed. Reconcile the existing attempt.')
+      if (prior.receipt) return JSON.parse(String(prior.receipt))
+      const found =
+        path === '/git/trees' || path === '/git/commits'
+          ? { sha: (await api(base + path, body, guard)).sha }
+          : await recover?.()
+      check(found, 'Uncertain GitHub operation. Check the remote before reconciliation.')
+      db.prepare('UPDATE manager_writes SET receipt=? WHERE effect=?').run(
+        JSON.stringify(found),
+        key,
+      )
+      return found
+    }
+    guard()
+    db.prepare('INSERT INTO manager_writes VALUES(?,?,NULL)').run(key, digest)
+    const result = await api(base + path, body, guard)
+    const receipt = { number: result.number, sha: result.sha, ref: result.ref }
+    db.prepare('UPDATE manager_writes SET receipt=? WHERE effect=?').run(
+      JSON.stringify(receipt),
+      key,
+    )
+    return receipt
+  }
+  async function issue(t: Target, guard: () => void) {
+    await identity(t)
+    const body = t.summary + '\n\n<!-- watchhouse:' + t.decision + ' -->'
+    const key = t.repositoryId + ':issue:' + t.decision
+    const receipt = await write(key, '/issues', { title: t.title, body }, guard, async () => {
+      const user = await api('user')
+      const found = []
+      for (let page = 1; ; page++) {
+        const list = await api(base + '/issues?state=all&per_page=100&page=' + page)
+        found.push(
+          ...list.filter(
+            (x: { user: { id: number }; body: string; title: string; pull_request?: unknown }) =>
+              !x.pull_request && x.user.id === user.id && x.body === body && x.title === t.title,
+          ),
+        )
+        if (found.length > 1) return null
+        if (list.length < 100) break
+      }
+      return found.length === 1 ? { number: found[0].number } : null
+    })
+    check(Number.isSafeInteger(receipt.number), 'Unverified GitHub issue.')
+    return receipt.number as number
+  }
+  async function publish(
+    t: Target,
+    stage: 'spec' | 'implementation',
+    raw: string,
+    parent: number,
+    guard: () => void,
+    expectedBase?: string,
+  ) {
+    const files = documents(raw, stage, t.change)
+    if (stage === 'spec') await checkSpec(t.change, files)
+    const branch = await identity(t)
+    const head = await api(base + '/commits/' + encodeURIComponent(branch))
+    check(!expectedBase || head.sha === expectedBase, 'Base changed. Review the new revision.')
+    const label = t.revision ? stage + '-r' + t.revision : stage
+    const prefix = t.repositoryId + ':' + t.change + ':' + label
+    const name = 'watchhouse/' + t.change + '/' + label
+    const tree = await write(
+      prefix + ':tree',
+      '/git/trees',
+      { base_tree: head.commit.tree.sha, tree: files },
+      guard,
+    )
+    // GitHub defaults dates to the request time. Pin both identities before the first POST.
+    const key = prefix + ':commit'
+    const authorRow = () =>
+      db.prepare('SELECT author FROM manager_commit_authors WHERE effect=?').get(key)
+    const legacy = db.prepare('SELECT receipt FROM manager_writes WHERE effect=?').get(key)
+    if (!authorRow() && !legacy?.receipt) {
+      guard()
+      const user = await api('user')
+      check(user.login && Number.isSafeInteger(user.id), 'Missing GitHub identity.')
+      const identity = {
+        name: user.login,
+        email: user.id + '+' + user.login + '@users.noreply.github.com',
+        date: new Date().toISOString(),
+      }
+      db.prepare('INSERT OR IGNORE INTO manager_commit_authors VALUES(?,?)').run(
+        key,
+        JSON.stringify(identity),
+      )
+    }
+    const saved = authorRow()
+    const author = saved && JSON.parse(String(saved.author))
+    const content = { message: stage + ' for #' + parent, tree: tree.sha, parents: [head.sha] }
+    const payload = { ...content, author, committer: author }
+    // A pre-upgrade timeout could leave an unreachable commit without a pinned date.
+    // Upgrade only its exact pending request, before any ref has been written.
+    if (legacy && !legacy.receipt && saved) {
+      db.prepare(
+        'UPDATE manager_writes SET digest=? WHERE effect=? AND digest=? AND receipt IS NULL',
+      ).run(fingerprint('/git/commits', payload), key, fingerprint('/git/commits', content))
+    }
+    const commit = await write(key, '/git/commits', payload, guard)
+    const ref = 'refs/heads/' + name
+    await write(prefix + ':ref', '/git/refs', { ref, sha: commit.sha }, guard, async () => {
+      const current = await api(base + '/git/ref/heads/' + name)
+      return current.object.sha === commit.sha ? { ref } : null
+    })
+    const body = 'Refs #' + parent + '\n\nWatchhouse decision ' + t.decision
+    const pr = await write(
+      prefix + ':pr',
+      '/pulls',
+      { head: name, base: branch, title: stage + ' · ' + t.title, body, draft: true },
+      guard,
+      async () => {
+        const list = await api(
+          base + '/pulls?state=all&head=' + encodeURIComponent(repo.split('/')[0] + ':' + name),
+        )
+        const found = list.filter(
+          (x: { head: { sha: string }; body: string }) =>
+            x.head.sha === commit.sha && x.body === body,
+        )
+        return found.length === 1 ? { number: found[0].number } : null
+      },
+    )
+    check(Number.isSafeInteger(pr.number), 'Unverified GitHub PR.')
+    return { number: pr.number as number, head: String(commit.sha), base: String(head.sha) }
+  }
+  async function merged(t: Target, number: number, head: string, baseSha: string) {
+    const branch = await identity(t)
+    const pr = await api(base + '/pulls/' + number)
+    check(
+      pr.base.ref === branch &&
+        pr.base.sha === baseSha &&
+        pr.head.sha === head &&
+        pr.head.repo.full_name === repo &&
+        pr.merged === true &&
+        pr.merged_by?.type === 'User' &&
+        /^[a-f0-9]{40}$/.test(pr.merge_commit_sha),
+      'Waiting for verified human merge of this revision.',
+    )
+    return pr.merge_commit_sha as string
+  }
+  async function archive(t: Target, parent: number, implementation: string) {
+    const branch = await identity(t)
+    const issue = await api(base + '/issues/' + parent)
+    check(
+      issue.state === 'closed' &&
+        !issue.pull_request &&
+        issue.body?.includes('<!-- watchhouse:' + t.decision + ' -->'),
+      'Close the matching parent issue after delivery.',
+    )
+    const head = await api(base + '/commits/' + encodeURIComponent(branch))
+    const comparison = await api(base + '/compare/' + implementation + '...' + head.sha)
+    check(
+      ['identical', 'ahead'].includes(comparison.status),
+      'The merged implementation is missing from the default branch.',
+    )
+    const tree = await api(base + '/git/trees/' + head.commit.tree.sha + '?recursive=1')
+    check(tree.truncated === false && Array.isArray(tree.tree), 'Incomplete archive evidence.')
+    const paths: string[] = tree.tree.map((e: { path: string }) => e.path)
+    const roots = paths.filter(
+      (p) =>
+        p.startsWith('openspec/changes/archive/') && p.endsWith('-' + t.change + '/proposal.md'),
+    )
+    check(
+      roots.length === 1 && !paths.some((p) => p.startsWith('openspec/changes/' + t.change + '/')),
+      'Verify a single archived change on the default branch.',
+    )
+    const commits = await api(
+      base + '/commits?sha=' + head.sha + '&per_page=1&path=' + encodeURIComponent(roots[0]),
+    )
+    check(/^[a-f0-9]{40}$/.test(commits[0]?.sha), 'Missing archive commit.')
+    return commits[0].sha as string
+  }
+  return { issue, publish, merged, archive }
+}

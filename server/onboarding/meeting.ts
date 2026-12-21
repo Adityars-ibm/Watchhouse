@@ -20,6 +20,9 @@ export type Planning = {
     agent: string,
   ) => string | undefined
 }
+export function runtimeFlag(value: Planning['enabled']) {
+  return typeof value === 'function' ? value() : value
+}
 export function readiness(
   config: Planning,
   owner: string,
@@ -29,8 +32,8 @@ export function readiness(
   runs = config.supervisor.getSnapshot(owner),
 ) {
   const { participant } = config
-  const enabled = typeof config.enabled === 'function' ? config.enabled() : config.enabled
-  const enforced = typeof config.enforced === 'function' ? config.enforced() : config.enforced
+  const enabled = runtimeFlag(config.enabled)
+  const enforced = runtimeFlag(config.enforced)
   const control = runs.projects.find((p) => p.projectId === project.id)
   const blockers: string[] = []
   const { allowedActions, maxConcurrentRuns, maxSpendUsd, maxTokens } =
@@ -40,7 +43,7 @@ export function readiness(
   if (!allowedActions.includes('plan'))
     blockers.push('Grant the plan action in project limits.')
   if (!enabled || !runs.capabilities.canDispatch)
-    blockers.push('Enable the live DAM provider.')
+    blockers.push('Enable the selected runtime for live runs.')
   if (!control || control.dispatchState !== 'active')
     blockers.push('Resume project dispatch.')
   if (
@@ -141,6 +144,9 @@ export function startPlanning(
   review: Review | null,
   key: string,
   pitch?: ResearchPitch,
+  managerId?: string,
+  meetingRuns?: string[],
+  reservation?: {spend:number,tokens:number},
 ) {
   const { members, view } = readiness(config, owner, project, registry, null)
   if (view.blockers.length) throw new IntakeError(422, view.blockers.join(' '))
@@ -183,7 +189,7 @@ export function startPlanning(
   const { room } = config.rooms.createRoom(
     {
       projectId: project.id,
-      workRef: pitch?.pitchId ?? 'intake-' + project.id,
+      workRef: pitch?.pitchId ?? managerId ?? 'intake-' + project.id,
       kind: 'planning',
       title: pitch?.title ?? 'First planning meeting',
       question: goal,
@@ -207,12 +213,13 @@ export function startPlanning(
           ' · ' +
           b.role,
         room: 'management',
-        estimatedSpendUsd: view.spend,
-        estimatedTokens: view.tokens,
+        estimatedSpendUsd: reservation?.spend ?? view.spend,
+        estimatedTokens: reservation?.tokens ?? view.tokens,
         idempotencyKey: key + '-' + b.bindingId,
       },
       owner,
       {
+        ...(managerId ? {managerId} : {}),
         roomId: room.id,
         role: b.role,
         goal,
@@ -222,6 +229,7 @@ export function startPlanning(
         evidence: evidence.map((e) => e.label),
       },
     )
+    if (receipt.runId) meetingRuns?.push(receipt.runId)
     if (!receipt.accepted)
       throw new IntakeError(422, 'Planning dispatch blocked.')
   }

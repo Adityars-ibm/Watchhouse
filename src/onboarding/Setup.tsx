@@ -1,3 +1,4 @@
+import { Manager } from './Manager.tsx'
 import { useEffect, useState } from 'react'
 import {
   ArrowRight,
@@ -225,6 +226,7 @@ export function ProjectHome({
           <ArrowRight />
         </button>
       </div>
+      <Manager key={home.id + ':' + runtime.provider} home={home} room={(id) => visit('rooms', id)} />
     </section>
   )
 }

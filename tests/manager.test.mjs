@@ -1,0 +1,907 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { defaults, permission } from '../contracts/manager-v1.ts'
+import { openRegistryStore } from '../server/store/sqlite-store.ts'
+import { registryFixture } from '../contracts/registry-fixtures.ts'
+import { createRegistryService } from '../server/registry/service.ts'
+import { createMemoryInboxStore } from '../server/store/memory-inbox-store.ts'
+import { createMemoryService } from '../server/memory/service.ts'
+import { createRunControlStore } from '../server/store/run-control-store.ts'
+import { createRunSupervisor, fullRunControlCapabilities } from '../server/runs/supervisor.ts'
+import { createManager } from '../server/manager/service.ts'
+import { parsePlan, validate, occurrence } from '../server/manager/plan.ts'
+import { githubWorkspace, documents } from '../server/manager/github.ts'
+import { verified } from '../server/manager/delivery.ts'
+const plan = {
+  rationale: 'Investigate first',
+  steps: [
+    {
+      id: 'sources',
+      action: 'research',
+      binding: 'binding-1',
+      instruction: 'Find sources',
+      check: 'Provide references',
+      depends: [],
+    },
+  ],
+}
+function fixture(t, level = 1, adapter) {
+  const store = openRegistryStore({ dbPath: ':memory:' })
+  t.after(() => store.close())
+  const fx = registryFixture()
+  const id = fx.projects[0].id
+  const project = {
+    ...fx.projects[0],
+    autonomyLevel: level,
+    riskTier: 'low',
+    limits: {
+      ...fx.projects[0].limits,
+      maxSpendUsd: 5,
+      maxTokens: 30000,
+      maxConcurrentRuns: 3,
+      allowedActions: ['plan', 'implement', 'review', 'publish', 'queue'],
+    },
+  }
+  const team = [fx.bindings[0], fx.bindings[2]].map((b, i) => ({
+    ...b,
+    projectId: id,
+    bindingId: 'binding-' + i,
+    role: i ? 'research' : 'manager',
+    flavour: {
+      ...b.flavour,
+      maxSpendUsd: undefined,
+      maxTokens: undefined,
+      restrictActionsTo: undefined,
+    },
+  }))
+  if (level === 2) {
+    for (const role of ['architect', 'backend']) {
+      const b = structuredClone(team[0])
+      b.bindingId = b.damAgentId = 'binding-' + role
+      b.isolation.boundaryId = 'boundary-' + role
+      b.profileId = role
+      b.role = role
+      team.push(b)
+      fx.profiles.push({ ...fx.profiles[0], id: role, name: role, defaultRole: role })
+    }
+  }
+  const registry = createRegistryService({
+    store,
+    getDiscoveredAgents: () =>
+      team.map((b) => ({
+        damAgentId: b.damAgentId,
+        disabled: false,
+        overBudget: false,
+        displayLabel: b.role,
+        alreadyBoundToProjectId: null,
+      })),
+  })
+  registry.apply({
+    projects: [project],
+    profiles: fx.profiles,
+    bindings: team,
+    expectedRevision: store.getRevision(),
+    idempotencyKey: 'init',
+  })
+  store.db
+    .prepare('INSERT INTO project_intake(project_id,owner_id,goal) VALUES(?,?,?)')
+    .run(id, 'local-owner', 'Research mail')
+  const inbox = createMemoryInboxStore(store)
+  const memory = createMemoryService({ registryStore: store, store: inbox })
+  const submitted = []
+  let service
+  const supervisor = createRunSupervisor({
+    registryStore: store,
+    runStore: createRunControlStore(store),
+    capabilities: fullRunControlCapabilities(),
+    allowManagerClaim: (...args) => service.claim(...args),
+    onTeamResult: (r, c, text) => service.result(id, c.managerId, r.runId, text),
+    runtime: () => options.runtime?.() ?? 'dam',
+    provider: adapter?.(store, team) ?? {
+      async submit(input) {
+        submitted.push(input)
+        return {
+          accepted: true,
+          damSessionId: 's' + submitted.length,
+          usage: { tokensUsed: 1, costMicros: 1, zeroCostModel: false },
+          summary: 'ok',
+        }
+      },
+      async reconcile({ damSessionId }) {
+        return {
+          found: true,
+          state: 'completed',
+          damSessionId,
+          finalText:
+            options.answer?.(submitted[Number(damSessionId.slice(1)) - 1].planning) ??
+            (damSessionId === 's1' ? JSON.stringify(plan) : 'Evidence report'),
+        }
+      },
+    },
+  })
+  const options = {
+    store,
+    registry,
+    ownerId: 'local-owner',
+    memory,
+    planning: { enabled: true, enforced: true, supervisor, participant: (b) => b },
+    clock: () => Date.UTC(2026, 4, 1, 11),
+  }
+  const restart = () => (service = createManager(options))
+  restart()
+  const status = () => service.command('local-owner', { action: 'status', projectId: id })
+  function cmd(action, extra = {}) {
+    const v = status()
+    return service.command('local-owner', {
+      action,
+      projectId: id,
+      key: randomUUID(),
+      provider: v.provider,
+      registry: v.registry,
+      revision: v.revision,
+      goal: v.goal?.id,
+      ...extra,
+    })
+  }
+  async function run() {
+    const result = await supervisor.claimAndExecuteNext('test')
+    assert.equal(result.claimed, true, JSON.stringify(status().goal))
+    await supervisor.executeRunCommand(result.run.runId, {
+      command: 'reconcile',
+      reason: 'verified',
+      idempotencyKey: randomUUID(),
+    })
+  }
+  return {
+    store,
+    project,
+    team,
+    cmd,
+    status,
+    restart,
+    tick: () => service.tick(),
+    run,
+    submitted,
+    supervisor,
+    options,
+  }
+}
+test('goal survives coordinator restart and replays no work', async (t) => {
+  const h = fixture(t)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  const first = h.cmd('start', { title: 'Compare mail sources' })
+  h.tick()
+  h.restart()
+  h.tick()
+  await h.run()
+  h.tick()
+  await h.run()
+  h.tick()
+  h.tick()
+  assert.equal(h.status().goal.status, 'completed', h.status().goal.reason)
+  assert.equal(h.status().goal.id, first.goal.id)
+  assert.deepEqual(
+    h.submitted.map((r) => r.planning.stage),
+    ['manage', 'research'],
+  )
+})
+test('manual approval, stale commands, pause before claim, scope denial', async (t) => {
+  const h = fixture(t)
+  h.cmd('start', { title: 'Plan' })
+  h.tick()
+  assert.equal(h.status().goal.pending, 'manager')
+  assert.throws(() => h.cmd('approve', { step: 'unknown' }))
+  assert.throws(() => h.cmd('approve', { step: 'manager', revision: 0 }))
+  h.cmd('approve', { step: 'manager' })
+  h.tick()
+  h.cmd('pause')
+  assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
+  h.cmd('resume')
+  await h.run()
+  h.tick()
+  assert.equal(h.status().goal.pending, 'sources')
+  assert.throws(() => h.cmd('status', { projectId: 'another' }))
+  assert.throws(() => h.restart().command('someone', { action: 'status', projectId: h.project.id }))
+})
+test('policy ceilings and expiry, unattended schedule and dependency validation', (t) => {
+  const { team, project } = fixture(t, 2)
+  const p = {
+    ...defaults,
+    mode: 'Goal-driven',
+    rules: [
+      { binding: 'binding-0', action: 'manage', rule: 'approval' },
+      { task: 'manager', rule: 'disabled', action: 'manage', until: 20 },
+    ],
+  }
+  assert.equal(permission(project, p, 'manage', 10, team[0], 'manager').rule, 'disabled')
+  assert.equal(permission(project, p, 'manage', 25, team[0], 'manager').rule, 'approval')
+  assert.equal(permission(project, p, 'queue', 0).rule, 'disabled')
+  assert.throws(() => validate({ ...p, mode: 'Continuous' }, project, team))
+  assert.throws(() =>
+    parsePlan(
+      JSON.stringify({ ...plan, steps: [{ ...plan.steps[0], depends: ['sources'] }] }),
+      team,
+    ),
+  )
+  assert.throws(() =>
+    parsePlan(JSON.stringify({ ...plan, steps: [{ ...plan.steps[0], binding: 'other' }] }), team),
+  )
+  assert.equal(
+    occurrence({ ...p, timezone: 'Asia/Kolkata' }, Date.UTC(2026, 10, 2, 4)),
+    '2026-11-02',
+  )
+})
+test('GitHub timeout reconciles issue without a second write', async (t) => {
+  const { store } = fixture(t)
+  let count = 0,
+    issue
+  const target = {
+    repositoryId: '8',
+    repo: 'test/project',
+    title: 'Test',
+    summary: 'Review',
+    decision: 'd',
+  }
+  const remote = githubWorkspace(store.db, target.repo, 'fixture', async (url, req) => {
+    if (req.method === 'POST') {
+      count++
+      issue = { ...JSON.parse(req.body), number: 8, user: { id: 3 } }
+      throw Error('timeout')
+    }
+    return Response.json(
+      url.endsWith('/user')
+        ? { id: 3 }
+        : url.includes('issues?')
+          ? url.endsWith('&page=1')
+            ? Array(100).fill({ ...issue, title: 'Different' })
+            : [issue]
+          : { id: 8, full_name: target.repo, default_branch: 'main' },
+    )
+  })
+  await assert.rejects(
+    remote.issue(target, () => {}),
+    /timeout/,
+  )
+  assert.equal(await remote.issue(target, () => {}), 8)
+  assert.equal(count, 1)
+  await assert.rejects(remote.issue({ ...target, repo: 'other/project' }, () => {}))
+  for (const path of ['../src/code', '.github/workflows/test.yml', 'src/../config', 'src/.env'])
+    assert.throws(() =>
+      documents(JSON.stringify({ files: [{ path, content: 'x' }] }), 'implementation', 'c'),
+    )
+})
+test('delivery requires independent current evidence and an accepted demo for the exact implementation', () => {
+  const trace = {
+    changeId: 'c',
+    projectId: 'p',
+    decisionId: 'd',
+    prIds: ['s', 'i'],
+    specApproved: true,
+    approvedSpecDigest: 'v',
+    implementationPrsTotal: 1,
+    stage: 'archived',
+    archivedOnce: true,
+    archiveCommitSha: 'a',
+    parentIssueOpen: false,
+  }
+  const room = {
+    projectId: 'p',
+    decision: { decisionId: 'd', outcome: 'accept' },
+    issueIntents: [{ decisionId: 'd' }],
+  }
+  const candidate = {
+    changeId: 'c',
+    projectId: 'p',
+    headSha: 'h',
+    baseSha: 'b',
+    specDigest: 'v',
+    policyVersion: '1',
+    mergedCommitSha: 'm',
+    mergeQueueStatus: 'merged',
+    peerReviewCheck: 'passed',
+    ciPassed: true,
+    ownerDecisionSatisfied: true,
+    eligibleApprovalCount: 2,
+    unresolvedBlockers: [],
+    verdicts: ['a', 'b'].map((reviewerId) => ({
+      reviewerId,
+      eligible: true,
+      isIndependent: true,
+      headSha: 'h',
+      baseSha: 'b',
+      specDigest: 'v',
+      policyVersion: '1',
+      verdict: 'approve',
+    })),
+  }
+  const snapshot = {
+    traces: [trace],
+    candidates: [
+      { ...candidate, prId: 's', kind: 'spec' },
+      { ...candidate, prId: 'i', kind: 'implementation' },
+    ],
+    receipts: [{ changeId: 'c', kind: 'archived' }],
+  }
+  const demo = {
+    ...room,
+    kind: 'demo',
+    workRef: 'c',
+    presenterEvidence: [{ kind: 'commit', label: 'h' }],
+  }
+  const verify = () => verified(snapshot, 'p', room, [demo])
+  assert.equal(verify().done, true)
+  demo.requiresReDemo = true
+  assert.equal(verify().done, false)
+  demo.specAmendmentRequested = true
+  assert.equal(verify().spec, false)
+  demo.specAmendmentRequested = false
+  candidate.verdicts[0].baseSha = 'old'
+  assert.equal(verify().spec, false)
+})
+import { createOwnerInboxService } from '../server/inbox/service.ts'
+test('Inbox receipt releases one step and a replay cannot authorize the next', async (t) => {
+  const h = fixture(t)
+  const inbox = createOwnerInboxService({
+    registryStore: h.store,
+    store: createMemoryInboxStore(h.store),
+    clock: h.options.clock,
+  })
+  h.options.inbox = inbox
+  h.restart()
+  h.cmd('start', { title: 'Research' })
+  h.tick()
+  h.tick()
+  const requests = inbox.getSnapshot().requests
+  assert.equal(requests.length, 1)
+  const key = randomUUID()
+  for (let i = 0; i < 2; i++)
+    await inbox.replyToRequest(requests[0].id, {
+      optionId: 'approve',
+      note: 'Review',
+      idempotencyKey: key,
+    })
+  h.tick()
+  h.tick()
+  await h.run()
+  h.tick()
+  assert.equal(h.status().goal.pending, 'sources')
+  assert.equal(inbox.getSnapshot().requests.length, 2)
+  assert.equal(h.submitted.length, 1)
+})
+test('scheduled occurrence and continuous pitch stay bounded across a restart', async (t) => {
+  for (const mode of ['Scheduled', 'Continuous']) {
+    const h = fixture(t, 4)
+    h.options.research = {
+      getSnapshot: () => ({
+        pitches: [
+          { pitchId: 'x', title: 'Research', status: 'shortlisted', projectId: h.project.id },
+        ],
+      }),
+    }
+    h.cmd('apply', { policy: { ...defaults, mode, maxCycles: 2 } })
+    h.restart()
+    h.tick()
+    h.restart()
+    await h.run()
+    h.tick()
+    await h.run()
+    h.tick()
+    const goal = h.status().goal
+    assert.equal(goal.status, 'completed')
+    h.options.clock = () => Date.UTC(2026, 4, 1, 13)
+    h.restart()
+    h.tick()
+    assert.equal(h.status().goal.id, goal.id)
+  }
+})
+test('cancel before claim settles locally and never contacts DAM', async (t) => {
+  const h = fixture(t)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Cancel me' })
+  h.tick()
+  h.cmd('cancel')
+  h.tick()
+  assert.equal(h.status().goal.status, 'cancelled')
+  assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
+  assert.equal(h.submitted.length, 0)
+})
+test('publication is pinned to a repository, review branch and staged files', async (t) => {
+  const { store } = fixture(t)
+  const t1 = {
+    repositoryId: '8',
+    repo: 'test/project',
+    title: 'Goal',
+    decision: 'decision',
+    change: 'goal-test',
+  }
+  const writes = []
+  const remote = githubWorkspace(store.db, t1.repo, 'fixture', async (url, req) => {
+    if (url.endsWith('/user')) return Response.json({ id: 7, login: 'owner' })
+    if (url.endsWith('/project'))
+      return Response.json({ id: 8, full_name: t1.repo, default_branch: 'main' })
+    if (url.endsWith('/commits/main'))
+      return Response.json({ sha: 'a', commit: { tree: { sha: 'b' } } })
+    if (req.method === 'POST') {
+      writes.push(JSON.parse(req.body))
+      if (writes.length === 1 || writes.length === 3) throw Error('timeout')
+      return Response.json({ number: 6, sha: 'f' })
+    }
+    throw Error('unexpected request')
+  })
+  const raw = JSON.stringify({ files: [{ path: 'src/x.ts', content: 'export const x=1' }] })
+  await assert.rejects(remote.publish(t1, 'implementation', raw, 2, () => {}, 'old'))
+  await assert.rejects(
+    remote.publish(
+      t1,
+      'implementation',
+      raw,
+      2,
+      () => {
+        throw Error('frozen')
+      },
+      'a',
+    ),
+  )
+  assert.equal(writes.length, 0)
+  for (let i = 0; i < 2; i++)
+    await assert.rejects(
+      remote.publish(t1, 'implementation', raw, 2, () => {}, 'a'),
+      /timeout/,
+    )
+  for (let i = 0; i < 2; i++) await remote.publish(t1, 'implementation', raw, 2, () => {}, 'a')
+  assert.equal(writes.length, 6)
+  assert.deepEqual(writes[0], writes[1])
+  assert.deepEqual(writes[2], writes[3])
+  assert.ok(writes[2].author.date)
+  assert.deepEqual(writes[2].author, writes[2].committer)
+  assert.equal(writes[4].ref, 'refs/heads/watchhouse/goal-test/implementation')
+  assert.equal(writes[5].draft, true)
+  await remote.publish({ ...t1, revision: 2 }, 'implementation', raw, 2, () => {}, 'a')
+  assert.equal(writes[8].ref, 'refs/heads/watchhouse/goal-test/implementation-r2')
+})
+import { createDeliveryStore } from '../server/store/delivery-store.ts'
+import { createDeliveryService } from '../server/delivery/service.ts'
+test('L2 republishes after amendment before claim', (t) => amendmentWalkthrough(t, false))
+test('L2 republishes after amendment after merge', (t) => amendmentWalkthrough(t, true))
+async function amendmentWalkthrough(t, afterMerge) {
+  const h = fixture(t, 2)
+  const id = h.project.id
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry })
+  const intent = { projectId: id, title: 'Mail', decisionId: 'decision', summary: 'Agreed' }
+  const accepted = {
+    id: 'r',
+    projectId: id,
+    kind: 'planning',
+    question: 'Research mail',
+    decision: { decisionId: 'decision', outcome: 'accept', rationale: 'Agreed' },
+    issueIntents: [intent],
+  }
+  h.store.db
+    .prepare('UPDATE project_intake SET room_id=?,review_json=? WHERE project_id=?')
+    .run('r', JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }), id)
+  const rooms = [accepted]
+  h.options.planning.rooms = { getSnapshot: () => ({ rooms }) }
+  const github = {
+    issue: async () => 1,
+    publish: async (target, stage) => ({
+      number: (stage === 'spec' ? 2 : 3) + (target.revision ? 2 : 0),
+      head: (target.revision
+        ? stage === 'spec'
+          ? 'f'
+          : 'c'
+        : stage === 'spec'
+          ? 'a'
+          : 'b'
+      ).repeat(40),
+      base: 'c'.repeat(40),
+    }),
+    merged: async () => 'd'.repeat(40),
+    archive: async () => 'e'.repeat(40),
+  }
+  Object.assign(h.options, { deliveryStore: ds, delivery, github })
+  h.options.answer = ({ stage }) =>
+    stage === 'manage'
+      ? JSON.stringify({
+          rationale: 'Deliver mail',
+          steps: ['spec', 'implement'].map((action, i) => ({
+            id: action,
+            action,
+            binding: i ? 'binding-backend' : 'binding-architect',
+            instruction: 'Deliver',
+            check: 'Test',
+            depends: i ? ['spec'] : [],
+          })),
+        })
+      : JSON.stringify({ files: [{ path: 'src/mail.ts', content: 'mail' }] })
+  let m = h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Research mail' })
+  const publish = (stage) =>
+    m.publish(
+      'local-owner',
+      {
+        stage,
+        projectId: id,
+        goal: h.status().goal.id,
+        registry: h.status().registry,
+        revision: h.status().revision,
+      },
+      () => true,
+    )
+  h.tick()
+  await h.run()
+  h.tick()
+  const change = 'goal-' + h.status().goal.id
+  await publish('issue')
+  await h.run()
+  h.tick()
+  await publish('spec')
+  h.tick()
+  assert.equal(h.submitted.length, 2)
+  async function humanMerge(prId) {
+    const pr = ds.getPr(prId)
+    await assert.rejects(publish('verify'), /Review and CI/)
+    delivery.registerPr({ ...pr, ciPassed: true, ownerDecisionSatisfied: true })
+    for (const reviewerId of ['qa', 'security'])
+      delivery.submitVerdict(prId, {
+        ...pr,
+        reviewerId,
+        role: reviewerId,
+        isIndependent: true,
+        isShadow: false,
+        isContributorOrAlias: false,
+        authorDelegate: false,
+        verdict: 'approve',
+        scopeChecked: 'Acceptance',
+        omissions: [],
+      })
+    assert.throws(
+      () => delivery.queueMerge(prId, { actor: 'merge_service', mergeNow: true }),
+      /human merge/,
+    )
+    await publish('verify')
+  }
+  await humanMerge('pr-2')
+  m = h.restart()
+  h.tick()
+  const demo = {
+    id: 'scope',
+    demoFeedback: [{ id: 'feedback', summary: 'Add mail search', reopensSpecGate: true }],
+    projectId: id,
+    kind: 'demo',
+    workRef: change,
+    createdAt: '2026-05-01',
+    specAmendmentRequested: true,
+  }
+  if (afterMerge) {
+    await h.run()
+    h.tick()
+    await publish('implementation')
+    await humanMerge('pr-3')
+  }
+  rooms.push(demo)
+  assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
+  await assert.rejects(publish('implementation'), /reopened/)
+  assert.equal(h.status().amendmentRequested, true)
+  h.cmd('amend')
+  assert.equal(h.status().amendmentRequested, false)
+  assert.equal(ds.getTrace(change).specApproved, false)
+  m = h.restart()
+  h.tick()
+  await h.run()
+  assert.ok(h.submitted.at(-1).planning.evidence.includes('Add mail search'))
+  h.tick()
+  await publish('spec')
+  await assert.rejects(publish('spec'), /already registered/)
+  await humanMerge('pr-4')
+  assert.throws(() => h.cmd('amend'), /No new/)
+  h.tick()
+  await h.run()
+  h.tick()
+  await publish('implementation')
+  await humanMerge('pr-5')
+  assert.deepEqual(ds.getTrace(change).prIds, [
+    'pr-2',
+    ...(afterMerge ? ['pr-3'] : []),
+    'pr-4',
+    'pr-5',
+  ])
+  await assert.rejects(publish('archive'), /demo/)
+  rooms.push({
+    ...demo,
+    id: 'fresh',
+    createdAt: '2026-05-02',
+    specAmendmentRequested: false,
+    demoFeedback: [],
+    decision: { outcome: 'accept' },
+    presenterEvidence: [{ kind: 'commit', label: 'c'.repeat(40) }],
+  })
+  await publish('archive')
+  h.tick()
+  assert.equal(h.status().goal.status, 'completed', h.status().goal.reason)
+  assert.equal(ds.listReceipts({ changeId: change }).filter((r) => r.kind === 'archived').length, 1)
+}
+test('registry revisions, runtime mismatch, budget and emergency freeze block dispatch', async (t) => {
+  const h = fixture(t)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Plan' })
+  h.options.runtime = () => 'bob'
+  h.restart()
+  h.tick()
+  assert.match(h.status().goal.reason, /DAM/)
+  h.options.runtime = () => 'dam'
+  h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven', tokens: 40000 } })
+  h.tick()
+  assert.equal(h.status().goal.steps[0].run, undefined)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.tick()
+  h.cmd('freeze')
+  assert.equal(h.status().frozen, true)
+  assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
+  h.cmd('unfreeze')
+  const { revision, bindings, profiles, projects } = h.options.registry.getSnapshot()
+  projects[0].name = 'Changed project'
+  h.options.registry.apply({
+    expectedRevision: revision,
+    bindings,
+    profiles,
+    projects,
+    idempotencyKey: 'change',
+  })
+  assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
+  assert.equal(h.submitted.length, 0)
+})
+test('malformed policy, scoped preview, unchanged revision and replay conflicts', (t) => {
+  const h = fixture(t)
+  const v = h.status()
+  const preview = h.cmd('preview', {
+    policy: {
+      ...defaults,
+      mode: 'Goal-driven',
+      rules: [{ action: 'manage', binding: 'binding-0', rule: 'disabled' }],
+    },
+    binding: 'binding-0',
+  })
+  assert.equal(preview.effective[0].rule, 'disabled')
+  assert.equal(h.status().policy.mode, 'Manual')
+  assert.throws(() => h.cmd('apply', { policy: { ...defaults, mode: 'unknown' } }))
+  assert.throws(() => h.cmd('apply', { policy: { ...defaults, extra: 'x' } }))
+  const input = { key: randomUUID(), revision: v.revision, title: 'Goal', goal: undefined }
+  const goal = h.cmd('start', input).goal
+  assert.equal(h.cmd('start', input).goal.id, goal.id)
+  assert.throws(() => h.cmd('start', { ...input, title: 'Other' }))
+})
+test('invalid manager results are isolated and retries are bounded', async (t) => {
+  const h = fixture(t)
+  h.options.answer = () => '{bad}'
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Retry' })
+  for (let i = 0; i < 3; i++) {
+    h.tick()
+    await h.run()
+    h.tick()
+    assert.equal(h.status().goal.status, 'paused')
+    assert.equal(h.status().goal.steps.length, 1)
+    if (i < 2) h.cmd('retry', { step: 'manager' })
+  }
+  assert.throws(() => h.cmd('retry', { step: 'manager' }))
+  assert.equal(h.submitted.length, 3)
+})
+import { checkSpec } from '../server/manager/spec.ts'
+test('strict OpenSpec validation runs on isolated Markdown before publication', async () => {
+  const change = 'goal-fixture'
+  const path = 'openspec/changes/' + change + '/specs/mail/spec.md'
+  await assert.rejects(checkSpec(change, [{ path, content: 'empty' }]))
+  await checkSpec(change, [
+    {
+      path,
+      content:
+        '# Mail\n\n## Purpose\nEnsure owners receive only a single copy of each notification they request.\n\n## ADDED Requirements\n\n### Requirement: Mail\nMail SHALL arrive once.\n\n#### Scenario: Normal\n- **WHEN** sent\n- **THEN** mail arrives once\n',
+    },
+  ])
+})
+test('all 20 autonomy and initiative combinations respect existing grants', (t) => {
+  const h = fixture(t)
+  for (const mode of ['Manual', 'Goal-driven', 'Scheduled', 'Continuous']) {
+    for (let level = 0; level <= 4; level++) {
+      const policy = { ...defaults, mode }
+      const project = { ...h.project, autonomyLevel: level }
+      if (level < 4 && ['Scheduled', 'Continuous'].includes(mode))
+        assert.throws(() => validate(policy, project, h.team))
+      else validate(policy, project, h.team)
+      for (const [action, min] of Object.entries({
+        manage: 1,
+        research: 1,
+        spec: 1,
+        implement: 2,
+        review: 2,
+        publish: 2,
+        queue: 3,
+      })) {
+        assert.equal(
+          permission(project, policy, action, 0).rule,
+          level < min ? 'disabled' : mode === 'Manual' ? 'approval' : 'automatic',
+        )
+        assert.equal(
+          permission(
+            { ...project, limits: { ...project.limits, allowedActions: [] } },
+            policy,
+            action,
+            0,
+          ).rule,
+          'disabled',
+        )
+      }
+    }
+  }
+  const v = h.status()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  assert.throws(() => h.cmd('apply', { revision: v.revision, policy: defaults }), /Stale/)
+  assert.equal(h.status().policy.mode, 'Goal-driven')
+})
+
+import { createRuntimeController } from '../server/runtime-provider.ts'
+import { createBobRunProvider } from '../server/runs/bob-run-provider.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+test('Bob manager and worker use scoped workspaces and reconcile on Bob after a DAM switch', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'manager-bob-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  let controller
+  const calls = []
+  const h = fixture(t, 1, (store, team) => {
+    const bob = createBobRunProvider({
+      allowedAgentIds: team.map((b) => b.damAgentId),
+      workspaceRoot: root,
+      starter: (_, args, { cwd }) => {
+        const request = JSON.parse(args.at(-1).split('\n').at(-1))
+        calls.push({ request, cwd, args })
+        return {
+          kill() {
+            return true
+          },
+          onStderr() {},
+          onStdout(cb) {
+            cb(
+              JSON.stringify({
+                type: 'result',
+                status: 'success',
+                last_message: request.stage === 'manage' ? JSON.stringify(plan) : 'Scoped report',
+                stats: { session_costs: 0.01 },
+              }) + '\n',
+            )
+          },
+          onExit(cb) {
+            cb(0, null)
+          },
+        }
+      },
+    })
+    controller = createRuntimeController({
+      store,
+      initialProvider: 'bob',
+      bobAvailable: true,
+      damConfigured: true,
+      bobRunProvider: bob,
+      damRunProvider: {},
+    })
+    return controller.runProvider
+  })
+  h.options.runtime = () => controller.getState().provider
+  h.options.planning.enabled = () => controller.getState().provider === 'bob'
+  h.options.planning.enforced = () => true
+  h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Compare mail sources' })
+  h.tick()
+  assert.equal(h.status().goal.provider, 'bob')
+  controller.setProvider('dam')
+  assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
+  assert.equal(calls.length, 0)
+  controller.setProvider('bob')
+  const { run } = await h.supervisor.claimAndExecuteNext('test')
+  controller.setProvider('dam')
+  await h.supervisor.executeRunCommand(run.runId, {
+    command: 'reconcile',
+    reason: 'test',
+    idempotencyKey: randomUUID(),
+  })
+  h.restart()
+  h.tick()
+  assert.match(h.status().goal.reason, /Bob Shell/)
+  controller.setProvider('bob')
+  h.tick()
+  await h.run()
+  h.tick()
+  assert.equal(h.status().goal.status, 'completed', h.status().goal.reason)
+  assert.deepEqual(
+    calls.map((c) => c.request.stage),
+    ['manage', 'research'],
+  )
+  assert.ok(
+    calls.every(
+      (c) => c.args.includes('--disable-mcp') && c.cwd.startsWith(root) && c.cwd.includes('/goal-'),
+    ),
+  )
+  assert.ok(
+    calls.every(({ args }) => args[args.indexOf('--max-cost') + 1] === String(defaults.spend)),
+  )
+  assert.equal(h.status().goal.steps[1].output, 'Scoped report')
+})
+
+test('dynamic flags, stale provider commands and unattended runtime changes fail closed', (t) => {
+  const h = fixture(t, 4)
+  let selected = 'bob'
+  h.options.runtime = () => selected
+  h.options.planning.enabled = () => false
+  h.restart()
+  assert.throws(() => h.cmd('start', { title: 'Blocked' }), /Bob Shell/)
+  h.options.planning.enabled = () => true
+  h.options.planning.enforced = () => false
+  assert.throws(() => h.cmd('start', { title: 'Blocked' }), /budgets/)
+  h.options.planning.enforced = () => true
+  assert.throws(() => h.cmd('start', { title: 'Stale', provider: 'dam' }), /Runtime changed/)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Scheduled' } })
+  selected = 'dam'
+  h.restart()
+  h.tick()
+  assert.equal(h.status().goal, undefined)
+  selected = 'bob'
+  h.tick()
+  assert.equal(h.status().goal.provider, 'bob')
+})
+
+test('L4 requires owner approval for sensitive goals and newly discovered sensitive steps', async (t) => {
+  for (const title of [
+    'authentication',
+    'Rotate credentials',
+    'Deploy to production',
+    'Move money',
+    'Sensitive schema',
+    'sensitive data',
+  ]) {
+    const h = fixture(t, 4)
+    h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+    h.cmd('start', { title })
+    h.tick()
+    assert.equal(h.status().goal.pending, 'manager', title)
+    assert.equal((await h.supervisor.claimAndExecuteNext('test')).claimed, false)
+  }
+  for (const extra of [{ instruction: 'Check payments' }, { sensitive: true }]) {
+    const h = fixture(t, 4)
+    h.options.answer = () => JSON.stringify({ ...plan, steps: [{ ...plan.steps[0], ...extra }] })
+    h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+    h.cmd('start', { title: 'Research mail' })
+    h.tick()
+    await h.run()
+    h.tick()
+    assert.equal(h.status().goal.pending, 'sources')
+    h.cmd('approve', { step: 'sources' })
+    h.tick()
+    await h.run()
+    assert.equal(h.submitted.length, 2)
+  }
+})
+test('oversized outputs pause with a specific reason and support retry', async (t) => {
+  const h = fixture(t)
+  h.options.answer = () => 'x'.repeat(64001)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Research mail' })
+  h.tick()
+  await h.run()
+  h.restart()
+  h.tick()
+  assert.match(h.status().goal.reason, /64,000/)
+  assert.equal(h.store.db.prepare('SELECT output FROM manager_results').get().output, '')
+  h.cmd('retry', { step: 'manager' })
+  h.options.answer = () => JSON.stringify(plan)
+  h.tick()
+  await h.run()
+  h.tick()
+  assert.equal(h.status().goal.status, 'active')
+})

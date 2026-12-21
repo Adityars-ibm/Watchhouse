@@ -9,7 +9,7 @@ import type { PlanningContext } from '../runs/provider.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
 import { validateSubmitPositionRequest } from '../rooms/validation.ts'
 import { IntakeError } from './github.ts'
-import { startPlanning, type Planning } from './meeting.ts'
+import { runtimeFlag, startPlanning, type Planning } from './meeting.ts'
 
 function reject(message: string): never {
   throw new IntakeError(422, message)
@@ -248,7 +248,7 @@ export function teamAction(
   if (snapshot.revision !== input.revision)
     reject('Team changed. Refresh before dispatch.')
   const binding = team.find((b) => b.bindingId === input.binding)
-  if (!binding || !config.enabled || !config.enforced)
+  if (!binding || !runtimeFlag(config.enabled) || !runtimeFlag(config.enforced))
     reject('Check sandbox access and live provider settings.')
   const { limits } = project
   if (

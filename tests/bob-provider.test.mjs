@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DamAdapterError } from '../server/dam/cli-adapter.ts'
@@ -580,6 +580,14 @@ test('createRuntimeController persists provider in SQLite, routes adapters/runs,
     const bobSubmit = await controller1.runProvider.submit(makeSubmitInput({ runId: 'r-bob-1' }))
     assert.equal(bobSubmit.damSessionId, 'bob-r-bob-1')
 
+    const earlierDam = { runId:'old-dam', projectId:'proj-1', bindingId:'agent-dam-1', assignmentId:'a', damSessionId:'dam-before-bob' }
+    await controller1.runProvider.reconcile(earlierDam)
+    await controller1.runProvider.getUsage(earlierDam)
+    await controller1.runProvider.cancel(earlierDam)
+    assert.deepEqual(mocks1.damCalls.slice(-3), [
+      'reconcile:dam-before-bob', 'getUsage:dam-before-bob', 'cancel:dam-before-bob',
+    ])
+
     // Switch back to dam; existing bob-* session still routes reconcile/cancel to Bob
     controller1.setProvider('dam')
     const bobReconcile = await controller1.runProvider.reconcile({
@@ -630,5 +638,34 @@ test('createRuntimeController persists provider in SQLite, routes adapters/runs,
     store3.close()
   } finally {
     rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('managed Bob workspace survives until exit and is cleaned on all terminal paths', async (t) => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'bob-goal-test-'))
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }))
+  for (const mode of ['success', 'failure', 'cancel', 'throw']) {
+    const proc = createMockProcess()
+    let cwd
+    const provider = createBobRunProvider({
+      workspaceRoot,
+      allowedAgentIds: DEFAULT_BOB_AGENTS,
+      starter: (_cmd, _args, options) => {
+        cwd = options.cwd
+        if (mode === 'throw') throw Error('failed')
+        return proc.handle
+      },
+    })
+    const input = makeSubmitInput({ planning: { managerId: 'g', stage: 'manage', evidence: [] } })
+    if (mode === 'throw') await assert.rejects(provider.submit(input))
+    else {
+      const submitted = await provider.submit(input)
+      if (mode === 'cancel')
+        await provider.cancel({ ...input, damSessionId: submitted.damSessionId, reason: 'stop' })
+      assert.ok(existsSync(cwd))
+      proc.emitExit(mode === 'success' ? 0 : 1)
+    }
+    assert.equal(existsSync(cwd), false)
+    assert.ok(existsSync(join(workspaceRoot, 'bob-manager')))
   }
 })

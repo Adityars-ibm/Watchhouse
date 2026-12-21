@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ControlRunState } from '../../contracts/run-control-v2.ts'
@@ -120,6 +120,10 @@ export function defaultBobProcessStarter(
 ): BobProcessHandle {
   const child = spawn(command, args, {
     cwd: options.cwd,
+    // The local worker never needs the control plane's API or publication credentials.
+    env: Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+      !/^(WATCHHOUSE_|DAM_|GH_TOKEN$|GITHUB_TOKEN$)/i.test(key))),
+
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 
@@ -359,9 +363,21 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       const rawDirName = safeAgentId.replace(/[^A-Za-z0-9._-]/g, '_')
       const safeDirName =
         !rawDirName || rawDirName === '.' || rawDirName === '..' ? 'agent' : rawDirName
-      const agentWorkspace = join(workspaceRoot, safeDirName)
-      mkdirSync(agentWorkspace, { recursive: true })
+      const agentRoot = join(workspaceRoot, safeDirName)
+      mkdirSync(agentRoot, { recursive: true, mode: 0o700 })
+      // Avoid reading other goals' files or reusing a previous project's workspace.
+      const agentWorkspace = input.planning?.managerId
+        ? mkdtempSync(join(agentRoot, 'goal-'))
+        : agentRoot
 
+      function cleanup() {
+        if (agentWorkspace === agentRoot) return
+        try {
+          rmSync(agentWorkspace, { recursive: true, force: true, maxRetries: 3 })
+        } catch {
+          console.warn('Could not remove managed Bob workspace')
+        }
+      }
       const sessionId = `bob-${input.runId}`
       const nowIso = new Date(clock()).toISOString()
 
@@ -371,6 +387,9 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         'json',
         '--disable-mcp',
         '--disable-subagents',
+        ...(input.maxCostUsd && input.maxCostUsd > 0 && Number.isFinite(input.maxCostUsd)
+          ? ['--max-cost', String(input.maxCostUsd)]
+          : []),
         ...(maxTurns !== undefined ? ['--max-turns', String(maxTurns)] : []),
         '--log-level',
         'error',
@@ -402,6 +421,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       try {
         handle = starter(bobBin, args, { cwd: agentWorkspace })
       } catch {
+        cleanup()
         state.state = 'failed'
         state.updatedAt = new Date(clock()).toISOString()
         state.summary = 'Failed to start local Bob Shell process'
@@ -440,6 +460,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       })
 
       handle.onExit((exitCode, signal) => {
+        cleanup()
         clearTimers(state)
         state.handle = null
         state.updatedAt = new Date(clock()).toISOString()
@@ -504,7 +525,9 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           }
           state.state = 'completed'
           state.finalText = result.last_message
-          state.summary = sanitizeSummary(trimmedMessage, 160) || 'Bob run completed'
+          state.summary = input.planning?.managerId
+            ? 'Managed Bob run completed'
+            : sanitizeSummary(trimmedMessage, 160) || 'Bob run completed'
           return
         }
 

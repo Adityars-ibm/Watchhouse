@@ -42,7 +42,7 @@ In **Meet your team**, create profiles or assign existing ones to separate disco
 
 ### Run a team from the browser
 
-The local server needs a signed-in DAM client, `DAM_SERVER`, `WATCHHOUSE_ENABLE_RUN_CONTROL=1`, `WATCHHOUSE_LIVE_DAM_RUN=1`, `WATCHHOUSE_ENFORCE_BUDGETS=1` and a comma-separated `WATCHHOUSE_SANDBOX_AGENTS` allowlist. This is server configuration. The owner does not need to issue terminal commands for each assignment. With no matching MCP principal, the server collects the final answer from the original DAM session. Existing project-scoped MCP participants continue to submit positions through MCP.
+For local Bob Shell, select Bob in the runtime picker and use a signed-in Bob CLI. For remote DAM, the local server needs a signed-in DAM client, `DAM_SERVER`, `WATCHHOUSE_ENABLE_RUN_CONTROL=1`, `WATCHHOUSE_LIVE_DAM_RUN=1`, `WATCHHOUSE_ENFORCE_BUDGETS=1` and a comma-separated `WATCHHOUSE_SANDBOX_AGENTS` allowlist. This is server configuration. The owner does not need to issue terminal commands for each assignment. With no matching MCP principal, the server collects the final answer from the original DAM session. Existing project-scoped MCP participants continue to submit positions through MCP.
 
 1. In **Meet your team**, expand **Set up a team from discovered agents** on an unassigned Observe project. Choose a manager, a researcher and a builder. Add other specialists as needed. Verify each agent’s workspace and credential isolation, enter a non-secret evidence reference and stage the team. Review **Run plan** before **Apply**. The starter grants Develop access with two concurrent slots. Blank spend and token caps mean uncapped. Registry represents these as zero. Positive caps are enforced using reservations and provider usage.
 2. Choose **Research → New research pitch**. Record sources, assumptions, risks, experiment and scoring estimates. Save, review the planning team and start planning. Alternatively use **First meeting** on the project brief. Both routes queue two real runs. Opening an existing pending or accepted pitch resumes its room.
@@ -145,3 +145,7 @@ All three real adapters are implemented behind safe opt-in env flags so default 
   - Milestone C (`04`–`06`): [neon-runs-delivery.md](docs/neon-runs-delivery.md) · [astra-runs-delivery.md](docs/astra-runs-delivery.md) · [neon-memory-inbox-delivery.md](docs/neon-memory-inbox-delivery.md) · [astra-memory-inbox-delivery.md](docs/astra-memory-inbox-delivery.md)
   - Milestone D (`07`): [neon-rooms-delivery.md](docs/neon-rooms-delivery.md) · [astra-rooms-delivery.md](docs/astra-rooms-delivery.md)
   - Milestones E & F (`08`–`09`): [neon-delivery-research-delivery.md](docs/neon-delivery-research-delivery.md) · [astra-delivery-research-delivery.md](docs/astra-delivery-research-delivery.md)
+
+## Phase 2 manager pilot
+
+See [manager setup, delivery gates and recovery](docs/manager-orchestration.md). The coordinator is disabled by default. Set `WATCHHOUSE_MANAGER=1` to enable it with the selected Bob Shell or DAM runtime.
