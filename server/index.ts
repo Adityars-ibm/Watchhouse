@@ -175,6 +175,7 @@ const MAX_JSON_BODY_BYTES = 256 * 1024
 const RETIRE_ROUTE_RE = /^\/api\/v1\/registry\/bindings\/([^/]+)\/retire$/
 const PROMOTE_ROUTE_RE = /^\/api\/v1\/registry\/bindings\/([^/]+)\/promote-reviewer$/
 const PROJECT_RUN_CMD_RE = /^\/api\/v1\/runs\/projects\/([^/]+)\/command$/
+const RUN_DETAIL_RE = /^\/api\/v1\/runs\/([^/]+)$/
 const RUN_CMD_RE = /^\/api\/v1\/runs\/([^/]+)\/command$/
 const MCP_BINDING_HANDOFF_RE = /^\/api\/v1\/mcp\/bindings\/([^/]+)\/handoff$/
 const MEMORY_PROMOTE_RE = /^\/api\/v1\/memory\/([^/]+)\/promote$/
@@ -711,6 +712,30 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const body = await readJsonBody(req)
         const parsed = validateDispatchRunRequest(body)
         sendJson(res, 200, options.runSupervisor.dispatch(parsed, session.ownerId))
+      } catch (err) {
+        sendRunControlError(res, err)
+      }
+      return
+    }
+
+    const runDetailMatch = RUN_DETAIL_RE.exec(pathname)
+    if (runDetailMatch) {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.runSupervisor) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const runId = decodePathParam(runDetailMatch[1], 'runId')
+        sendJson(res, 200, options.runSupervisor.getRunDetail(runId, session.ownerId))
       } catch (err) {
         sendRunControlError(res, err)
       }

@@ -10,6 +10,8 @@ import type {
   ProjectControlStatus,
   RunCommandRequest,
   RunControlSnapshot,
+  RunDetail,
+  RunDetailHandoff,
   ServerCapabilities,
   SupervisedRunView,
 } from '../../contracts/run-control-v2.ts'
@@ -24,6 +26,7 @@ import {
   RunControlForbiddenError,
   RunControlNotFoundError,
   RunControlPolicyError,
+  redactSecrets,
   sanitizeSummary,
 } from './validation.ts'
 
@@ -67,6 +70,7 @@ export type RunSupervisorOptions = {
 
 export type RunSupervisor = {
   getSnapshot(ownerId?: string): RunControlSnapshot
+  getRunDetail(runId: string, ownerId?: string): RunDetail
   dispatch(
     request: DispatchRunRequest,
     ownerId?: string,
@@ -87,6 +91,7 @@ export type RunSupervisor = {
       costMicros?: number
       tokensUsed?: number
       zeroCostModel?: boolean
+      finalText?: string | null
     },
   ): RunRecord
   executeProjectCommand(
@@ -158,6 +163,19 @@ function makeBudgetUsage(params: {
   }
 }
 
+function safeParseJsonObject(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 function toSupervisedRunView(run: RunRecord, enforceBudgetLimits: boolean): SupervisedRunView {
   return {
     runId: run.runId,
@@ -168,6 +186,7 @@ function toSupervisedRunView(run: RunRecord, enforceBudgetLimits: boolean): Supe
     damSessionId: run.damSessionId,
     taskLabel: run.taskLabel,
     room: run.room,
+    isReviewTask: run.isReviewTask,
     state: run.state,
     blocker: run.blocker,
     leaseFencingToken: run.leaseFencingToken,
@@ -987,6 +1006,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       costMicros?: number
       tokensUsed?: number
       zeroCostModel?: boolean
+      finalText?: string | null
     },
   ): RunRecord {
     return runStore.transaction(() => {
@@ -1039,6 +1059,10 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           tokensUsed: update.tokensUsed ?? run.tokensUsed,
           zeroCostModel: update.zeroCostModel ?? run.zeroCostModel,
         })
+      }
+
+      if (update.finalText) {
+        persistRunFinalText(runId, update.finalText)
       }
 
       if (isTerminal) {
@@ -1491,6 +1515,10 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         handoffSummary,
       })
 
+      if (reconcileResult.finalText?.trim()) {
+        persistRunFinalText(runId, reconcileResult.finalText.trim())
+      }
+
       const outbox = runStore.getOutboxForRun(runId, 'submit_run')
       if (outbox?.payload.planning && nextState === 'completed' &&
           !TERMINAL_STATES.has(current.state) && current.damSessionId &&
@@ -1567,8 +1595,49 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     })
   }
 
+  function persistRunFinalText(runId: string, rawText: string): void {
+    const MAX_FINAL_TEXT = 100 * 1024
+    const redacted = redactSecrets(rawText)
+    const truncated = redacted.length > MAX_FINAL_TEXT
+    runStore.upsertRunOutput({
+      runId,
+      finalText: truncated ? redacted.slice(0, MAX_FINAL_TEXT) : redacted,
+      outputTruncated: truncated,
+    })
+  }
+
+  function getRunDetail(runId: string, ownerId = 'local-owner'): RunDetail {
+    const run = runStore.getRun(runId)
+    if (!run) {
+      throw new RunControlNotFoundError(`Run "${runId}" not found`)
+    }
+    ensureOwnerAccess(ownerId, run.projectId)
+
+    const output = runStore.getRunOutput(runId)
+    const activityEvents = runStore.listActivityEvents(200, runId)
+    const mcpHandoffs = runStore.listRunHandoffs(runId)
+
+    const handoffs: RunDetailHandoff[] = mcpHandoffs.map((h) => ({
+      idempotencyKey: h.idempotencyKey,
+      status: h.status,
+      summary: h.summary,
+      createdAt: h.createdAt,
+      details: safeParseJsonObject(h.detailsJson),
+    }))
+
+    return {
+      run: toSupervisedRunView(run, enforceBudgetLimits),
+      finalText: output ? redactSecrets(output.finalText) : null,
+      outputTruncated: output?.outputTruncated ?? false,
+      inputSummary: safeParseJsonObject(output?.inputSummaryJson) ?? {},
+      activityEvents,
+      handoffs,
+    }
+  }
+
   return {
     getSnapshot,
+    getRunDetail,
     dispatch,
     claimAndExecuteNext,
     recoverOrphanedWork,

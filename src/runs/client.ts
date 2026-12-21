@@ -3,12 +3,14 @@ import type {
   ProjectControlCommandRequest,
   RunCommandRequest,
   RunControlSnapshot,
+  RunDetail,
 } from '../../contracts/run-control-v2.ts'
 import {
   canProjectControl,
   canRunControl,
   isCommandReceipt,
   isRunControlSnapshot,
+  isRunDetail,
   requiresConfirmation,
   rooms,
 } from './validation.ts'
@@ -90,8 +92,10 @@ export class RunsError extends Error {
         ? 'Owner session required.'
         : status === 403
           ? 'Access denied.'
-          : status === 409
-            ? 'Command conflict. Refresh before reviewing the run again.'
+          : status === 404
+            ? 'Run not found.'
+            : status === 409
+              ? 'Command conflict. Refresh before reviewing the run again.'
             : status === 422
               ? 'Control refused. Check permissions, capacity and budgets.'
               : status === 200
@@ -135,6 +139,13 @@ export function runsClient(fetchImpl: typeof fetch = fetch) {
     async load(signal: AbortSignal) {
       const data = await json(await send('runs', signal))
       if (!isRunControlSnapshot(data, 'live')) throw new RunsError(200)
+      return data
+    },
+    async loadRunDetail(runId: string, signal: AbortSignal): Promise<RunDetail> {
+      const data = await json(
+        await send('runs/' + encodeURIComponent(runId), signal),
+      )
+      if (!isRunDetail(data)) throw new RunsError(200)
       return data
     },
     async submit(

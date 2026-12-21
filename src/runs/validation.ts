@@ -10,6 +10,8 @@ import type {
   ProjectDispatchState,
   RunCommand,
   RunControlSnapshot,
+  RunDetail,
+  RunDetailHandoff,
   ServerCapabilities,
   SupervisedRunView,
   ProfileCapacityView,
@@ -158,6 +160,7 @@ const run = shape<SupervisedRunView>({
   damSessionId: nullable(id),
   taskLabel: text,
   room: nullable(choice(...rooms)),
+  isReviewTask: bool,
   state: choice(...states),
   blocker: nullable(text),
   leaseFencingToken: nullable(count),
@@ -234,6 +237,62 @@ const receipt = shape<CommandReceipt>({
   confirmedAt: utc,
   summary: text,
 })
+// Loose validator: checks required fields without requiring an exact key set,
+// since the server may add fields in future.
+function has<T extends object>(fields: Record<keyof T, Check>) {
+  const entries = Object.entries<Check>(fields)
+  return (value: unknown): value is T => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+    const row = value as Record<string, unknown>
+    return entries.every(([key, check]) => Object.hasOwn(row, key) && check(row[key]))
+  }
+}
+const runDetail = has<RunDetail>({
+  run,
+  finalText: (v) => v === null || typeof v === 'string',
+  outputTruncated: bool,
+  inputSummary: (v) => !!v && typeof v === 'object' && !Array.isArray(v),
+  activityEvents: array(event),
+  handoffs: array(
+    has<RunDetailHandoff>({
+      idempotencyKey: id,
+      status: text,
+      summary: text,
+      createdAt: utc,
+      details: (v) => v === null || (!!v && typeof v === 'object' && !Array.isArray(v)),
+    }),
+  ),
+})
+export function isRunDetail(value: unknown): value is RunDetail {
+  return runDetail(value)
+}
+export function isTerminalRun(state: ControlRunState): boolean {
+  return terminal(state)
+}
+/**
+ * Format elapsed run duration. Only active (non-terminal) runs fall back to
+ * `nowMs` when `endIso` is absent; terminal runs without `terminalConfirmedAt`
+ * return `fallback` instead of ticking indefinitely.
+ */
+export function formatRunDuration(
+  startIso: string | null,
+  endIso: string | null | undefined,
+  isTerminal: boolean,
+  fallback = '—',
+  nowMs = Date.now(),
+): string {
+  if (!startIso) return fallback
+  if (isTerminal && !endIso) return fallback
+  const start = Date.parse(startIso)
+  const end = endIso ? Date.parse(endIso) : nowMs
+  const ms = end - start
+  if (Number.isNaN(ms) || ms < 0) return fallback
+  const s = Math.floor(ms / 1000)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${s % 60}s`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
+}
 export function isCommandReceipt(value: unknown): value is CommandReceipt {
   return (
     receipt(value) &&

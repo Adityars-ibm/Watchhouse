@@ -80,7 +80,7 @@ const VALID_MCP_STATUSES = new Set<McpHandoffPayload['status']>([
   'failed',
 ])
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
-const RAW_SECRET_PATTERNS = [
+export const RAW_SECRET_PATTERNS = [
   /\bsk-[A-Za-z0-9_-]{8,}/i,
   /\bghp_[A-Za-z0-9]{10,}/i,
   /\bgho_[A-Za-z0-9]{10,}/i,
@@ -125,11 +125,18 @@ function asNonNegativeInt(value: unknown, field: string): number {
   return value
 }
 
-export function sanitizeSummary(raw: string, maxLen = 280): string {
-  let clean = raw.replace(CONTROL_CHAR_RE, ' ').replace(/\s+/g, ' ').trim()
+/** Redact raw secret tokens while preserving newlines and formatting. */
+export function redactSecrets(raw: string): string {
+  let clean = raw
   for (const pattern of RAW_SECRET_PATTERNS) {
-    clean = clean.replace(new RegExp(pattern.source, 'gi'), '[redacted]')
+    const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
+    clean = clean.replace(new RegExp(pattern.source, flags), '[redacted]')
   }
+  return clean
+}
+
+export function sanitizeSummary(raw: string, maxLen = 280): string {
+  let clean = redactSecrets(raw.replace(CONTROL_CHAR_RE, ' ').replace(/\s+/g, ' ').trim())
   if (clean.length > maxLen) {
     clean = `${clean.slice(0, maxLen - 3)}...`
   }

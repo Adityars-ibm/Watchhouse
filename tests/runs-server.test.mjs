@@ -414,3 +414,190 @@ test('run-control HTTP routes enforce 401/403/404/405/409/422, no-store, MCP han
     registryStore.close()
   }
 })
+
+test('GET /api/v1/runs/:runId enforces 401/403/404/405 and returns redacted RunDetail with handoff details', async () => {
+  const poller = createMockPoller()
+  await poller.pollOnce()
+
+  const registryStore = openRegistryStore({ dbPath: ':memory:' })
+  const registry = createRegistryService({
+    store: registryStore,
+    getDiscoveredAgents: () => poller.getDiscoveredAgents(),
+  })
+  const fx = registryFixture()
+  registry.apply({
+    expectedRevision: 0,
+    idempotencyKey: 'http-seed-detail-1',
+    projects: fx.projects.map((p) => ({ ...p, autonomyLevel: 1 })),
+    profiles: fx.profiles,
+    bindings: fx.bindings,
+  })
+
+  const runStore = createRunControlStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
+  const runSupervisor = createRunSupervisor({
+    registryStore,
+    runStore,
+    capabilities: fullRunControlCapabilities(),
+    isOwnerAuthorizedForProject: (ownerId, projectId) =>
+      (ownerId === 'local-owner' && projectId !== 'beacon') ||
+      (ownerId === 'beacon-owner' && projectId === 'beacon'),
+    provider: {
+      async submit() {
+        return {
+          accepted: true,
+          damSessionId: 'sess-http-detail-1',
+          usage: { costMicros: 120_000, tokensUsed: 4_000, zeroCostModel: false },
+          summary: 'Submitted',
+        }
+      },
+      async cancel() {
+        return { confirmed: true, terminalState: 'cancelled', summary: 'Cancelled' }
+      },
+      async reconcile(input) {
+        return {
+          found: true,
+          damSessionId: input.damSessionId,
+          state: 'completed',
+          summary: 'Done',
+          finalText: 'Report line 1\nToken: sk-httpsecret123456789\nReport line 3',
+        }
+      },
+      async getUsage() {
+        return { costMicros: 120_000, tokensUsed: 4_000, zeroCostModel: false }
+      },
+    },
+  })
+  const mcpHandoff = createMcpHandoffService({
+    registryStore,
+    runStore,
+    enabled: true,
+  })
+  const sessionManager = createSessionManager({
+    bootstrapSecret: BOOTSTRAP_SECRET,
+    ownerId: 'local-owner',
+  })
+  const server = createOfficeServer({
+    poller,
+    sessionManager,
+    registry,
+    runSupervisor,
+    mcpHandoff,
+    port: 0,
+  })
+
+  try {
+    const { port } = await server.listen()
+
+    // 401 when unauthenticated
+    const unauth = await requestJson({ port, path: '/api/v1/runs/run-1' })
+    assert.equal(unauth.status, 401)
+    assert.equal(unauth.headers['cache-control'], 'no-store')
+
+    const authRes = await requestJson({
+      port,
+      path: '/api/v1/auth/session',
+      method: 'POST',
+      headers: { Authorization: `Bearer ${BOOTSTRAP_SECRET}` },
+    })
+    const cookieHeader = (authRes.headers['set-cookie']?.[0] ?? '').split(';')[0]
+    const authHeaders = { Cookie: cookieHeader }
+
+    // 405 for non-GET
+    const wrongMethod = await requestJson({
+      port,
+      path: '/api/v1/runs/run-1',
+      method: 'POST',
+      headers: authHeaders,
+    })
+    assert.equal(wrongMethod.status, 405)
+
+    // 404 for unknown run
+    const notFound = await requestJson({
+      port,
+      path: '/api/v1/runs/does-not-exist',
+      headers: authHeaders,
+    })
+    assert.equal(notFound.status, 404)
+
+    // 403 for forbidden project run
+    const forbiddenDisp = runSupervisor.dispatch(
+      {
+        projectId: 'beacon',
+        bindingId: 'agent-beacon-ada',
+        taskLabel: 'Forbidden run',
+        idempotencyKey: 'http-detail-forbid',
+      },
+      'beacon-owner',
+    )
+    const forbiddenRes = await requestJson({
+      port,
+      path: `/api/v1/runs/${forbiddenDisp.runId}`,
+      headers: authHeaders,
+    })
+    assert.equal(forbiddenRes.status, 403)
+
+    // 200 with full RunDetail
+    const okDisp = runSupervisor.dispatch({
+      projectId: 'atlas',
+      bindingId: 'agent-atlas-ada',
+      taskLabel: 'HTTP detail view',
+      room: 'backend',
+      isReviewTask: true,
+      idempotencyKey: 'http-detail-ok',
+    })
+    const claim = await runSupervisor.claimAndExecuteNext('http-worker-detail')
+    assert.equal(claim.claimed, true)
+
+    mcpHandoff.submitHandoff(
+      {
+        runId: okDisp.runId,
+        assignmentId: claim.run.assignmentId,
+        bindingId: 'agent-atlas-ada',
+        leaseFencingToken: claim.leaseFencingToken,
+        status: 'progress',
+        verifiedProgress: 'Implemented route',
+        artifacts: ['server/index.ts'],
+        rejectedPaths: ['old-route'],
+        openQuestions: [],
+        nextCheck: 'verify 200',
+        idempotencyKey: 'http-detail-mcp-1',
+      },
+      'agent-atlas-ada',
+    )
+
+    await runSupervisor.executeRunCommand(okDisp.runId, {
+      command: 'reconcile',
+      reason: 'Complete run',
+      idempotencyKey: 'http-detail-recon-1',
+    })
+
+    const detailRes = await requestJson({
+      port,
+      path: `/api/v1/runs/${okDisp.runId}`,
+      headers: authHeaders,
+    })
+    assert.equal(detailRes.status, 200)
+    assert.equal(detailRes.headers['cache-control'], 'no-store')
+    assert.equal(detailRes.json.run.runId, okDisp.runId)
+    assert.equal(detailRes.json.run.state, 'completed')
+    assert.equal(detailRes.json.run.isReviewTask, true)
+    assert.equal(
+      detailRes.json.finalText,
+      'Report line 1\nToken: [redacted]\nReport line 3',
+    )
+    assert.equal(detailRes.json.handoffs.length, 1)
+    assert.deepEqual(detailRes.json.handoffs[0].details, {
+      artifacts: ['server/index.ts'],
+      rejectedPaths: ['old-route'],
+      openQuestions: [],
+      nextCheck: 'verify 200',
+    })
+    assert.ok(detailRes.json.activityEvents.length >= 3)
+  } finally {
+    await server.close()
+    registryStore.close()
+  }
+})
