@@ -234,6 +234,7 @@ function Run({
       aria-label={`Open run detail: ${row.taskLabel}`}
       onClick={() => onOpenDetail(row.runId)}
       onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
           onOpenDetail(row.runId)
