@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createSessionManager } from '../server/auth.ts'
 import { createDamPoller } from '../server/dam/poller.ts'
-import { createOfficeServer } from '../server/index.ts'
+import { createOfficeServer, parseBobTimeoutMs } from '../server/index.ts'
 
 const SECRET = 'test-bootstrap-secret-1234567890'
 
@@ -82,6 +82,20 @@ function makePoller() {
     ],
   })
 }
+
+test('parseBobTimeoutMs parses positive finite integers and falls back to 180_000', () => {
+  assert.equal(parseBobTimeoutMs(undefined), 180_000)
+  assert.equal(parseBobTimeoutMs(''), 180_000)
+  assert.equal(parseBobTimeoutMs('   '), 180_000)
+  assert.equal(parseBobTimeoutMs('0'), 180_000)
+  assert.equal(parseBobTimeoutMs('-5000'), 180_000)
+  assert.equal(parseBobTimeoutMs('12.5'), 180_000)
+  assert.equal(parseBobTimeoutMs('NaN'), 180_000)
+  assert.equal(parseBobTimeoutMs('Infinity'), 180_000)
+  assert.equal(parseBobTimeoutMs('abc'), 180_000)
+  assert.equal(parseBobTimeoutMs('300000'), 300_000)
+  assert.equal(parseBobTimeoutMs(' 600000 '), 600_000)
+})
 
 test('createOfficeServer refuses non-loopback bind host', () => {
   const poller = makePoller()

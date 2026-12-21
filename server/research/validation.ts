@@ -68,6 +68,17 @@ export function detectPromptOverride(texts: string[]): boolean {
   return texts.some((text) => PROMPT_OVERRIDE_PATTERNS.some((re) => re.test(text)))
 }
 
+export type RegisterFeedRequest = {
+  feedId?: string
+  projectId: string
+  name: string
+  sourceKind: 'rss' | 'repo_releases' | 'metrics' | 'manual'
+  scheduleOwner?: string
+  autonomyRequired: 1 | 4
+  enabled: boolean
+  lastContentHash: string | null
+}
+
 export type PrecheckFeedRequest = {
   contentHash: string
   isScheduled?: boolean
@@ -205,6 +216,50 @@ export function normalizeSignalKey(projectId: string, raw: string): string {
   return cleaned.startsWith(`${projectId.toLowerCase()}:`)
     ? cleaned
     : `${projectId.toLowerCase()}:${cleaned}`
+}
+
+const VALID_SOURCE_KINDS = new Set(['rss', 'repo_releases', 'metrics', 'manual'])
+
+export function validateRegisterFeedRequest(body: unknown): RegisterFeedRequest {
+  if (!isRecord(body)) {
+    throw new ResearchRequestError('Request body must be a JSON object')
+  }
+  const feedId = optionalString(body, 'feedId', 120)
+  const projectId = requireString(body, 'projectId', 120)
+  const name = sanitizeSummary(requireString(body, 'name', 200), 200)
+  const sourceKindRaw = requireString(body, 'sourceKind', 40)
+  if (!VALID_SOURCE_KINDS.has(sourceKindRaw)) {
+    throw new ResearchRequestError(
+      'sourceKind must be one of rss, repo_releases, metrics, manual',
+    )
+  }
+  const sourceKind = sourceKindRaw as RegisterFeedRequest['sourceKind']
+  const scheduleOwnerRaw = optionalString(body, 'scheduleOwner', 120)
+  const scheduleOwner = scheduleOwnerRaw ? sanitizeSummary(scheduleOwnerRaw, 120) : undefined
+
+  let autonomyRequired: 1 | 4 = sourceKind === 'manual' ? 1 : 4
+  if (body.autonomyRequired !== undefined) {
+    if (body.autonomyRequired !== 1 && body.autonomyRequired !== 4) {
+      throw new ResearchRequestError('autonomyRequired must be 1 or 4')
+    }
+    autonomyRequired = body.autonomyRequired
+  }
+  const enabled = optionalBoolean(body, 'enabled', true)
+  const lastContentHash =
+    body.lastContentHash === null
+      ? null
+      : (optionalString(body, 'lastContentHash', 200) ?? null)
+
+  return {
+    feedId,
+    projectId,
+    name,
+    sourceKind,
+    scheduleOwner,
+    autonomyRequired,
+    enabled,
+    lastContentHash,
+  }
 }
 
 export function validatePrecheckFeedRequest(body: unknown): PrecheckFeedRequest {

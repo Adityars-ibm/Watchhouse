@@ -412,7 +412,9 @@ test('inbox HTTP endpoints enforce deduplication, verification_failed blocking r
       },
     })
     assert.equal(keyMismatch.status, 409)
-    assert.deepEqual(keyMismatch.json, { error: 'conflict' })
+    assert.equal(keyMismatch.json.error, 'conflict')
+    assert.equal(typeof keyMismatch.json.message, 'string')
+    assert.ok(keyMismatch.json.message.length > 0)
 
     // Invalid option on a fresh request -> 422
     inboxService.createRequest(
@@ -434,7 +436,9 @@ test('inbox HTTP endpoints enforce deduplication, verification_failed blocking r
       },
     })
     assert.equal(badOpt.status, 422)
-    assert.deepEqual(badOpt.json, { error: 'policy_violation' })
+    assert.equal(badOpt.json.error, 'policy_violation')
+    assert.equal(typeof badOpt.json.message, 'string')
+    assert.ok(badOpt.json.message.length > 0)
   } finally {
     await server.close()
     registryStore.close()
@@ -740,12 +744,13 @@ test('createInboxRuntimeCallbacks verifies provider/room state and triggers reco
     assert.equal(roomRes.json.verified, true)
     const updatedRoom = roomsStore.getRoom('room-deadlock-1')
     assert.equal(updatedRoom?.phase, 'decided')
-    assert.equal(updatedRoom?.specAmendmentRequested, true)
+    // Only demo scope_change sets specAmendmentRequested = true; planning deadlock resolution must not.
+    assert.equal(updatedRoom?.specAmendmentRequested, false)
     const roomDecision = roomsStore.getDecisionByRoom('room-deadlock-1')
     assert.equal(roomDecision?.outcome, 'revise')
     assert.equal(roomDecision?.prVoteAuthority, false)
 
-    // 5. Re-verifying the now-decided room fails cleanly
+    // 5. Re-verifying the already-resolved deadlock request is idempotent and keeps resolved/verified state
     const reverify = await requestJson({
       port,
       path: '/api/v1/inbox/req-room-1/verify',
@@ -753,8 +758,24 @@ test('createInboxRuntimeCallbacks verifies provider/room state and triggers reco
       headers: authHeaders,
     })
     assert.equal(reverify.status, 200)
-    assert.equal(reverify.json.verified, false)
-    assert.match(reverify.json.request.verification.failureReason, /already decided/)
+    assert.equal(reverify.json.verified, true)
+    assert.equal(reverify.json.request.status, 'resolved')
+    assert.equal(reverify.json.request.verification.passed, true)
+    assert.equal(reverify.json.request.verification.failureReason, null)
+
+    // 6. GET /api/v1/inbox remains consistent (resolved request with resumeDispatched receipt)
+    const snapAfter = await requestJson({
+      port,
+      path: '/api/v1/inbox',
+      headers: authHeaders,
+    })
+    assert.equal(snapAfter.status, 200)
+    const roomReqAfter = snapAfter.json.requests.find((r) => r.id === 'req-room-1')
+    assert.equal(roomReqAfter?.status, 'resolved')
+    assert.equal(roomReqAfter?.verification.passed, true)
+    const roomReceipt = snapAfter.json.receipts.find((r) => r.requestId === 'req-room-1')
+    assert.equal(roomReceipt?.verified, true)
+    assert.equal(roomReceipt?.resumeDispatched, true)
   } finally {
     await server.close()
     registryStore.close()

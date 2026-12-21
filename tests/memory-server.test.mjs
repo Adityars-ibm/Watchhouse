@@ -306,7 +306,9 @@ test('memory HTTP & domain enforce replacement isolation, revoked scope, untrust
       },
     })
     assert.equal(blockPromote.status, 422)
-    assert.deepEqual(blockPromote.json, { error: 'policy_violation' })
+    assert.equal(blockPromote.json.error, 'policy_violation')
+    assert.equal(typeof blockPromote.json.message, 'string')
+    assert.ok(blockPromote.json.message.length > 0)
 
     // Promoting reviewed handoff to org_lesson requires sanitizedForCrossProject: true
     const unsanitized = await requestJson({
@@ -362,6 +364,73 @@ test('memory HTTP & domain enforce replacement isolation, revoked scope, untrust
     assert.equal(snapRes.json.onboardingReports[0].readOnly, true)
     assert.equal(snapRes.json.onboardingReports[0].unverifiedInferences.length, 1)
 
+    // 7b. Drift conflict HTTP routes: record, resolve, 401/400/404/403
+    const unauthDrift = await requestJson({
+      port,
+      path: '/api/v1/memory/drift-conflicts',
+      method: 'POST',
+      body: {},
+    })
+    assert.equal(unauthDrift.status, 401)
+
+    const badDrift = await requestJson({
+      port,
+      path: '/api/v1/memory/drift-conflicts',
+      method: 'POST',
+      headers: authHeaders,
+      body: { projectId: 'atlas' },
+    })
+    assert.equal(badDrift.status, 400)
+    assert.equal(badDrift.json.error, 'invalid_request')
+    assert.equal(typeof badDrift.json.message, 'string')
+
+    const createdDrift = await requestJson({
+      port,
+      path: '/api/v1/memory/drift-conflicts',
+      method: 'POST',
+      headers: authHeaders,
+      body: {
+        id: 'drift-http-1',
+        projectId: 'atlas',
+        title: 'API drift detected',
+        summary: 'Response payload omits version field.',
+        observedCodeRef: {
+          kind: 'code',
+          label: 'server/index.ts',
+          uri: null,
+          recordedAt: new Date(now).toISOString(),
+        },
+        approvedSpecRef: {
+          kind: 'spec',
+          label: 'openspec/specs/api/spec.md',
+          uri: null,
+          recordedAt: new Date(now).toISOString(),
+        },
+      },
+    })
+    assert.equal(createdDrift.status, 200)
+    assert.equal(createdDrift.json.id, 'drift-http-1')
+    assert.equal(createdDrift.json.status, 'unresolved')
+
+    const resolvedDrift = await requestJson({
+      port,
+      path: '/api/v1/memory/drift-conflicts/drift-http-1/resolve',
+      method: 'POST',
+      headers: authHeaders,
+    })
+    assert.equal(resolvedDrift.status, 200)
+    assert.equal(resolvedDrift.json.status, 'resolved')
+
+    const missingDrift = await requestJson({
+      port,
+      path: '/api/v1/memory/drift-conflicts/drift-does-not-exist/resolve',
+      method: 'POST',
+      headers: authHeaders,
+    })
+    assert.equal(missingDrift.status, 404)
+    assert.equal(missingDrift.json.error, 'not_found')
+    assert.equal(typeof missingDrift.json.message, 'string')
+
     // 8. Advance fake clock 31 days -> private notes expire automatically
     now += 31 * 86_400_000
     const afterExpiry = await requestJson({
@@ -391,6 +460,41 @@ test('memory HTTP & domain enforce replacement isolation, revoked scope, untrust
     assert.equal(revokedSnap.status, 200)
     assert.equal(revokedSnap.json.projects.some((p) => p.id === 'atlas'), false)
     assert.equal(revokedSnap.json.driftConflicts.length, 0)
+
+    const revokedDriftCreate = await requestJson({
+      port,
+      path: '/api/v1/memory/drift-conflicts',
+      method: 'POST',
+      headers: authHeaders,
+      body: {
+        projectId: 'atlas',
+        title: 'Unauthorized drift',
+        summary: 'Should be rejected.',
+        observedCodeRef: {
+          kind: 'code',
+          label: 'server/index.ts',
+          uri: null,
+          recordedAt: new Date(now).toISOString(),
+        },
+        approvedSpecRef: {
+          kind: 'spec',
+          label: 'openspec/specs/api/spec.md',
+          uri: null,
+          recordedAt: new Date(now).toISOString(),
+        },
+      },
+    })
+    assert.equal(revokedDriftCreate.status, 403)
+    assert.deepEqual(revokedDriftCreate.json, { error: 'forbidden' })
+
+    const revokedDriftResolve = await requestJson({
+      port,
+      path: '/api/v1/memory/drift-conflicts/drift-http-1/resolve',
+      method: 'POST',
+      headers: authHeaders,
+    })
+    assert.equal(revokedDriftResolve.status, 403)
+    assert.deepEqual(revokedDriftResolve.json, { error: 'forbidden' })
   } finally {
     await server.close()
     registryStore.close()
