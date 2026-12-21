@@ -876,7 +876,9 @@ test('HTTP validation, auth, origin, 404, 409, and 422 error responses', async (
       headers: { Cookie: ctx.cookie },
     })
     assert.equal(missingRoom.status, 404)
-    assert.deepEqual(missingRoom.json, { error: 'not_found' })
+    assert.equal(missingRoom.json.error, 'not_found')
+    assert.equal(typeof missingRoom.json.message, 'string')
+    assert.ok(missingRoom.json.message.length > 0)
 
     // 405 wrong method
     const badMethod = await requestJson({
@@ -929,7 +931,9 @@ test('HTTP validation, auth, origin, 404, 409, and 422 error responses', async (
       },
     })
     assert.equal(emptySummary.status, 400)
-    assert.deepEqual(emptySummary.json, { error: 'invalid_request' })
+    assert.equal(emptySummary.json.error, 'invalid_request')
+    assert.equal(typeof emptySummary.json.message, 'string')
+    assert.ok(emptySummary.json.message.length > 0)
 
     // 422 unsafe URI scheme in evidence
     const badUri = await requestJson({
@@ -982,7 +986,9 @@ test('HTTP validation, auth, origin, 404, 409, and 422 error responses', async (
       },
     })
     assert.equal(emptyRationale.status, 400)
-    assert.deepEqual(emptyRationale.json, { error: 'invalid_request' })
+    assert.equal(emptyRationale.json.error, 'invalid_request')
+    assert.equal(typeof emptyRationale.json.message, 'string')
+    assert.ok(emptyRationale.json.message.length > 0)
 
     // Verify migration 004 tables exist
     const tables = ctx.registryStore.db

@@ -84,8 +84,14 @@ export type MemoryService = {
     supersedesId?: string | null
     reviewerId?: string
   }): MemoryRecord
-  recordDriftConflict(input: Omit<DriftConflict, 'detectedAt' | 'status'> & { status?: DriftConflict['status'] }): DriftConflict
-  resolveDriftConflict(conflictId: string): DriftConflict
+  recordDriftConflict(
+    input: Omit<DriftConflict, 'id' | 'detectedAt' | 'status'> & {
+      id?: string
+      status?: DriftConflict['status']
+      ownerId?: string
+    },
+  ): DriftConflict
+  resolveDriftConflict(conflictId: string, ownerId?: string): DriftConflict
   saveOnboardingReport(report: Omit<OnboardingReport, 'readOnly' | 'scannedAt'> & { scannedAt?: string }): OnboardingReport
 }
 
@@ -638,10 +644,19 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
   }
 
   function recordDriftConflict(
-    input: Omit<DriftConflict, 'detectedAt' | 'status'> & { status?: DriftConflict['status'] },
+    input: Omit<DriftConflict, 'id' | 'detectedAt' | 'status'> & {
+      id?: string
+      status?: DriftConflict['status']
+      ownerId?: string
+    },
   ): DriftConflict {
+    if (input.ownerId !== undefined) {
+      ensureProjectAccess(input.ownerId, input.projectId)
+    }
+    const { ownerId: _ownerId, ...rest } = input
     const conflict: DriftConflict = {
-      ...input,
+      ...rest,
+      id: input.id ?? `drift-${randomUUID().slice(0, 8)}`,
       status: input.status ?? 'unresolved',
       detectedAt: new Date(clock()).toISOString(),
     }
@@ -649,10 +664,13 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
     return conflict
   }
 
-  function resolveDriftConflict(conflictId: string): DriftConflict {
+  function resolveDriftConflict(conflictId: string, ownerId?: string): DriftConflict {
     const existing = store.getDriftConflict(conflictId)
     if (!existing) {
       throw new MemoryNotFoundError(`Drift conflict "${conflictId}" not found`)
+    }
+    if (ownerId !== undefined) {
+      ensureProjectAccess(ownerId, existing.projectId)
     }
     const updated: DriftConflict = { ...existing, status: 'resolved' }
     store.upsertDriftConflict(updated)

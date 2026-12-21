@@ -641,3 +641,97 @@ test('send-to-planning preserves directImplementationBlocked and advisory-only s
     await ctx.close()
   }
 })
+
+test('POST /api/v1/research/feeds registers feeds and GET /api/v1/research preserves numeric tokensUsed and tokenCap', async () => {
+  const ctx = await setupServer({ atlasAutonomy: 4, beaconAutonomy: 1 })
+  try {
+    // 401 without auth
+    const unauth = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research/feeds',
+      method: 'POST',
+      body: { projectId: 'atlas', name: 'Releases', sourceKind: 'repo_releases' },
+    })
+    assert.equal(unauth.status, 401)
+
+    // 400 with invalid sourceKind includes sanitized message
+    const invalid = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research/feeds',
+      method: 'POST',
+      headers: { Cookie: ctx.cookie },
+      body: { projectId: 'atlas', name: 'Bad', sourceKind: 'invalid_kind' },
+    })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.json.error, 'invalid_request')
+    assert.equal(typeof invalid.json.message, 'string')
+    assert.ok(invalid.json.message.length > 0)
+
+    // 200 registers feed and allows precheck
+    const createdFeed = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research/feeds',
+      method: 'POST',
+      headers: { Cookie: ctx.cookie },
+      body: {
+        feedId: 'feed-http-1',
+        projectId: 'atlas',
+        name: 'GitHub Releases',
+        sourceKind: 'repo_releases',
+        scheduleOwner: 'nova',
+        autonomyRequired: 4,
+      },
+    })
+    assert.equal(createdFeed.status, 200)
+    assert.equal(createdFeed.json.feedId, 'feed-http-1')
+    assert.equal(createdFeed.json.projectId, 'atlas')
+    assert.equal(createdFeed.json.runsSubmitted, 0)
+
+    const precheck = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research/feeds/feed-http-1/precheck',
+      method: 'POST',
+      headers: { Cookie: ctx.cookie },
+      body: { contentHash: 'sha256:http-1' },
+    })
+    assert.equal(precheck.status, 200)
+    assert.equal(precheck.json.runSubmitted, true)
+    assert.equal(precheck.json.feed.runsSubmitted, 1)
+
+    // Ingest a signal with non-zero token usage so budgets[0] is populated
+    const ingested = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research/signals',
+      method: 'POST',
+      headers: { Cookie: ctx.cookie },
+      body: {
+        projectId: 'atlas',
+        title: 'Numeric token telemetry check',
+        normalizedSignalKey: 'numeric-token-check',
+        reach: 10,
+        impact: 2,
+        confidence: 0.9,
+        effort: 1,
+        source: 'github-issue-5',
+        estimatedTokens: 12_345,
+      },
+    })
+    assert.equal(ingested.status, 200)
+
+    // GET /api/v1/research must return numeric tokensUsed and tokenCap (never "[REDACTED]")
+    const snap = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research?projectId=atlas',
+      headers: { Cookie: ctx.cookie },
+    })
+    assert.equal(snap.status, 200)
+    assert.equal(snap.json.budgets.length, 1)
+    assert.equal(typeof snap.json.budgets[0].tokensUsed, 'number')
+    assert.equal(typeof snap.json.budgets[0].tokenCap, 'number')
+    assert.equal(snap.json.budgets[0].tokensUsed, 12_345)
+    assert.equal(snap.json.budgets[0].tokenCap, 250_000)
+    assert.equal(snap.text.includes('[REDACTED]'), false)
+  } finally {
+    await ctx.close()
+  }
+})

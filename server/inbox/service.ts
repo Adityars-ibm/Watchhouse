@@ -241,6 +241,11 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
     }
     ensureProjectAccess(ownerId, existing.projectId)
 
+    // Already resolved and verified: keep idempotent resolved state without overwriting.
+    if (existing.status === 'resolved' && existing.verification.passed !== false) {
+      return { request: existing, verified: true }
+    }
+
     let outcome: VerificationOutcome
     try {
       outcome = await verifier(existing)
@@ -250,12 +255,18 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
 
     const nowIso = new Date(clock()).toISOString()
     const passed = Boolean(outcome.passed)
+    const hasResolvedReceipt =
+      passed && existing.status === 'verification_failed'
+        ? store.getLatestResolvedReceiptForRequest(requestId) !== null
+        : false
 
     const updated: OwnerInboxRequest = {
       ...existing,
       status: passed
         ? existing.status === 'verification_failed'
-          ? 'waiting_owner'
+          ? hasResolvedReceipt
+            ? 'resolved'
+            : 'waiting_owner'
           : existing.status
         : 'verification_failed',
       verification: {
@@ -471,6 +482,13 @@ export function createInboxRuntimeCallbacks(options: InboxRuntimeCallbacksOption
           return { passed: false, failureReason: 'Linked design room project mismatch.' }
         }
         if (linkedRoom.phase === 'decided') {
+          if (request.status === 'resolved' && request.verification.passed !== false) {
+            return { passed: true }
+          }
+          const existingDecision = roomsStore.getDecisionByRoom(linkedRoom.id)
+          if (existingDecision?.decisionId.startsWith('dec-inbox-')) {
+            return { passed: true }
+          }
           return { passed: false, failureReason: 'Linked design room is already decided.' }
         }
         return { passed: true }
@@ -600,8 +618,6 @@ export function createInboxRuntimeCallbacks(options: InboxRuntimeCallbacksOption
         roomsStore.updateRoom({
           ...current,
           phase: 'decided',
-          specAmendmentRequested:
-            current.specAmendmentRequested || outcome === 'revise',
           updatedAt: nowIso,
         })
       })
