@@ -398,10 +398,57 @@ test('deduplication links corroborating sources to declined pitch as reconsidera
   }
 })
 
-test('weekly/open caps route overflow to backlog_overflow and exhausted budgets block new signals', async () => {
+test('weekly/open caps default to 20, honor env overrides and POST /api/v1/research/budgets, and promote backlog_overflow once capacity clears', async () => {
   const ctx = await setupServer()
   try {
-    for (let i = 1; i <= 4; i++) {
+    // 1. Default cap is 20 open / 20 weekly
+    const first = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research/signals',
+      method: 'POST',
+      headers: { Cookie: ctx.cookie },
+      body: {
+        projectId: 'atlas',
+        title: 'Proposal 1',
+        normalizedSignalKey: 'proposal-1',
+        reach: 50,
+        impact: 2,
+        confidence: 0.8,
+        effort: 4,
+        source: 'source-1',
+        estimatedSpendUsd: 2.5,
+        estimatedTokens: 50_000,
+      },
+    })
+    assert.equal(first.status, 200)
+    assert.equal(first.json.pitch.status, 'shortlisted')
+    assert.equal(first.json.budget.openCap, 20)
+    assert.equal(first.json.budget.weeklyCap, 20)
+
+    // 2. Unauthenticated POST /api/v1/research/budgets returns 401
+    const unauthCap = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research/budgets',
+      method: 'POST',
+      body: { projectId: 'atlas', openCap: 2, weeklyCap: 2 },
+    })
+    assert.equal(unauthCap.status, 401)
+
+    // 3. Lower project caps to 2 via POST /api/v1/research/budgets
+    const lowerCaps = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research/budgets',
+      method: 'POST',
+      headers: { Cookie: ctx.cookie },
+      body: { projectId: 'atlas', openCap: 2, weeklyCap: 2 },
+    })
+    assert.equal(lowerCaps.status, 200)
+    assert.equal(lowerCaps.json.openCap, 2)
+    assert.equal(lowerCaps.json.weeklyCap, 2)
+
+    // 2nd pitch shortlisted, 3rd lands in backlog_overflow, 4th exhausts $10 spend cap
+    let overflowPitchId = ''
+    for (let i = 2; i <= 4; i++) {
       const res = await requestJson({
         port: ctx.port,
         path: '/api/v1/research/signals',
@@ -421,15 +468,46 @@ test('weekly/open caps route overflow to backlog_overflow and exhausted budgets 
         },
       })
       assert.equal(res.status, 200)
-      if (i <= 3) {
+      if (i === 2) {
         assert.equal(res.json.pitch.status, 'shortlisted')
       } else {
         assert.equal(res.json.pitch.status, 'backlog_overflow')
-        assert.equal(res.json.budget.exhausted, true)
+        if (i === 3) overflowPitchId = res.json.pitch.pitchId
+        if (i === 4) assert.equal(res.json.budget.exhausted, true)
       }
     }
 
-    // 5th signal must be rejected because budget is exhausted (spendUsd 10 / 10)
+    // 4. Promoting backlog_overflow while at cap (2/2) fails with 422
+    const blockedPromote = await requestJson({
+      port: ctx.port,
+      path: `/api/v1/research/pitches/${overflowPitchId}/promote`,
+      method: 'POST',
+      headers: { Cookie: ctx.cookie },
+    })
+    assert.equal(blockedPromote.status, 422)
+
+    // 5. Raise cap to 3 and promote overflow pitch to shortlisted
+    const raiseCaps = await requestJson({
+      port: ctx.port,
+      path: '/api/v1/research/budgets',
+      method: 'POST',
+      headers: { Cookie: ctx.cookie },
+      body: { projectId: 'atlas', openCap: 3, weeklyCap: 3 },
+    })
+    assert.equal(raiseCaps.status, 200)
+    assert.equal(raiseCaps.json.openCap, 3)
+
+    const promoted = await requestJson({
+      port: ctx.port,
+      path: `/api/v1/research/pitches/${overflowPitchId}/promote`,
+      method: 'POST',
+      headers: { Cookie: ctx.cookie },
+    })
+    assert.equal(promoted.status, 200)
+    assert.equal(promoted.json.pitch.status, 'shortlisted')
+    assert.equal(promoted.json.budget.openPitches, 3)
+
+    // 6. 5th signal must be rejected because budget is exhausted (spendUsd 10 / 10)
     const blocked = await requestJson({
       port: ctx.port,
       path: '/api/v1/research/signals',
@@ -451,6 +529,43 @@ test('weekly/open caps route overflow to backlog_overflow and exhausted budgets 
     assert.equal(blocked.status, 422)
   } finally {
     await ctx.close()
+  }
+
+  // 7. Env overrides WATCHHOUSE_RESEARCH_OPEN_CAP / WATCHHOUSE_RESEARCH_WEEKLY_CAP
+  const prevOpen = process.env.WATCHHOUSE_RESEARCH_OPEN_CAP
+  const prevWeekly = process.env.WATCHHOUSE_RESEARCH_WEEKLY_CAP
+  process.env.WATCHHOUSE_RESEARCH_OPEN_CAP = '7'
+  process.env.WATCHHOUSE_RESEARCH_WEEKLY_CAP = '9'
+  try {
+    const envCtx = await setupServer()
+    try {
+      const res = await requestJson({
+        port: envCtx.port,
+        path: '/api/v1/research/signals',
+        method: 'POST',
+        headers: { Cookie: envCtx.cookie },
+        body: {
+          projectId: 'atlas',
+          title: 'Env cap pitch',
+          normalizedSignalKey: 'env-cap-pitch',
+          reach: 10,
+          impact: 1,
+          confidence: 0.5,
+          effort: 1,
+          source: 'env-test',
+        },
+      })
+      assert.equal(res.status, 200)
+      assert.equal(res.json.budget.openCap, 7)
+      assert.equal(res.json.budget.weeklyCap, 9)
+    } finally {
+      await envCtx.close()
+    }
+  } finally {
+    if (prevOpen === undefined) delete process.env.WATCHHOUSE_RESEARCH_OPEN_CAP
+    else process.env.WATCHHOUSE_RESEARCH_OPEN_CAP = prevOpen
+    if (prevWeekly === undefined) delete process.env.WATCHHOUSE_RESEARCH_WEEKLY_CAP
+    else process.env.WATCHHOUSE_RESEARCH_WEEKLY_CAP = prevWeekly
   }
 })
 

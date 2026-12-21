@@ -34,7 +34,11 @@ import {
   validateRollbackTraceRequest,
   validateSubmitVerdictRequest,
 } from './delivery/validation.ts'
-import { createOwnerInboxService, type OwnerInboxService } from './inbox/service.ts'
+import {
+  createInboxRuntimeCallbacks,
+  createOwnerInboxService,
+  type OwnerInboxService,
+} from './inbox/service.ts'
 import {
   InboxConflictError,
   InboxForbiddenError,
@@ -83,7 +87,9 @@ import {
   ResearchRequestError,
   validateIngestSignalRequest,
   validatePrecheckFeedRequest,
+  validatePromotePitchRequest,
   validateSendToPlanningRequest,
+  validateUpdateBudgetCapsRequest,
 } from './research/validation.ts'
 import { createRoomsService, type RoomsService } from './rooms/service.ts'
 import {
@@ -194,6 +200,8 @@ const DELIVERY_TRACE_ROLLBACK_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/rollb
 const RESEARCH_FEED_PRECHECK_RE = /^\/api\/v1\/research\/feeds\/([^/]+)\/precheck$/
 const RESEARCH_PITCH_SEND_TO_PLANNING_RE =
   /^\/api\/v1\/research\/pitches\/([^/]+)\/send-to-planning$/
+const RESEARCH_PITCH_PROMOTE_RE =
+  /^\/api\/v1\/research\/pitches\/([^/]+)\/promote$/
 
 function getSearchParams(req: IncomingMessage): URLSearchParams {
   return new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
@@ -1514,6 +1522,56 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (pathname === '/api/v1/research/budgets') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.research) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateUpdateBudgetCapsRequest(body)
+        sendJson(res, 200, options.research.updateBudgetCaps(parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const researchPromoteMatch = RESEARCH_PITCH_PROMOTE_RE.exec(pathname)
+    if (researchPromoteMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.research) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const pitchId = decodePathParam(researchPromoteMatch[1], 'pitchId')
+        const body = await readOptionalJsonBody(req)
+        const parsed = validatePromotePitchRequest(body)
+        sendJson(res, 200, options.research.promotePitch(pitchId, parsed))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
     const researchSendMatch = RESEARCH_PITCH_SEND_TO_PLANNING_RE.exec(pathname)
     if (researchSendMatch) {
       if (method !== 'POST') {
@@ -1940,14 +1998,36 @@ async function main(): Promise<void> {
     runStore,
     enabled: () => activeMcpEnabled(),
   })
+  const roomsStore = createRoomsStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
+  const inboxCallbacks = createInboxRuntimeCallbacks({
+    runStore,
+    runSupervisor,
+    roomsStore,
+    getProviderHealth: () => {
+      const provider = runtimeController.getState().provider
+      const health = poller.getHealth()
+      if (provider === 'bob') {
+        return bobAvailable
+          ? { ok: true }
+          : { ok: false, reason: 'Bob runtime is disabled.' }
+      }
+      if (!damServer) {
+        return { ok: false, reason: 'DAM server is not configured.' }
+      }
+      if (!poller.isReady() || !health.hasCompletedPoll) {
+        return { ok: false, reason: 'DAM provider is unavailable or has not completed a health poll.' }
+      }
+      return { ok: true }
+    },
+  })
   const inboxService = createOwnerInboxService({
     registryStore,
     runStore,
     store: memoryInboxStore,
-  })
-  const roomsStore = createRoomsStore({
-    db: registryStore.db,
-    transaction: registryStore.transaction,
+    ...inboxCallbacks,
   })
   const rooms = createRoomsService({
     isOwnerAuthorizedForProject,

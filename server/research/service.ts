@@ -19,8 +19,20 @@ import {
   ResearchPolicyError,
   type IngestSignalRequest,
   type PrecheckFeedRequest,
+  type PromotePitchRequest,
   type SendToPlanningRequest,
+  type UpdateBudgetCapsRequest,
 } from './validation.ts'
+
+export const DEFAULT_RESEARCH_OPEN_CAP = 20
+export const DEFAULT_RESEARCH_WEEKLY_CAP = 20
+
+function parseCapEnv(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback
+  const n = Number(raw.trim())
+  if (!Number.isInteger(n) || n < 1 || n > 1000) return fallback
+  return n
+}
 
 export type ResearchServiceOptions = {
   store: ResearchStore
@@ -57,11 +69,19 @@ export type SendToPlanningResult = {
   noOp: boolean
 }
 
+export type PromotePitchResult = {
+  pitch: ResearchPitch
+  budget: ResearchBudgetSummary
+  noOp: boolean
+}
+
 export type ResearchService = {
   getSnapshot(params?: { projectId?: string | null }): ResearchSnapshot
   precheckFeed(feedId: string, input: PrecheckFeedRequest): PrecheckFeedResult
   ingestSignal(input: IngestSignalRequest): IngestSignalResult
   sendToPlanning(pitchId: string, input?: SendToPlanningRequest): SendToPlanningResult
+  promotePitch(pitchId: string, input?: PromotePitchRequest): PromotePitchResult
+  updateBudgetCaps(input: UpdateBudgetCapsRequest): ResearchBudgetSummary
   recordScorecard(scorecard: {
     agentId: string
     projectId: string
@@ -118,8 +138,14 @@ export function createResearchService(options: ResearchServiceOptions): Research
     clock = Date.now,
     getProjectAutonomyLevel,
     getProjectName,
-    defaultOpenCap = 3,
-    defaultWeeklyCap = 3,
+    defaultOpenCap = parseCapEnv(
+      process.env.WATCHHOUSE_RESEARCH_OPEN_CAP,
+      DEFAULT_RESEARCH_OPEN_CAP,
+    ),
+    defaultWeeklyCap = parseCapEnv(
+      process.env.WATCHHOUSE_RESEARCH_WEEKLY_CAP,
+      DEFAULT_RESEARCH_WEEKLY_CAP,
+    ),
     defaultSpendCapUsd = 10,
     defaultTokenCap = 250_000,
   } = options
@@ -483,6 +509,80 @@ export function createResearchService(options: ResearchServiceOptions): Research
           store.saveIdempotency(input.idempotencyKey, 'send_to_planning', payloadHash, result)
         }
         return result
+      })
+    },
+
+    promotePitch(pitchId, input = {}) {
+      const payloadHash = hashRequestPayload({ pitchId, ...input })
+      return store.transaction(() => {
+        const cached = checkIdempotency<PromotePitchResult>(
+          store,
+          input.idempotencyKey,
+          'promote_pitch',
+          payloadHash,
+        )
+        if (cached) return { ...cached, noOp: true }
+
+        const existing = store.getPitch(pitchId)
+        if (!existing) {
+          throw new ResearchNotFoundError(`Research pitch ${pitchId} not found`)
+        }
+        if (existing.status === 'shortlisted') {
+          const budget = getOrCreateBudget(existing.projectId, existing.weekKey)
+          const summary = computeBudgetSummary(budget, store.listPitches(existing.projectId))
+          return { pitch: toPublicPitch(existing), budget: summary, noOp: true }
+        }
+        if (existing.status !== 'backlog_overflow') {
+          throw new ResearchPolicyError(
+            `Only backlog_overflow pitches can be promoted to shortlisted (current status: ${existing.status}).`,
+          )
+        }
+
+        const weekKey = getIsoWeekKey(clock())
+        const budget = getOrCreateBudget(existing.projectId, weekKey)
+        const currentSummary = computeBudgetSummary(budget, store.listPitches(existing.projectId))
+        if (
+          currentSummary.openPitches >= budget.openCap ||
+          currentSummary.weeklyPitches >= budget.weeklyCap
+        ) {
+          throw new ResearchPolicyError(
+            `Cannot promote pitch ${pitchId}: open/weekly cap reached (${currentSummary.openPitches}/${budget.openCap} open, ${currentSummary.weeklyPitches}/${budget.weeklyCap} weekly).`,
+          )
+        }
+
+        const updated: StoredResearchPitch = {
+          ...existing,
+          status: 'shortlisted',
+          weekKey,
+          untrustedExternal: true,
+          directImplementationBlocked: true,
+        }
+        store.updatePitch(updated)
+
+        const updatedSummary = computeBudgetSummary(budget, store.listPitches(existing.projectId))
+        const result: PromotePitchResult = {
+          pitch: toPublicPitch(updated),
+          budget: updatedSummary,
+          noOp: false,
+        }
+        if (input.idempotencyKey) {
+          store.saveIdempotency(input.idempotencyKey, 'promote_pitch', payloadHash, result)
+        }
+        return result
+      })
+    },
+
+    updateBudgetCaps(input) {
+      return store.transaction(() => {
+        const weekKey = input.weekKey ?? getIsoWeekKey(clock())
+        const budget = getOrCreateBudget(input.projectId, weekKey)
+        const updated: StoredResearchBudget = {
+          ...budget,
+          openCap: input.openCap,
+          weeklyCap: input.weeklyCap,
+        }
+        store.upsertBudget(updated)
+        return computeBudgetSummary(updated, store.listPitches(input.projectId))
       })
     },
 
