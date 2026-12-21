@@ -853,24 +853,41 @@ function RoomsWorkspace({
                 !activeRoom.decision &&
                 !isDeadlocked(activeRoom) && (
                   <section className="rooms-card">
-                    {isBlindRound(activeRoom) ? (
-                      <button
-                        className="btn"
-                        disabled={
-                          busy ||
-                          activeRoom.submissionStatuses.some(
-                            (s) => !s.submitted,
-                          )
-                        }
-                        onClick={() =>
-                          void load(async (signal) => {
-                            await client.reveal(activeRoom.id, signal)
-                          })
-                        }
-                      >
-                        Reveal responses
-                      </button>
-                    ) : (
+                    {isBlindRound(activeRoom) ? (() => {
+                      const hasMissing = activeRoom.submissionStatuses.some(
+                        (s) => !s.submitted,
+                      )
+                      const pastDeadline =
+                        Date.parse(activeRoom.deadlineAt) <= Date.now()
+                      const canForceReveal = hasMissing && pastDeadline
+                      return (
+                        <div className="rooms-stack">
+                          <button
+                            className="btn"
+                            disabled={busy || (hasMissing && !canForceReveal)}
+                            onClick={() =>
+                              void load(async (signal) => {
+                                await client.reveal(
+                                  activeRoom.id,
+                                  signal,
+                                  canForceReveal,
+                                )
+                              })
+                            }
+                          >
+                            {canForceReveal
+                              ? 'Force reveal (past deadline)'
+                              : 'Reveal responses'}
+                          </button>
+                          {hasMissing && !canForceReveal && (
+                            <p className="muted">
+                              Waiting for all required roles to submit before
+                              reveal. Force reveal unlocks after the deadline.
+                            </p>
+                          )}
+                        </div>
+                      )
+                    })() : (
                       <form
                         onSubmit={(e) => {
                           e.preventDefault()

@@ -1009,3 +1009,80 @@ test('reconcileRunInternal only appends supervisor activity events on state/usag
     h.close()
   }
 })
+
+test('dynamic capabilities getter and mcpHandoff enabled getter reflect runtime state changes', async () => {
+  let runtimeEnabled = false
+  let mcpEnabled = false
+  const h = createHarness({
+    capabilities: () =>
+      runtimeEnabled
+        ? { ...fullRunControlCapabilities(), mcpCallbacks: mcpEnabled }
+        : observerOnlyCapabilities(),
+    mcpEnabled: () => mcpEnabled,
+  })
+  try {
+    // Disabled initially
+    assert.equal(h.supervisor.getSnapshot().capabilities.runControl, false)
+    assert.throws(
+      () =>
+        h.supervisor.dispatch({
+          idempotencyKey: 'dyn-1',
+          projectId: 'atlas',
+          bindingId: 'agent-atlas-ada',
+          taskLabel: 'Blocked while disabled',
+        }),
+      RunControlForbiddenError,
+    )
+    assert.throws(
+      () =>
+        h.mcp.submitHandoff({
+          idempotencyKey: 'mcp-dyn-1',
+          runId: 'run-missing',
+          assignmentId: 'asgn-missing',
+          bindingId: 'agent-atlas-ada',
+          leaseFencingToken: 1,
+          status: 'progress',
+          verifiedProgress: 'hello',
+          artifacts: [],
+          rejectedPaths: [],
+          openQuestions: [],
+          nextCheck: 'next',
+        }),
+      RunControlForbiddenError,
+    )
+
+    // Enable runtime dynamically
+    runtimeEnabled = true
+    assert.equal(h.supervisor.getSnapshot().capabilities.runControl, true)
+    assert.equal(h.supervisor.getSnapshot().capabilities.mcpCallbacks, false)
+    const disp = h.supervisor.dispatch({
+      idempotencyKey: 'dyn-2',
+      projectId: 'atlas',
+      bindingId: 'agent-atlas-ada',
+      taskLabel: 'Allowed after switch',
+    })
+    assert.equal(disp.accepted, true)
+
+    // Enable MCP dynamically
+    mcpEnabled = true
+    assert.equal(h.supervisor.getSnapshot().capabilities.mcpCallbacks, true)
+    const claimed = await h.supervisor.claimAndExecuteNext('w-1')
+    assert.equal(claimed.claimed, true)
+    const handoff = h.mcp.submitHandoff({
+      idempotencyKey: 'mcp-dyn-2',
+      runId: claimed.run.runId,
+      assignmentId: claimed.run.assignmentId,
+      bindingId: claimed.run.bindingId,
+      leaseFencingToken: claimed.leaseFencingToken,
+      status: 'progress',
+      verifiedProgress: 'Dynamic MCP enabled',
+      artifacts: [],
+      rejectedPaths: [],
+      openQuestions: [],
+      nextCheck: 'done',
+    })
+    assert.equal(handoff.accepted, true)
+  } finally {
+    h.close()
+  }
+})

@@ -123,10 +123,17 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
     if (prior) {
       check(prior.digest === digest, 'Publication changed. Reconcile the existing attempt.')
       if (prior.receipt) return JSON.parse(String(prior.receipt))
-      const found =
-        path === '/git/trees' || path === '/git/commits'
-          ? { sha: (await api(base + path, body, guard)).sha }
-          : await recover?.()
+      let found: unknown
+      if (path === '/git/trees' || path === '/git/commits') {
+        const res = await api(base + path, body, guard)
+        check(
+          typeof res?.sha === 'string' && res.sha.length > 0,
+          'Uncertain GitHub operation. Check the remote before reconciliation.',
+        )
+        found = { sha: res.sha }
+      } else {
+        found = await recover?.()
+      }
       check(found, 'Uncertain GitHub operation. Check the remote before reconciliation.')
       db.prepare('UPDATE manager_writes SET receipt=? WHERE effect=?').run(
         JSON.stringify(found),
@@ -150,9 +157,16 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
     const key = t.repositoryId + ':issue:' + t.decision
     const receipt = await write(key, '/issues', { title: t.title, body }, guard, async () => {
       const user = await api('user')
+      const creatorFilter =
+        typeof user.login === 'string' && user.login
+          ? '&creator=' + encodeURIComponent(user.login)
+          : ''
+      const MAX_ISSUE_RECOVERY_PAGES = 10
       const found = []
-      for (let page = 1; ; page++) {
-        const list = await api(base + '/issues?state=all&per_page=100&page=' + page)
+      for (let page = 1; page <= MAX_ISSUE_RECOVERY_PAGES; page++) {
+        const list = await api(
+          base + '/issues?state=all&per_page=100' + creatorFilter + '&page=' + page,
+        )
         found.push(
           ...list.filter(
             (x: { user: { id: number }; body: string; title: string; pull_request?: unknown }) =>

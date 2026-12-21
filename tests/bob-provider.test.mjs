@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DamAdapterError } from '../server/dam/cli-adapter.ts'
@@ -9,6 +9,7 @@ import {
   DEFAULT_BOB_AGENTS,
   createBobRunProvider,
   formatBobAgentLabel,
+  sweepStaleGoalWorkspaces,
 } from '../server/runs/bob-run-provider.ts'
 import { createRuntimeController } from '../server/runtime-provider.ts'
 import { openRegistryStore } from '../server/store/sqlite-store.ts'
@@ -668,4 +669,283 @@ test('managed Bob workspace survives until exit and is cleaned on all terminal p
     assert.equal(existsSync(cwd), false)
     assert.ok(existsSync(join(workspaceRoot, 'bob-manager')))
   }
+})
+
+test('BobRunProvider supports configured project/binding workspaces with boundary checks and enableMcp opt-in', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'bob-ws-config-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const workspaceRoot = join(base, 'bob-root')
+  const allowedRoot = join(base, 'repos')
+  const projectRepo = join(allowedRoot, 'proj-a')
+  const bindingRepo = join(allowedRoot, 'binding-a')
+  const outsideRepo = join(base, 'outside')
+  mkdirSync(projectRepo, { recursive: true })
+  mkdirSync(bindingRepo, { recursive: true })
+  mkdirSync(outsideRepo, { recursive: true })
+
+  const spawns = []
+  const procs = []
+  const provider = createBobRunProvider({
+    allowedAgentIds: DEFAULT_BOB_AGENTS,
+    workspaceRoot,
+    projectWorkspaces: { 'proj-1': projectRepo, 'proj-outside': outsideRepo },
+    bindingWorkspaces: { 'bob-builder': bindingRepo },
+    allowedWorkspaceRoots: [allowedRoot],
+    enableMcp: true,
+    starter: (cmd, args, opts) => {
+      spawns.push({ cmd, args, opts })
+      const p = createMockProcess()
+      procs.push(p)
+      return p.handle
+    },
+  })
+
+  // Project workspace used, --disable-mcp omitted, directory preserved on exit
+  await provider.submit(makeSubmitInput({ runId: 'r-proj', projectId: 'proj-1' }))
+  assert.equal(spawns[0].opts.cwd, realpathSync(projectRepo))
+  assert.equal(spawns[0].args.includes('--disable-mcp'), false)
+  procs[0].emitStdout(`${JSON.stringify({ type: 'result', status: 'success', last_message: 'Done' })}\n`)
+  procs[0].emitExit(0)
+  assert.equal(existsSync(projectRepo), true)
+
+  // Binding workspace overrides project workspace
+  await provider.submit(
+    makeSubmitInput({
+      runId: 'r-bind',
+      projectId: 'proj-1',
+      bindingId: 'bob-builder',
+      damAgentId: 'bob-builder',
+    }),
+  )
+  assert.equal(spawns[1].opts.cwd, realpathSync(bindingRepo))
+
+  // Outside allowedWorkspaceRoots rejected with forbidden
+  await assert.rejects(
+    () => provider.submit(makeSubmitInput({ runId: 'r-out', projectId: 'proj-outside' })),
+    (err) => err instanceof DamAdapterError && err.code === 'forbidden',
+  )
+})
+
+test('BobRunProvider persists session metadata and recovers orphaned running runs on restart', async (t) => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'bob-persist-'))
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }))
+  const procs = []
+  const provider1 = createBobRunProvider({
+    allowedAgentIds: DEFAULT_BOB_AGENTS,
+    workspaceRoot,
+    starter: () => {
+      const p = createMockProcess()
+      procs.push(p)
+      return p.handle
+    },
+  })
+
+  await provider1.submit(makeSubmitInput({ runId: 'r-done' }))
+  procs[0].emitStdout(
+    `${JSON.stringify({
+      type: 'result',
+      status: 'success',
+      last_message: 'Finished cleanly',
+      stats: { session_costs: 0.01 },
+    })}\n`,
+  )
+  procs[0].emitExit(0)
+
+  // Submit another run and simulate hard crash before exit
+  await provider1.submit(makeSubmitInput({ runId: 'r-orphan' }))
+
+  // Restart with a fresh provider instance sharing workspaceRoot
+  const provider2 = createBobRunProvider({
+    allowedAgentIds: DEFAULT_BOB_AGENTS,
+    workspaceRoot,
+    starter: () => createMockProcess().handle,
+  })
+
+  const doneRec = await provider2.reconcile({
+    runId: 'r-done',
+    assignmentId: 'assign-1',
+    projectId: 'proj-1',
+    bindingId: 'bob-manager',
+    damSessionId: 'bob-r-done',
+  })
+  assert.equal(doneRec.found, true)
+  assert.equal(doneRec.state, 'completed')
+  assert.equal(doneRec.finalText, 'Finished cleanly')
+
+  const orphanRec = await provider2.reconcile({
+    runId: 'r-orphan',
+    assignmentId: 'assign-1',
+    projectId: 'proj-1',
+    bindingId: 'bob-manager',
+    damSessionId: 'bob-r-orphan',
+  })
+  assert.equal(orphanRec.found, true)
+  assert.equal(orphanRec.state, 'failed')
+  assert.match(orphanRec.summary ?? '', /interrupted by server restart/i)
+
+  // Never-started session still returns not found
+  const missingRec = await provider2.reconcile({
+    runId: 'r-never',
+    assignmentId: 'assign-1',
+    projectId: 'proj-1',
+    bindingId: 'bob-manager',
+    damSessionId: 'bob-r-never',
+  })
+  assert.deepEqual(missingRec, { found: false, damSessionId: null, state: 'unknown' })
+})
+
+test('sweepStaleGoalWorkspaces removes stale goal-* dirs, preserves fresh dirs, and skips symlinks', (t) => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'bob-sweep-'))
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }))
+  const agentDir = join(workspaceRoot, 'bob-manager')
+  const staleDir = join(agentDir, 'goal-stale1')
+  const freshDir = join(agentDir, 'goal-fresh1')
+  const keepDir = join(agentDir, 'other-dir')
+  const externalDir = join(workspaceRoot, 'external-target')
+  const symlinkDir = join(agentDir, 'goal-symlink')
+  mkdirSync(staleDir, { recursive: true })
+  mkdirSync(freshDir, { recursive: true })
+  mkdirSync(keepDir, { recursive: true })
+  mkdirSync(externalDir, { recursive: true })
+  symlinkSync(externalDir, symlinkDir)
+
+  const nowMs = Date.now()
+  const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000)
+  utimesSync(staleDir, twoHoursAgo, twoHoursAgo)
+
+  const removed = sweepStaleGoalWorkspaces(workspaceRoot, {
+    maxAgeMs: 60 * 60 * 1000,
+    clock: () => nowMs,
+  })
+  assert.equal(removed, 1)
+  assert.equal(existsSync(staleDir), false)
+  assert.equal(existsSync(freshDir), true)
+  assert.equal(existsSync(keepDir), true)
+  assert.equal(existsSync(externalDir), true)
+})
+
+test('BobRunProvider fires onSessionStateChange immediately on subprocess exit', async (t) => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'bob-exit-cb-'))
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }))
+  const events = []
+  const procs = []
+  const provider = createBobRunProvider({
+    allowedAgentIds: DEFAULT_BOB_AGENTS,
+    workspaceRoot,
+    onSessionStateChange: (ev) => events.push(ev),
+    starter: () => {
+      const p = createMockProcess()
+      procs.push(p)
+      return p.handle
+    },
+  })
+
+  await provider.submit(makeSubmitInput({ runId: 'r-cb-ok' }))
+  procs[0].emitStdout(`${JSON.stringify({ type: 'result', status: 'success', last_message: 'Done' })}\n`)
+  procs[0].emitExit(0)
+
+  await provider.submit(makeSubmitInput({ runId: 'r-cb-fail' }))
+  procs[1].emitExit(1)
+
+  assert.deepEqual(events, [
+    { runId: 'r-cb-ok', sessionId: 'bob-r-cb-ok', agentId: 'bob-manager', state: 'completed' },
+    { runId: 'r-cb-fail', sessionId: 'bob-r-cb-fail', agentId: 'bob-manager', state: 'failed' },
+  ])
+})
+
+test('createRuntimeController routes mid-flight dam -> bob -> dam strictly by session ID', async (t) => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'runtime-switch-'))
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }))
+  const store = openRegistryStore({ dbPath: ':memory:' })
+  t.after(() => store.close())
+
+  const damCalls = []
+  const bobProvider = createBobRunProvider({
+    allowedAgentIds: ['bob-manager'],
+    workspaceRoot,
+    starter: () => createMockProcess().handle,
+  })
+  const bobCliAdapter = createBobCliAdapter({ provider: bobProvider, getVersion: async () => '2.0.0' })
+  const damCliAdapter = {
+    listAgents: async () => [{ id: 'dam-1', name: 'DAM', state: 'idle' }],
+    listPendingApprovals: async () => [],
+    listSessions: async () => [],
+    getCliVersion: async () => '0.3.7',
+    getDetectedVersions: () => ({ cliVersion: '0.3.7', serverVersion: '0.3.7' }),
+  }
+  const damRunProvider = {
+    submit: async (input) => {
+      damCalls.push(`submit:${input.runId}`)
+      return { accepted: true, damSessionId: `dam-sess-${input.runId}` }
+    },
+    cancel: async (input) => {
+      damCalls.push(`cancel:${input.damSessionId}`)
+      return { confirmed: true, terminalState: 'cancelled' }
+    },
+    reconcile: async (input) => {
+      damCalls.push(`reconcile:${input.damSessionId}`)
+      return { found: true, damSessionId: input.damSessionId, state: 'running' }
+    },
+    getUsage: async (input) => {
+      damCalls.push(`getUsage:${input.damSessionId}`)
+      return { costMicros: 10, tokensUsed: 5, zeroCostModel: false }
+    },
+  }
+
+  const controller = createRuntimeController({
+    store,
+    initialProvider: 'dam',
+    bobAvailable: true,
+    damConfigured: true,
+    bobCliAdapter,
+    damCliAdapter,
+    bobRunProvider: bobProvider,
+    damRunProvider,
+  })
+
+  // Start on DAM, submit a DAM run
+  await controller.runProvider.submit(makeSubmitInput({ runId: 'd-1' }))
+  // Switch DAM -> Bob, submit a Bob run
+  controller.setProvider('bob')
+  await controller.runProvider.submit(makeSubmitInput({ runId: 'b-1' }))
+
+  // While on Bob: non-Bob session ID routes to DAM; null routes to active (Bob)
+  await controller.runProvider.reconcile({
+    runId: 'd-1',
+    assignmentId: 'a',
+    projectId: 'proj-1',
+    bindingId: 'dam-1',
+    damSessionId: 'dam-sess-d-1',
+  })
+  assert.ok(damCalls.includes('reconcile:dam-sess-d-1'))
+
+  const nullOnBob = await controller.runProvider.reconcile({
+    runId: 'b-1',
+    assignmentId: 'a',
+    projectId: 'proj-1',
+    bindingId: 'bob-manager',
+    damSessionId: null,
+  })
+  assert.equal(nullOnBob.damSessionId, 'bob-b-1')
+
+  // Switch Bob -> DAM: bob-* session ID still routes to Bob; null routes to active (DAM)
+  controller.setProvider('dam')
+  const bobOnDam = await controller.runProvider.reconcile({
+    runId: 'b-1',
+    assignmentId: 'a',
+    projectId: 'proj-1',
+    bindingId: 'bob-manager',
+    damSessionId: 'bob-b-1',
+  })
+  assert.equal(bobOnDam.damSessionId, 'bob-b-1')
+  assert.equal(damCalls.includes('reconcile:bob-b-1'), false)
+
+  await controller.runProvider.reconcile({
+    runId: 'd-null',
+    assignmentId: 'a',
+    projectId: 'proj-1',
+    bindingId: 'dam-1',
+    damSessionId: null,
+  })
+  assert.ok(damCalls.includes('reconcile:null'))
 })

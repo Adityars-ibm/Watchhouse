@@ -15,16 +15,30 @@ import type {
 import type { RegistryStore } from '../store/sqlite-store.ts'
 import {
   ResearchConflictError,
+  ResearchForbiddenError,
   ResearchNotFoundError,
   ResearchPolicyError,
   type IngestSignalRequest,
   type PrecheckFeedRequest,
+  type PromotePitchRequest,
   type SendToPlanningRequest,
+  type UpdateBudgetCapsRequest,
 } from './validation.ts'
+
+export const DEFAULT_RESEARCH_OPEN_CAP = 20
+export const DEFAULT_RESEARCH_WEEKLY_CAP = 20
+
+function parseCapEnv(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback
+  const n = Number(raw.trim())
+  if (!Number.isInteger(n) || n < 1 || n > 1000) return fallback
+  return n
+}
 
 export type ResearchServiceOptions = {
   store: ResearchStore
   registryStore?: RegistryStore
+  isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   clock?: () => number
   getProjectAutonomyLevel?: (projectId: string) => number
   getProjectName?: (projectId: string) => string | null
@@ -57,11 +71,27 @@ export type SendToPlanningResult = {
   noOp: boolean
 }
 
+export type PromotePitchResult = {
+  pitch: ResearchPitch
+  budget: ResearchBudgetSummary
+  noOp: boolean
+}
+
 export type ResearchService = {
-  getSnapshot(params?: { projectId?: string | null }): ResearchSnapshot
-  precheckFeed(feedId: string, input: PrecheckFeedRequest): PrecheckFeedResult
-  ingestSignal(input: IngestSignalRequest): IngestSignalResult
-  sendToPlanning(pitchId: string, input?: SendToPlanningRequest): SendToPlanningResult
+  getSnapshot(params?: { projectId?: string | null; ownerId?: string }): ResearchSnapshot
+  precheckFeed(feedId: string, input: PrecheckFeedRequest, ownerId?: string): PrecheckFeedResult
+  ingestSignal(input: IngestSignalRequest, ownerId?: string): IngestSignalResult
+  sendToPlanning(
+    pitchId: string,
+    input?: SendToPlanningRequest,
+    ownerId?: string,
+  ): SendToPlanningResult
+  promotePitch(
+    pitchId: string,
+    input?: PromotePitchRequest,
+    ownerId?: string,
+  ): PromotePitchResult
+  updateBudgetCaps(input: UpdateBudgetCapsRequest, ownerId?: string): ResearchBudgetSummary
   recordScorecard(scorecard: {
     agentId: string
     projectId: string
@@ -115,14 +145,27 @@ export function createResearchService(options: ResearchServiceOptions): Research
   const {
     store,
     registryStore,
+    isOwnerAuthorizedForProject = () => true,
     clock = Date.now,
     getProjectAutonomyLevel,
     getProjectName,
-    defaultOpenCap = 3,
-    defaultWeeklyCap = 3,
+    defaultOpenCap = parseCapEnv(
+      process.env.WATCHHOUSE_RESEARCH_OPEN_CAP,
+      DEFAULT_RESEARCH_OPEN_CAP,
+    ),
+    defaultWeeklyCap = parseCapEnv(
+      process.env.WATCHHOUSE_RESEARCH_WEEKLY_CAP,
+      DEFAULT_RESEARCH_WEEKLY_CAP,
+    ),
     defaultSpendCapUsd = 10,
     defaultTokenCap = 250_000,
   } = options
+
+  function ensureProjectAccess(ownerId: string, projectId: string): void {
+    if (!isOwnerAuthorizedForProject(ownerId, projectId)) {
+      throw new ResearchForbiddenError('Owner is not authorized for project')
+    }
+  }
 
   function resolveProjectName(projectId: string, supplied?: string): string {
     if (supplied) return supplied
@@ -204,15 +247,28 @@ export function createResearchService(options: ResearchServiceOptions): Research
 
   return {
     getSnapshot(params) {
+      const ownerId = params?.ownerId ?? 'local-owner'
       const projectId = params?.projectId?.trim() || undefined
-      const feeds = store.listFeeds(projectId)
-      const storedPitches = store.listPitches(projectId)
-      const storedBudgets = store.listBudgets(projectId)
-      const scorecards = store.listScorecards(projectId).map((s) => ({
-        ...s,
-        advisoryOnly: true as const,
-        autoPromotionAllowed: false as const,
-      }))
+      if (projectId) {
+        ensureProjectAccess(ownerId, projectId)
+      }
+      const feeds = store
+        .listFeeds(projectId)
+        .filter((f) => isOwnerAuthorizedForProject(ownerId, f.projectId))
+      const storedPitches = store
+        .listPitches(projectId)
+        .filter((p) => isOwnerAuthorizedForProject(ownerId, p.projectId))
+      const storedBudgets = store
+        .listBudgets(projectId)
+        .filter((b) => isOwnerAuthorizedForProject(ownerId, b.projectId))
+      const scorecards = store
+        .listScorecards(projectId)
+        .filter((s) => isOwnerAuthorizedForProject(ownerId, s.projectId))
+        .map((s) => ({
+          ...s,
+          advisoryOnly: true as const,
+          autoPromotionAllowed: false as const,
+        }))
 
       const pitchesByProject = new Map<string, StoredResearchPitch[]>()
       for (const p of storedPitches) {
@@ -228,7 +284,9 @@ export function createResearchService(options: ResearchServiceOptions): Research
       const projectMap = new Map<string, string>()
       if (registryStore) {
         for (const p of registryStore.getSnapshot().projects) {
-          projectMap.set(p.id, p.name)
+          if (isOwnerAuthorizedForProject(ownerId, p.id)) {
+            projectMap.set(p.id, p.name)
+          }
         }
       }
       for (const f of feeds) {
@@ -262,7 +320,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
       }
     },
 
-    precheckFeed(feedId, input) {
+    precheckFeed(feedId, input, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload({ feedId, ...input })
       return store.transaction(() => {
         const cached = checkIdempotency<PrecheckFeedResult>(
@@ -277,6 +335,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
         if (!feed) {
           throw new ResearchNotFoundError(`Research feed ${feedId} not found`)
         }
+        ensureProjectAccess(ownerId, feed.projectId)
         if (!feed.enabled) {
           throw new ResearchPolicyError(`Research feed ${feedId} is disabled.`)
         }
@@ -315,7 +374,8 @@ export function createResearchService(options: ResearchServiceOptions): Research
       })
     },
 
-    ingestSignal(input) {
+    ingestSignal(input, ownerId = 'local-owner') {
+      ensureProjectAccess(ownerId, input.projectId)
       const payloadHash = hashRequestPayload(input)
       return store.transaction(() => {
         const cached = checkIdempotency<IngestSignalResult>(
@@ -448,7 +508,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
       })
     },
 
-    sendToPlanning(pitchId, input = {}) {
+    sendToPlanning(pitchId, input = {}, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload({ pitchId, ...input })
       return store.transaction(() => {
         const cached = checkIdempotency<SendToPlanningResult>(
@@ -463,6 +523,7 @@ export function createResearchService(options: ResearchServiceOptions): Research
         if (!existing) {
           throw new ResearchNotFoundError(`Research pitch ${pitchId} not found`)
         }
+        ensureProjectAccess(ownerId, existing.projectId)
 
         const updated: StoredResearchPitch = {
           ...existing,
@@ -483,6 +544,82 @@ export function createResearchService(options: ResearchServiceOptions): Research
           store.saveIdempotency(input.idempotencyKey, 'send_to_planning', payloadHash, result)
         }
         return result
+      })
+    },
+
+    promotePitch(pitchId, input = {}, ownerId = 'local-owner') {
+      const payloadHash = hashRequestPayload({ pitchId, ...input })
+      return store.transaction(() => {
+        const cached = checkIdempotency<PromotePitchResult>(
+          store,
+          input.idempotencyKey,
+          'promote_pitch',
+          payloadHash,
+        )
+        if (cached) return { ...cached, noOp: true }
+
+        const existing = store.getPitch(pitchId)
+        if (!existing) {
+          throw new ResearchNotFoundError(`Research pitch ${pitchId} not found`)
+        }
+        ensureProjectAccess(ownerId, existing.projectId)
+        if (existing.status === 'shortlisted') {
+          const budget = getOrCreateBudget(existing.projectId, existing.weekKey)
+          const summary = computeBudgetSummary(budget, store.listPitches(existing.projectId))
+          return { pitch: toPublicPitch(existing), budget: summary, noOp: true }
+        }
+        if (existing.status !== 'backlog_overflow') {
+          throw new ResearchPolicyError(
+            `Only backlog_overflow pitches can be promoted to shortlisted (current status: ${existing.status}).`,
+          )
+        }
+
+        const weekKey = getIsoWeekKey(clock())
+        const budget = getOrCreateBudget(existing.projectId, weekKey)
+        const currentSummary = computeBudgetSummary(budget, store.listPitches(existing.projectId))
+        if (
+          currentSummary.openPitches >= budget.openCap ||
+          currentSummary.weeklyPitches >= budget.weeklyCap
+        ) {
+          throw new ResearchPolicyError(
+            `Cannot promote pitch ${pitchId}: open/weekly cap reached (${currentSummary.openPitches}/${budget.openCap} open, ${currentSummary.weeklyPitches}/${budget.weeklyCap} weekly).`,
+          )
+        }
+
+        const updated: StoredResearchPitch = {
+          ...existing,
+          status: 'shortlisted',
+          weekKey,
+          untrustedExternal: true,
+          directImplementationBlocked: true,
+        }
+        store.updatePitch(updated)
+
+        const updatedSummary = computeBudgetSummary(budget, store.listPitches(existing.projectId))
+        const result: PromotePitchResult = {
+          pitch: toPublicPitch(updated),
+          budget: updatedSummary,
+          noOp: false,
+        }
+        if (input.idempotencyKey) {
+          store.saveIdempotency(input.idempotencyKey, 'promote_pitch', payloadHash, result)
+        }
+        return result
+      })
+    },
+
+    updateBudgetCaps(input, ownerId = 'local-owner') {
+      ensureProjectAccess(ownerId, input.projectId)
+      return store.transaction(() => {
+        const weekKey = input.weekKey ?? getIsoWeekKey(clock())
+        const budget = getOrCreateBudget(input.projectId, weekKey)
+        const updated: StoredResearchBudget = {
+          ...budget,
+          openCap: input.openCap,
+          weeklyCap: input.weeklyCap,
+        }
+        store.upsertBudget(updated)
+        return computeBudgetSummary(updated, store.listPitches(input.projectId))
       })
     },
 

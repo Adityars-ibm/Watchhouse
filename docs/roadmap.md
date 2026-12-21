@@ -2,21 +2,21 @@
 
 [Product spec](../SPEC.md) · [Astra UI + safe backend spec](SPEC_ASTRA_UI.md) · [Neon backend spec](SPEC_NEON_BACKEND.md) · [Neon brief](../NEON_HANDOFF.md) · [Shared interface](../contracts/README.md) · [Original prototype](../openspec/changes/prototype-watchhouse/tasks.md)
 
-**Starting point** — The prototype and one-shot DAM helper exist. All nine changes below are planned and unimplemented. Assignment is proposed ownership, not an indication that a collaborator has started. Use each tasks.md as the progress record. A checked task needs evidence. No external tickets or PRs were created.
+**Status** — All nine OpenSpec packages (`01`–`09`, Milestones A–F) plus project onboarding (`add-project-onboarding`) are implemented and archived under `openspec/changes/archive/`. The remaining active OpenSpec proposal is `add-manager-orchestration`. Use each archived `tasks.md` as the historical record.
 
 ## Work split
 
 | ID | OpenSpec change | Proposed owner | Depends on |
 | --- | --- | --- | --- |
-| 01 | [dam-observer](../openspec/changes/add-dam-observer/proposal.md) · [scenarios](../openspec/changes/add-dam-observer/specs/dam-observer/spec.md) · [tasks](../openspec/changes/add-dam-observer/tasks.md) | Codex | None |
-| 02 | [live-office](../openspec/changes/add-live-office/proposal.md) · [scenarios](../openspec/changes/add-live-office/specs/live-office/spec.md) · [tasks](../openspec/changes/add-live-office/tasks.md) | Neon | None for fixture development. 01 for live acceptance |
-| 03 | [team-registry](../openspec/changes/add-team-registry/proposal.md) · [scenarios](../openspec/changes/add-team-registry/specs/team-registry/spec.md) · [tasks](../openspec/changes/add-team-registry/tasks.md) | Codex + Neon | 01 for discovery. 02 for UI integration |
-| 04 | [run-control](../openspec/changes/add-run-control/proposal.md) · [scenarios](../openspec/changes/add-run-control/specs/run-control/spec.md) · [tasks](../openspec/changes/add-run-control/tasks.md) | Codex + Neon | 01, 03 and 02 for controls |
-| 05 | [team-memory](../openspec/changes/add-team-memory/proposal.md) · [scenarios](../openspec/changes/add-team-memory/specs/team-memory/spec.md) · [tasks](../openspec/changes/add-team-memory/tasks.md) | Codex + Neon | 03. 04 for run handoffs |
-| 06 | [owner-inbox](../openspec/changes/add-owner-inbox/proposal.md) · [scenarios](../openspec/changes/add-owner-inbox/specs/owner-inbox/spec.md) · [tasks](../openspec/changes/add-owner-inbox/tasks.md) | Neon + Codex | 02 for UI. 03 for project/policy rules. 04 for verified resume |
-| 07 | [design-rooms](../openspec/changes/add-design-rooms/proposal.md) · [scenarios](../openspec/changes/add-design-rooms/specs/design-rooms/spec.md) · [tasks](../openspec/changes/add-design-rooms/tasks.md) | Neon + Codex | 04, 05, 06 |
-| 08 | [governed-delivery](../openspec/changes/add-governed-delivery/proposal.md) · [scenarios](../openspec/changes/add-governed-delivery/specs/governed-delivery/spec.md) · [tasks](../openspec/changes/add-governed-delivery/tasks.md) | Codex + Neon | 03, 04, 05, 06, 07 |
-| 09 | [bounded-research](../openspec/changes/add-bounded-research/proposal.md) · [scenarios](../openspec/changes/add-bounded-research/specs/bounded-research/spec.md) · [tasks](../openspec/changes/add-bounded-research/tasks.md) | Codex + Neon | 04, 05, 07. 08 for delivery receipts and outcome scorecards |
+| 01 | [dam-observer](../openspec/changes/archive/2026-12-19-add-dam-observer/proposal.md) · [scenarios](../openspec/changes/archive/2026-12-19-add-dam-observer/specs/dam-observer/spec.md) · [tasks](../openspec/changes/archive/2026-12-19-add-dam-observer/tasks.md) | Codex | None |
+| 02 | [live-office](../openspec/changes/archive/2026-12-19-add-live-office/proposal.md) · [scenarios](../openspec/changes/archive/2026-12-19-add-live-office/specs/live-office/spec.md) · [tasks](../openspec/changes/archive/2026-12-19-add-live-office/tasks.md) | Neon | None for fixture development. 01 for live acceptance |
+| 03 | [team-registry](../openspec/changes/archive/2026-12-19-add-team-registry/proposal.md) · [scenarios](../openspec/changes/archive/2026-12-19-add-team-registry/specs/team-registry/spec.md) · [tasks](../openspec/changes/archive/2026-12-19-add-team-registry/tasks.md) | Codex + Neon | 01 for discovery. 02 for UI integration |
+| 04 | [run-control](../openspec/changes/archive/2026-12-19-add-run-control/proposal.md) · [scenarios](../openspec/changes/archive/2026-12-19-add-run-control/specs/run-control/spec.md) · [tasks](../openspec/changes/archive/2026-12-19-add-run-control/tasks.md) | Codex + Neon | 01, 03 and 02 for controls |
+| 05 | [team-memory](../openspec/changes/archive/2026-12-19-add-team-memory/proposal.md) · [scenarios](../openspec/changes/archive/2026-12-19-add-team-memory/specs/team-memory/spec.md) · [tasks](../openspec/changes/archive/2026-12-19-add-team-memory/tasks.md) | Codex + Neon | 03. 04 for run handoffs |
+| 06 | [owner-inbox](../openspec/changes/archive/2026-12-19-add-owner-inbox/proposal.md) · [scenarios](../openspec/changes/archive/2026-12-19-add-owner-inbox/specs/owner-inbox/spec.md) · [tasks](../openspec/changes/archive/2026-12-19-add-owner-inbox/tasks.md) | Neon + Codex | 02 for UI. 03 for project/policy rules. 04 for verified resume |
+| 07 | [design-rooms](../openspec/changes/archive/2026-12-19-add-design-rooms/proposal.md) · [scenarios](../openspec/changes/archive/2026-12-19-add-design-rooms/specs/design-rooms/spec.md) · [tasks](../openspec/changes/archive/2026-12-19-add-design-rooms/tasks.md) | Neon + Codex | 04, 05, 06 |
+| 08 | [governed-delivery](../openspec/changes/archive/2026-12-19-add-governed-delivery/proposal.md) · [scenarios](../openspec/changes/archive/2026-12-19-add-governed-delivery/specs/governed-delivery/spec.md) · [tasks](../openspec/changes/archive/2026-12-19-add-governed-delivery/tasks.md) | Codex + Neon | 03, 04, 05, 06, 07 |
+| 09 | [bounded-research](../openspec/changes/archive/2026-12-19-add-bounded-research/proposal.md) · [scenarios](../openspec/changes/archive/2026-12-19-add-bounded-research/specs/bounded-research/spec.md) · [tasks](../openspec/changes/archive/2026-12-19-add-bounded-research/tasks.md) | Codex + Neon | 04, 05, 07. 08 for delivery receipts and outcome scorecards |
 
 ## Sequence and acceptance
 

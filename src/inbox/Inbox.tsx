@@ -120,6 +120,7 @@ function Queue({
     live ? null : fixture(),
   )
   const [busy, setBusy] = useState(false)
+  const [authRequired, setAuthRequired] = useState(false)
   const [error, setError] = useState('')
   const [decision, setDecision] = useState<Decision | null>(null)
   const current = useRef<AbortController | null>(null)
@@ -139,6 +140,7 @@ function Queue({
     const { signal } = controller
     setBusy(true)
     setError('')
+    setAuthRequired(false)
     setDecision(null)
     try {
       if (intent) {
@@ -183,6 +185,7 @@ function Queue({
       setData(null)
       if (err instanceof ApiError && [401, 403].includes(err.status)) {
         retryKeys.current.clear()
+        setAuthRequired(err.status === 401)
         setError(err.message)
       } else {
         setError(
@@ -228,6 +231,60 @@ function Queue({
         <div role="alert" className="notice">
           {error}
         </div>
+      )}
+      {live && authRequired && (
+        <form
+          className="rc-login rc-panel"
+          autoComplete="off"
+          onSubmit={async (e) => {
+            e.preventDefault()
+            if (busy) return
+            const input = e.currentTarget.querySelector('input')
+            if (!input) return
+            const secret = input.value
+            input.value = ''
+            if (!secret) return
+            setBusy(true)
+            setError('')
+            try {
+              const res = await fetch('/api/v1/auth/session', {
+                method: 'POST',
+                cache: 'no-store',
+                credentials: 'same-origin',
+                redirect: 'error',
+                headers: { Authorization: 'Bearer ' + secret },
+              })
+              if (res.status === 200 || res.status === 204) {
+                setAuthRequired(false)
+                setBusy(false)
+                void update()
+                return
+              }
+              setError(
+                res.status === 401 || res.status === 403
+                  ? 'Invalid owner secret or request rejected. Try again.'
+                  : 'Unable to start owner session.',
+              )
+            } catch {
+              setError('Unable to reach Watchhouse backend.')
+            } finally {
+              setBusy(false)
+            }
+          }}
+        >
+          <label>
+            Owner secret
+            <input
+              type="password"
+              autoComplete="off"
+              required
+              disabled={busy}
+            />
+          </label>
+          <button className="btn primary" disabled={busy}>
+            Start owner session
+          </button>
+        </form>
       )}
       {data && (
         <>

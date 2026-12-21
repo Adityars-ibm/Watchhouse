@@ -34,7 +34,11 @@ import {
   validateRollbackTraceRequest,
   validateSubmitVerdictRequest,
 } from './delivery/validation.ts'
-import { createOwnerInboxService, type OwnerInboxService } from './inbox/service.ts'
+import {
+  createInboxRuntimeCallbacks,
+  createOwnerInboxService,
+  type OwnerInboxService,
+} from './inbox/service.ts'
 import {
   InboxConflictError,
   InboxForbiddenError,
@@ -83,7 +87,9 @@ import {
   ResearchRequestError,
   validateIngestSignalRequest,
   validatePrecheckFeedRequest,
+  validatePromotePitchRequest,
   validateSendToPlanningRequest,
+  validateUpdateBudgetCapsRequest,
 } from './research/validation.ts'
 import { createRoomsService, type RoomsService } from './rooms/service.ts'
 import {
@@ -194,6 +200,8 @@ const DELIVERY_TRACE_ROLLBACK_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/rollb
 const RESEARCH_FEED_PRECHECK_RE = /^\/api\/v1\/research\/feeds\/([^/]+)\/precheck$/
 const RESEARCH_PITCH_SEND_TO_PLANNING_RE =
   /^\/api\/v1\/research\/pitches\/([^/]+)\/send-to-planning$/
+const RESEARCH_PITCH_PROMOTE_RE =
+  /^\/api\/v1\/research\/pitches\/([^/]+)\/promote$/
 
 function getSearchParams(req: IncomingMessage): URLSearchParams {
   return new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
@@ -1275,6 +1283,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
           200,
           options.delivery.getSnapshot({
             projectId: params.get('projectId'),
+            ownerId: session.ownerId,
           }),
         )
       } catch (err) {
@@ -1300,7 +1309,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       try {
         const body = await readJsonBody(req)
         const parsed = validateCreateTraceRequest(body)
-        sendJson(res, 200, options.delivery.createTrace(parsed))
+        sendJson(res, 200, options.delivery.createTrace(parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1324,7 +1333,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       try {
         const body = await readJsonBody(req)
         const parsed = validateRegisterPrRequest(body)
-        sendJson(res, 200, options.delivery.registerPr(parsed))
+        sendJson(res, 200, await options.delivery.registerPr(parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1350,7 +1359,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const prId = decodePathParam(deliveryVerdictsMatch[1], 'prId')
         const body = await readJsonBody(req)
         const parsed = validateSubmitVerdictRequest(body)
-        sendJson(res, 200, options.delivery.submitVerdict(prId, parsed))
+        sendJson(res, 200, await options.delivery.submitVerdict(prId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1376,7 +1385,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const prId = decodePathParam(deliveryQueueMergeMatch[1], 'prId')
         const body = await readOptionalJsonBody(req)
         const parsed = validateQueueMergeRequest(body)
-        sendJson(res, 200, options.delivery.queueMerge(prId, parsed))
+        sendJson(res, 200, await options.delivery.queueMerge(prId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1402,7 +1411,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const changeId = decodePathParam(deliveryArchiveMatch[1], 'changeId')
         const body = await readOptionalJsonBody(req)
         const parsed = validateArchiveTraceRequest(body)
-        sendJson(res, 200, options.delivery.archiveTrace(changeId, parsed))
+        sendJson(res, 200, await options.delivery.archiveTrace(changeId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1428,7 +1437,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const changeId = decodePathParam(deliveryRollbackMatch[1], 'changeId')
         const body = await readOptionalJsonBody(req)
         const parsed = validateRollbackTraceRequest(body)
-        sendJson(res, 200, options.delivery.rollbackTrace(changeId, parsed))
+        sendJson(res, 200, await options.delivery.rollbackTrace(changeId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1456,6 +1465,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
           200,
           options.research.getSnapshot({
             projectId: params.get('projectId'),
+            ownerId: session.ownerId,
           }),
         )
       } catch (err) {
@@ -1483,7 +1493,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const feedId = decodePathParam(researchPrecheckMatch[1], 'feedId')
         const body = await readJsonBody(req)
         const parsed = validatePrecheckFeedRequest(body)
-        sendJson(res, 200, options.research.precheckFeed(feedId, parsed))
+        sendJson(res, 200, options.research.precheckFeed(feedId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1507,7 +1517,57 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       try {
         const body = await readJsonBody(req)
         const parsed = validateIngestSignalRequest(body)
-        sendJson(res, 200, options.research.ingestSignal(parsed))
+        sendJson(res, 200, options.research.ingestSignal(parsed, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/research/budgets') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.research) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateUpdateBudgetCapsRequest(body)
+        sendJson(res, 200, options.research.updateBudgetCaps(parsed, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const researchPromoteMatch = RESEARCH_PITCH_PROMOTE_RE.exec(pathname)
+    if (researchPromoteMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.research) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const pitchId = decodePathParam(researchPromoteMatch[1], 'pitchId')
+        const body = await readOptionalJsonBody(req)
+        const parsed = validatePromotePitchRequest(body)
+        sendJson(res, 200, options.research.promotePitch(pitchId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1533,7 +1593,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const pitchId = decodePathParam(researchSendMatch[1], 'pitchId')
         const body = await readOptionalJsonBody(req)
         const parsed = validateSendToPlanningRequest(body)
-        sendJson(res, 200, options.research.sendToPlanning(pitchId, parsed))
+        sendJson(res, 200, options.research.sendToPlanning(pitchId, parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1730,10 +1790,39 @@ async function main(): Promise<void> {
     ? bobAgentsEnv
     : [...DEFAULT_BOB_AGENTS, ...(managerEnabled ? ['bob-architect'] : [])]
 
+  const bobWorkspaceRoot = process.env.WATCHHOUSE_BOB_WORKSPACE_ROOT?.trim() || undefined
+  const bobEnableMcp = process.env.WATCHHOUSE_BOB_ENABLE_MCP === '1'
+  const bobAllowedRoots = (process.env.WATCHHOUSE_BOB_ALLOWED_ROOTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  let bobProjectWorkspaces: Record<string, string> | undefined
+  if (process.env.WATCHHOUSE_BOB_PROJECT_WORKSPACES?.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(process.env.WATCHHOUSE_BOB_PROJECT_WORKSPACES)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const entries = Object.entries(parsed).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string',
+        )
+        bobProjectWorkspaces = Object.fromEntries(entries)
+      }
+    } catch {
+      console.warn('Ignoring invalid WATCHHOUSE_BOB_PROJECT_WORKSPACES JSON')
+    }
+  }
+  let onBobSessionExit: ((runId: string) => void) | undefined
+
   const bobRunProvider = createBobRunProvider({
     allowedAgentIds: bobAgents,
     bindingToAgentId,
     defaultTimeoutMs: 180_000,
+    ...(bobWorkspaceRoot ? { workspaceRoot: bobWorkspaceRoot } : {}),
+    ...(bobProjectWorkspaces ? { projectWorkspaces: bobProjectWorkspaces } : {}),
+    ...(bobAllowedRoots.length > 0 ? { allowedWorkspaceRoots: bobAllowedRoots } : {}),
+    enableMcp: bobEnableMcp,
+    onSessionStateChange: (event) => {
+      onBobSessionExit?.(event.runId)
+    },
   })
   const bobCliAdapter = createBobCliAdapter({
     provider: bobRunProvider,
@@ -1851,6 +1940,12 @@ async function main(): Promise<void> {
     transaction: registryStore.transaction,
   })
   const runtime = () => runtimeController.getState().provider
+  const activeRuntimeEnabled = () =>
+    runtime() === 'bob'
+      ? bobAvailable
+      : runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0
+  const activeMcpEnabled = () =>
+    runtime() === 'bob' ? bobAvailable && bobEnableMcp : runControlEnabled
   const runProvider = runtimeController.runProvider
   const enforceBudgetLimits = process.env.WATCHHOUSE_ENFORCE_BUDGETS === '1'
   const memoryInboxStore = createMemoryInboxStore({
@@ -1878,25 +1973,64 @@ async function main(): Promise<void> {
         : completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
     getMemoryContext: runMemoryHooks.getMemoryContext,
     onPrivateNote: runMemoryHooks.onPrivateNote,
-    capabilities:
-      runControlEnabled || bobAvailable
-        ? fullRunControlCapabilities()
+    capabilities: () =>
+      activeRuntimeEnabled()
+        ? {
+            ...fullRunControlCapabilities(),
+            mcpCallbacks: activeMcpEnabled(),
+          }
         : observerOnlyCapabilities(),
     enforceBudgetLimits: enforceBudgetLimits || bobAvailable,
   })
+  onBobSessionExit = (runId) => {
+    void runSupervisor.reconcileRunInternal(runId).catch((error) => {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: 'error',
+          event: 'run_worker_exit_reconcile_error',
+          runId,
+          error: error instanceof Error ? error.message : 'unknown',
+        }),
+      )
+    })
+  }
   const mcpHandoff = createMcpHandoffService({
     registryStore,
     runStore,
-    enabled: runControlEnabled,
-  })
-  const inboxService = createOwnerInboxService({
-    registryStore,
-    runStore,
-    store: memoryInboxStore,
+    enabled: () => activeMcpEnabled(),
   })
   const roomsStore = createRoomsStore({
     db: registryStore.db,
     transaction: registryStore.transaction,
+  })
+  const inboxCallbacks = createInboxRuntimeCallbacks({
+    runStore,
+    runSupervisor,
+    roomsStore,
+    getProviderHealth: () => {
+      const provider = runtimeController.getState().provider
+      const health = poller.getHealth()
+      if (provider === 'bob') {
+        return bobAvailable
+          ? { ok: true }
+          : { ok: false, reason: 'Bob runtime is disabled.' }
+      }
+      if (!damServer) {
+        return { ok: false, reason: 'DAM server is not configured.' }
+      }
+      if (!poller.isReady() || !health.hasCompletedPoll) {
+        return { ok: false, reason: 'DAM provider is unavailable or has not completed a health poll.' }
+      }
+      return { ok: true }
+    },
+  })
+  const inboxService = createOwnerInboxService({
+    isOwnerAuthorizedForProject,
+    registryStore,
+    runStore,
+    store: memoryInboxStore,
+    ...inboxCallbacks,
   })
   const rooms = createRoomsService({
     isOwnerAuthorizedForProject,
@@ -1909,18 +2043,52 @@ async function main(): Promise<void> {
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
-  const githubRepo = process.env.WATCHHOUSE_GITHUB_REPO?.trim()
+  const defaultGithubRepo = process.env.WATCHHOUSE_GITHUB_REPO?.trim() || null
+  const githubRepo = defaultGithubRepo ?? undefined
+  const githubAdaptersByRepo = new Map<string, ReturnType<typeof createGitHubDeliveryAdapter>>()
+  const resolveProjectGithubRepo = (projectId: string): string | null => {
+    try {
+      const row = registryStore.db
+        .prepare('SELECT review_json FROM project_intake WHERE project_id = ? AND owner_id = ?')
+        .get(projectId, ownerId) as { review_json?: string } | undefined
+      if (row?.review_json) {
+        const parsed = JSON.parse(row.review_json) as {
+          report?: { repository?: { name?: string } }
+        }
+        const name = parsed?.report?.repository?.name?.trim()
+        if (name) return name
+      }
+    } catch {
+      // Ignore malformed intake metadata and fall back to env / fail closed.
+    }
+    return defaultGithubRepo
+  }
   const delivery = createDeliveryService({
     canQueueGoal: (project,change,prId)=>manager?.canQueue(project,change,prId)??false,
+    isOwnerAuthorizedForProject,
     store: deliveryStore,
     registryStore,
-    adapter: githubRepo ? createGitHubDeliveryAdapter({ repo: githubRepo }) : undefined,
+    resolveAdapter: (projectId) => {
+      const repo = resolveProjectGithubRepo(projectId)
+      if (!repo) {
+        throw new DeliveryPolicyError(
+          `No GitHub repository configured for project "${projectId}". Configure a repository during onboarding or set WATCHHOUSE_GITHUB_REPO.`,
+        )
+      }
+      let cached = githubAdaptersByRepo.get(repo)
+      if (!cached) {
+        cached = createGitHubDeliveryAdapter({ repo })
+        githubAdaptersByRepo.set(repo, cached)
+      }
+      return cached
+    },
   })
   const researchStore = createResearchStore({
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
   const research = createResearchService({
+    isOwnerAuthorizedForProject,
     store: researchStore,
     registryStore,
   })
@@ -1990,8 +2158,9 @@ async function main(): Promise<void> {
     getRuntime: () => runtimeController.getState(),
     setRuntime: async (provider) => {
       const next = runtimeController.setProvider(provider)
-      poller.setDisabled?.(next.provider === 'dam' && !damServer)
-      if (next.provider === 'bob' || damServer) {
+      const nextDisabled = next.provider === 'dam' && !damServer
+      poller.resetForProviderSwitch?.(nextDisabled)
+      if (!nextDisabled) {
         await poller.pollOnce()
       }
       return next
@@ -2027,10 +2196,6 @@ async function main(): Promise<void> {
 
   let drainTimer: ReturnType<typeof setInterval> | undefined
   let reconcileTimer: ReturnType<typeof setInterval> | undefined
-  const activeRuntimeEnabled = () =>
-    runtimeController.getState().provider === 'bob'
-      ? bobAvailable
-      : runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0
   if (bobAvailable || (runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0)) {
     const recoverOrphans = (): void => {
       try {

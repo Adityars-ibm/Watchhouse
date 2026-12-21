@@ -9,8 +9,11 @@ import type {
 import { hashRequestPayload } from '../registry/validation.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
 import type { MemoryInboxStore, StoredInboxReceipt } from '../store/memory-inbox-store.ts'
+import type { RoomsStore } from '../store/rooms-store.ts'
 import type { RunControlStore } from '../store/run-control-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
+import type { MeetingDecision } from '../../contracts/rooms-v1.ts'
+import type { RunSupervisor } from '../runs/supervisor.ts'
 import {
   InboxConflictError,
   InboxForbiddenError,
@@ -417,4 +420,193 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
     replyToRequest,
     verifyRequest,
   }
+}
+
+export type InboxRuntimeCallbacksOptions = {
+  runStore: RunControlStore
+  runSupervisor: Pick<
+    RunSupervisor,
+    'reconcileRunInternal' | 'executeRunCommand' | 'executeProjectCommand'
+  >
+  roomsStore: RoomsStore
+  getProviderHealth: () => { ok: boolean; reason?: string }
+  clock?: () => number
+}
+
+const ROOM_OPTION_OUTCOMES: Record<string, MeetingDecision['outcome']> = {
+  'require-revision': 'revise',
+  revise: 'revise',
+  defer: 'defer',
+  decline: 'decline',
+  accept: 'accept',
+  approve: 'accept',
+}
+
+export function createInboxRuntimeCallbacks(options: InboxRuntimeCallbacksOptions): {
+  verifier: NonNullable<OwnerInboxServiceOptions['verifier']>
+  onResumeRun: NonNullable<OwnerInboxServiceOptions['onResumeRun']>
+} {
+  const {
+    runStore,
+    runSupervisor,
+    roomsStore,
+    getProviderHealth,
+    clock = Date.now,
+  } = options
+
+  function findLinkedRoom(request: OwnerInboxRequest) {
+    return (
+      roomsStore
+        .listRooms(request.projectId)
+        .find((r) => r.escalatedInboxRequestId === request.id) ?? null
+    )
+  }
+
+  function verifier(request: OwnerInboxRequest): VerificationOutcome {
+    const linkedRoom = findLinkedRoom(request)
+
+    if (request.verification.kind === 'manual_attestation') {
+      if (linkedRoom) {
+        if (linkedRoom.projectId !== request.projectId) {
+          return { passed: false, failureReason: 'Linked design room project mismatch.' }
+        }
+        if (linkedRoom.phase === 'decided') {
+          return { passed: false, failureReason: 'Linked design room is already decided.' }
+        }
+        return { passed: true }
+      }
+      if (request.linkedRunIds.length > 0) {
+        for (const runId of request.linkedRunIds) {
+          const run = runStore.getRun(runId)
+          if (!run || run.projectId !== request.projectId) {
+            return { passed: false, failureReason: `Linked run "${runId}" not found.` }
+          }
+        }
+      }
+      return { passed: true }
+    }
+
+    const health = getProviderHealth()
+    if (!health.ok) {
+      return {
+        passed: false,
+        failureReason: health.reason ?? 'Runtime provider is unavailable or unhealthy.',
+      }
+    }
+
+    for (const runId of request.linkedRunIds) {
+      const run = runStore.getRun(runId)
+      if (!run || run.projectId !== request.projectId) {
+        return {
+          passed: false,
+          failureReason: `Linked run "${runId}" not found for project "${request.projectId}".`,
+        }
+      }
+    }
+
+    return { passed: true }
+  }
+
+  async function onResumeRun({
+    request,
+    resumeCommandId,
+    optionId,
+    actor,
+  }: {
+    request: OwnerInboxRequest
+    resumeCommandId: string
+    optionId: string
+    actor: string
+  }): Promise<void> {
+    for (const runId of request.linkedRunIds) {
+      const run = runStore.getRun(runId)
+      if (!run || run.projectId !== request.projectId) continue
+
+      if (optionId === 'cancel') {
+        if (
+          run.state !== 'completed' &&
+          run.state !== 'failed' &&
+          run.state !== 'cancelled' &&
+          run.state !== 'cancel_requested'
+        ) {
+          await runSupervisor.executeRunCommand(
+            runId,
+            {
+              command: 'cancel',
+              confirmed: true,
+              reason: 'Cancelled via Owner Inbox decision',
+              idempotencyKey: `${resumeCommandId}-${runId}`,
+            },
+            actor,
+          )
+        }
+      } else if (optionId === 'reconcile') {
+        await runSupervisor.reconcileRunInternal(runId)
+      } else if (optionId === 'resume' || optionId === 'approve') {
+        if (run.state === 'reconciling' || run.state === 'unknown') {
+          await runSupervisor.reconcileRunInternal(runId)
+        } else if (run.state === 'paused' || run.state === 'blocked') {
+          runSupervisor.executeProjectCommand(
+            request.projectId,
+            {
+              command: 'resume',
+              confirmed: true,
+              reason: 'Resumed via Owner Inbox decision',
+              idempotencyKey: `${resumeCommandId}-${request.projectId}-resume`,
+            },
+            actor,
+          )
+        }
+      } else if (optionId === 'pause') {
+        if (run.state === 'running' || run.state === 'waiting') {
+          runSupervisor.executeProjectCommand(
+            request.projectId,
+            {
+              command: 'pause',
+              confirmed: true,
+              reason: 'Paused via Owner Inbox decision',
+              idempotencyKey: `${resumeCommandId}-${request.projectId}-pause`,
+            },
+            actor,
+          )
+        }
+      }
+    }
+
+    const linkedRoom = findLinkedRoom(request)
+    const outcome = ROOM_OPTION_OUTCOMES[optionId]
+    if (linkedRoom && outcome && linkedRoom.phase !== 'decided') {
+      const nowIso = new Date(clock()).toISOString()
+      roomsStore.transaction(() => {
+        const current = roomsStore.getRoom(linkedRoom.id)
+        if (!current || current.phase === 'decided') return
+        const existingDecision = roomsStore.getDecisionByRoom(current.id)
+        if (!existingDecision) {
+          roomsStore.insertDecision(current.id, {
+            decisionId: `dec-inbox-${randomUUID()}`,
+            outcome,
+            rationale: sanitizeSummary(
+              `Owner resolved escalated Inbox request "${request.id}" with "${optionId}".`,
+              280,
+            ),
+            dissent: [],
+            revisitTrigger: outcome === 'defer' ? 'Owner review requested' : null,
+            decidedBy: actor,
+            decidedAt: nowIso,
+            actionItems: [],
+            prVoteAuthority: false,
+          })
+        }
+        roomsStore.updateRoom({
+          ...current,
+          phase: 'decided',
+          specAmendmentRequested:
+            current.specAmendmentRequested || outcome === 'revise',
+          updatedAt: nowIso,
+        })
+      })
+    }
+  }
+
+  return { verifier, onResumeRun }
 }

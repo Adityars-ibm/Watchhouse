@@ -468,7 +468,11 @@ async function amendmentWalkthrough(t, afterMerge) {
   const h = fixture(t, 2)
   const id = h.project.id
   const ds = createDeliveryStore(h.store)
-  const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry })
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
   const intent = { projectId: id, title: 'Mail', decisionId: 'decision', summary: 'Agreed' }
   const accepted = {
     id: 'r',
@@ -543,9 +547,9 @@ async function amendmentWalkthrough(t, afterMerge) {
   async function humanMerge(prId) {
     const pr = ds.getPr(prId)
     await assert.rejects(publish('verify'), /Review and CI/)
-    delivery.registerPr({ ...pr, ciPassed: true, ownerDecisionSatisfied: true })
+    await delivery.registerPr({ ...pr, ciPassed: true, ownerDecisionSatisfied: true })
     for (const reviewerId of ['qa', 'security'])
-      delivery.submitVerdict(prId, {
+      await delivery.submitVerdict(prId, {
         ...pr,
         reviewerId,
         role: reviewerId,
@@ -557,7 +561,7 @@ async function amendmentWalkthrough(t, afterMerge) {
         scopeChecked: 'Acceptance',
         omissions: [],
       })
-    assert.throws(
+    await assert.rejects(
       () => delivery.queueMerge(prId, { actor: 'merge_service', mergeNow: true }),
       /human merge/,
     )
@@ -904,4 +908,121 @@ test('oversized outputs pause with a specific reason and support retry', async (
   await h.run()
   h.tick()
   assert.equal(h.status().goal.status, 'active')
+})
+
+test('sensitive goals are blocked by canQueue() at L3/L4 and use riskCategory security in Inbox', (t) => {
+  for (const level of [3, 4]) {
+    const h = fixture(t, level)
+    const inboxStore = createMemoryInboxStore({
+      db: h.store.db,
+      transaction: h.store.transaction,
+      clock: h.options.clock,
+    })
+    const inbox = createOwnerInboxService({
+      registryStore: h.store,
+      store: inboxStore,
+      clock: h.options.clock,
+    })
+    h.options.inbox = inbox
+    h.options.github = {}
+    const mgr = createManager(h.options)
+    const v0 = mgr.command('local-owner', { action: 'status', projectId: h.project.id })
+    mgr.command('local-owner', {
+      action: 'apply',
+      projectId: h.project.id,
+      key: randomUUID(),
+      provider: v0.provider,
+      registry: v0.registry,
+      revision: v0.revision,
+      policy: { ...defaults, mode: 'Goal-driven' },
+    })
+    const v1 = mgr.command('local-owner', { action: 'status', projectId: h.project.id })
+    mgr.command('local-owner', {
+      action: 'start',
+      projectId: h.project.id,
+      key: randomUUID(),
+      provider: v1.provider,
+      registry: v1.registry,
+      revision: v1.revision,
+      title: 'Rotate production credentials',
+    })
+    mgr.tick()
+    const goal = mgr.command('local-owner', { action: 'status', projectId: h.project.id }).goal
+    assert.equal(goal.pending, 'manager')
+    const req = inbox.getSnapshot('local-owner').requests.find((r) => r.id === goal.request)
+    assert.ok(req, 'expected Inbox request for sensitive step')
+    assert.equal(req.riskCategory, 'security')
+    assert.equal(mgr.canQueue(h.project.id, 'goal-' + goal.id, 'pr-1'), false)
+  }
+})
+
+test('githubWorkspace validates replay sha and bounds issue recovery pagination', async (t) => {
+  const { store } = fixture(t)
+  // 1. Replay of /git/trees without string sha fails closed
+  const target = {
+    repositoryId: '8',
+    repo: 'test/project',
+    title: 'Test',
+    summary: 'Review',
+    decision: 'd-sha',
+    change: 'c-sha',
+  }
+  let treeCalls = 0
+  const badShaRemote = githubWorkspace(store.db, target.repo, 'fixture', async (url, req) => {
+    if (req.method === 'POST' && url.endsWith('/git/trees')) {
+      treeCalls++
+      if (treeCalls === 1) throw new Error('timeout')
+      return Response.json({})
+    }
+    if (url.endsWith('/repos/test/project')) {
+      return Response.json({ id: 8, full_name: target.repo, default_branch: 'main' })
+    }
+    if (url.includes('/commits/main')) {
+      return Response.json({ sha: 'a'.repeat(40), commit: { tree: { sha: 'b'.repeat(40) } } })
+    }
+    return Response.json({ id: 3, login: 'bot' })
+  })
+  const implRaw = JSON.stringify({
+    files: [{ path: 'src/sha-check.js', content: 'export const ok = true\n' }],
+  })
+  await assert.rejects(
+    () => badShaRemote.publish(target, 'implementation', implRaw, 1, () => {}),
+    /timeout/,
+  )
+  await assert.rejects(
+    () => badShaRemote.publish(target, 'implementation', implRaw, 1, () => {}),
+    /Uncertain GitHub operation/,
+  )
+
+  // 2. Issue recovery stops after 10 full pages without looping forever
+  let pagesFetched = 0
+  const issueTarget = {
+    repositoryId: '8',
+    repo: 'test/project',
+    title: 'Never found',
+    summary: 'Review',
+    decision: 'd-pages',
+  }
+  const pagedRemote = githubWorkspace(store.db, issueTarget.repo, 'fixture', async (url, req) => {
+    if (req.method === 'POST') throw new Error('timeout')
+    if (url.endsWith('/user')) return Response.json({ id: 3, login: 'bot' })
+    if (url.includes('/issues?')) {
+      pagesFetched++
+      return Response.json(
+        Array.from({ length: 100 }, (_, i) => ({
+          number: pagesFetched * 100 + i,
+          user: { id: 3 },
+          title: 'Other',
+          body: 'Other',
+        })),
+      )
+    }
+    return Response.json({ id: 8, full_name: issueTarget.repo, default_branch: 'main' })
+  })
+  await assert.rejects(() => pagedRemote.issue(issueTarget, () => {}), /timeout/)
+  await assert.rejects(
+    () => pagedRemote.issue(issueTarget, () => {}),
+    /Uncertain GitHub operation/,
+  )
+  assert.equal(pagesFetched, 10)
 })

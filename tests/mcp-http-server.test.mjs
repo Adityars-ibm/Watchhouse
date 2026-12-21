@@ -169,3 +169,112 @@ test('MCP HTTP handler enforces bearer auth, initialize, tools/list, and anti-sp
     await new Promise((r) => srv.close(r))
   }
 })
+
+test('MCP watchhouse_submit_pr_verdict rejects cross-project PR access', async () => {
+  const verdictCalls = []
+  const handler = createWatchhouseMcpHandler({
+    tokens: [
+      {
+        token: TOKEN_A,
+        bindingId: 'agent-1',
+        participantId: 'ada',
+        projectId: 'atlas',
+        role: 'qa',
+      },
+    ],
+    deliveryService: {
+      getSnapshot({ projectId }) {
+        const all = [
+          { prId: 'pr-atlas-1', projectId: 'atlas' },
+          { prId: 'pr-other-1', projectId: 'other-project' },
+        ]
+        return {
+          candidates: projectId ? all.filter((c) => c.projectId === projectId) : all,
+        }
+      },
+      async submitVerdict(prId, payload) {
+        verdictCalls.push({ prId, payload })
+        return {
+          candidate: {
+            prId,
+            changeId: 'chg-1',
+            projectId: 'atlas',
+            peerReviewCheck: 'pending',
+            eligibleApprovalCount: 1,
+            requiredApprovals: 2,
+            hasSecurityVeto: false,
+            mergeQueueStatus: 'blocked',
+            unresolvedBlockers: [],
+          },
+          verdict: {
+            verdictId: 'vrd-1',
+            reviewerId: payload.reviewerId,
+            verdict: payload.verdict,
+            eligible: true,
+            ineligibilityReason: null,
+          },
+          noOp: false,
+        }
+      },
+    },
+  })
+
+  const srv = http.createServer((req, res) => {
+    void handler.handleRequest(req, res)
+  })
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+  const { port } = srv.address()
+
+  try {
+    const baseArgs = {
+      role: 'qa',
+      verdict: 'approve',
+      headSha: 'abc1234',
+      baseSha: 'base123',
+      specDigest: 'sha256:s1',
+      policyVersion: 'v1',
+      scopeChecked: 'tests',
+    }
+
+    // Cross-project PR must be denied with 403 and never invoke submitVerdict
+    const denied = await post(
+      port,
+      '/api/v1/mcp/rpc',
+      {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'watchhouse_submit_pr_verdict',
+          arguments: { prId: 'pr-other-1', ...baseArgs },
+        },
+      },
+      { Authorization: `Bearer ${TOKEN_A}` },
+    )
+    assert.equal(denied.status, 403)
+    const deniedJson = JSON.parse(denied.body)
+    assert.equal(deniedJson.error?.code, -32003)
+    assert.equal(verdictCalls.length, 0)
+
+    // Same-project PR succeeds
+    const allowed = await post(
+      port,
+      '/api/v1/mcp/rpc',
+      {
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: {
+          name: 'watchhouse_submit_pr_verdict',
+          arguments: { prId: 'pr-atlas-1', ...baseArgs },
+        },
+      },
+      { Authorization: `Bearer ${TOKEN_A}` },
+    )
+    assert.equal(allowed.status, 200)
+    assert.equal(verdictCalls.length, 1)
+    assert.equal(verdictCalls[0].prId, 'pr-atlas-1')
+  } finally {
+    await new Promise((r) => srv.close(r))
+  }
+})
