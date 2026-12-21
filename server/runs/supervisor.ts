@@ -20,7 +20,7 @@ import { hashRequestPayload } from '../registry/validation.ts'
 import type { MemoryInboxStore } from '../store/memory-inbox-store.ts'
 import type { RunControlStore, RunRecord } from '../store/run-control-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
-import type { PlanningContext, RunProviderAdapter } from './provider.ts'
+import type { PlanningContext, ProviderMemoryContext, RunProviderAdapter } from './provider.ts'
 import {
   RunControlConflictError,
   RunControlForbiddenError,
@@ -66,6 +66,15 @@ export type RunSupervisorOptions = {
   runtime?: () => 'bob' | 'dam'
   allowManagerClaim?: (project:string, run:string, context:PlanningContext)=>boolean
   onTeamResult?: (run: RunRecord, context: PlanningContext, text: string) => void
+  getMemoryContext?: (params: { projectId: string; bindingId: string }) => ProviderMemoryContext
+  onPrivateNote?: (params: {
+    projectId: string
+    bindingId: string
+    assignmentId: string
+    runId: string
+    taskLabel: string
+    finalText: string
+  }) => void
 }
 
 export type RunSupervisor = {
@@ -672,6 +681,16 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
 
     let submitResult: Awaited<ReturnType<RunProviderAdapter['submit']>>
     try {
+      const rawMemoryContext = options.getMemoryContext?.({
+        projectId: claimed.run.projectId,
+        bindingId: claimed.run.bindingId,
+      })
+      const memoryContext =
+        rawMemoryContext &&
+        (rawMemoryContext.projectMemory.length > 0 ||
+          rawMemoryContext.agentPrivateNotes.length > 0)
+          ? rawMemoryContext
+          : undefined
       submitResult = await provider.submit({
         ...(typeof claimed.outboxPayload.maxCostUsd === 'number'
           ? { maxCostUsd: claimed.outboxPayload.maxCostUsd }
@@ -679,6 +698,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         ...(claimed.outboxPayload.planning
           ? { planning: claimed.outboxPayload.planning as PlanningContext }
           : {}),
+        ...(memoryContext ? { memoryContext } : {}),
         runId: claimed.run.runId,
         assignmentId: claimed.run.assignmentId,
         projectId: claimed.run.projectId,
@@ -1525,6 +1545,20 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           !TERMINAL_STATES.has(current.state) && current.damSessionId &&
           current.damSessionId === reconcileResult.damSessionId) {
         options.onTeamResult?.(current, outbox.payload.planning as PlanningContext, reconcileResult.finalText ?? '')
+      }
+      if (
+        nextState === 'completed' &&
+        !TERMINAL_STATES.has(current.state) &&
+        reconcileResult.finalText?.trim()
+      ) {
+        options.onPrivateNote?.({
+          projectId: current.projectId,
+          bindingId: current.bindingId,
+          assignmentId: current.assignmentId,
+          runId: current.runId,
+          taskLabel: current.taskLabel,
+          finalText: reconcileResult.finalText,
+        })
       }
       if (outbox && reconcileResult.found) {
         runStore.upsertOutbox({

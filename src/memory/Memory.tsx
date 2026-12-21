@@ -1,5 +1,5 @@
 import { ReviewHistory } from '../onboarding/Report.tsx'
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import {
   BookOpen,
   Clock3,
@@ -26,7 +26,7 @@ import type {
 } from '../../contracts/memory-v1.ts'
 import { Panel } from './Panel'
 import { ApiError, httpsUrl } from './shared'
-import { loadLive, type Scope } from './client'
+import { createPrivateNote, loadLive, type Scope } from './client'
 import {
   buildRecall,
   expiresAtMs,
@@ -163,6 +163,10 @@ function RecordCard({
     >
       <div className="mem-line">
         <b>{layers[r.layer]}</b>
+        {r.bindingId && <span className="mem-tag">Agent {r.bindingId}</span>}
+        {r.assignmentId && (
+          <span className="mem-tag">Assignment {r.assignmentId}</span>
+        )}
         {r.kind === 'failed_approach' && (
           <span className="mem-tag mem-warning">Dead end</span>
         )}
@@ -244,7 +248,13 @@ function Results({
   const nowMs = snapshotMs + Math.max(0, clock - receivedAt)
   const scoped =
     'records' in data
-      ? filteredSnapshot(data, scope.projectId, scope.query, nowMs)
+      ? filteredSnapshot(
+          data,
+          scope.projectId,
+          scope.query,
+          nowMs,
+          scope.bindingId,
+        )
       : data
   const all = 'records' in scoped ? scoped.records : recallRecords(scoped)
   const rows = all.filter(
@@ -305,6 +315,136 @@ function Results({
   )
 }
 
+function PrivateNoteForm({
+  projectId,
+  defaultBindingId,
+  bindings,
+  onSaved,
+}: {
+  projectId: string
+  defaultBindingId: string
+  bindings: string[]
+  onSaved: (bindingId: string) => void
+}) {
+  const listId = useId()
+  const abortRef = useRef<AbortController | null>(null)
+  const [bindingId, setBindingId] = useState(defaultBindingId)
+  const [title, setTitle] = useState('')
+  const [summary, setSummary] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [status, setStatus] = useState('')
+  const [noteError, setNoteError] = useState('')
+  useEffect(() => () => abortRef.current?.abort(), [])
+  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const trimmedBinding = bindingId.trim()
+    const trimmedTitle = title.trim()
+    const trimmedSummary = summary.trim()
+    if (!trimmedBinding || !trimmedTitle || !trimmedSummary) {
+      setStatus('')
+      setNoteError('Binding ID, title, and summary are required.')
+      return
+    }
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    setSaving(true)
+    setStatus('')
+    setNoteError('')
+    try {
+      await createPrivateNote(
+        {
+          projectId,
+          bindingId: trimmedBinding,
+          title: trimmedTitle,
+          summary: trimmedSummary,
+        },
+        controller.signal,
+      )
+      if (controller.signal.aborted) return
+      setTitle('')
+      setSummary('')
+      setStatus(
+        'Private note saved. It expires after 30 days and is excluded from replacement recall.',
+      )
+      onSaved(trimmedBinding)
+    } catch (err) {
+      if (controller.signal.aborted) return
+      setNoteError(
+        err instanceof ApiError
+          ? err.message
+          : 'Unable to save private note.',
+      )
+    } finally {
+      if (!controller.signal.aborted) setSaving(false)
+    }
+  }
+  return (
+    <details className="mem-card" style={{ marginBottom: 16 }}>
+      <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+        Add agent private note
+      </summary>
+      <form
+        className="mem-stack"
+        style={{ gap: 10, marginTop: 12 }}
+        onSubmit={handleSubmit}
+      >
+        <p style={{ margin: 0 }}>
+          Private notes expire after 30 days and are excluded from replacement
+          recall.
+        </p>
+        <label className="mem-stack" style={{ gap: 4 }}>
+          <span>Binding ID</span>
+          <input
+            type="text"
+            list={listId}
+            value={bindingId}
+            onChange={(e) => setBindingId(e.target.value)}
+            placeholder="agent-binding-id"
+            required
+          />
+          <datalist id={listId}>
+            {bindings.map((id) => (
+              <option key={id} value={id} />
+            ))}
+          </datalist>
+        </label>
+        <label className="mem-stack" style={{ gap: 4 }}>
+          <span>Title</span>
+          <input
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Short note title"
+            required
+          />
+        </label>
+        <label className="mem-stack" style={{ gap: 4 }}>
+          <span>Summary</span>
+          <textarea
+            rows={3}
+            value={summary}
+            onChange={(e) => setSummary(e.target.value)}
+            placeholder="Working note scoped strictly to this agent and project"
+            required
+          />
+        </label>
+        <div className="mem-line">
+          <button type="submit" className="btn" disabled={saving}>
+            {saving ? 'Saving…' : 'Save private note'}
+          </button>
+          {status && <span role="status">{status}</span>}
+          {noteError && (
+            <span role="alert" className="mem-caution">
+              {noteError}
+            </span>
+          )}
+        </div>
+      </form>
+    </details>
+  )
+}
+
 function Browser({
   live,
   scenario,
@@ -324,7 +464,9 @@ function Browser({
     projectId: projects[0]?.id ?? '',
     query: '',
     recall: !live && scenario === 'Replacement handoff',
+    bindingId: '',
   })
+  const [seenBindings, setSeenBindings] = useState<string[]>([])
   const [draft, setDraft] = useState('')
   const [layer, setLayer] = useState('all')
   const [error, setError] = useState('')
@@ -332,11 +474,29 @@ function Browser({
   function change(next: Scope) {
     setResult(null)
     setError('')
+    if (next.projectId !== scope.projectId) setSeenBindings([])
     setScope(next)
     setDraft(next.query)
   }
+  function recordBindings(data: MemorySnapshot | RecallBundle, projectId: string) {
+    if (!('records' in data)) return
+    const incoming = data.records
+      .filter((r) => !projectId || r.projectId === projectId)
+      .map((r) => r.bindingId)
+      .filter((id): id is string => id !== null)
+    if (!incoming.length) return
+    setSeenBindings((prev) =>
+      [...new Set([...prev, ...incoming])].sort((a, b) => a.localeCompare(b)),
+    )
+  }
+  const bindingOptions = scope.bindingId
+    ? [...new Set([...seenBindings, scope.bindingId])].sort((a, b) =>
+        a.localeCompare(b),
+      )
+    : seenBindings
   useEffect(() => {
     if (fixture) {
+      recordBindings(fixture.data, scope.projectId)
       setResult({
         data: scope.recall
           ? buildRecall(fixture.data, scope.projectId, scope.query)
@@ -352,20 +512,23 @@ function Browser({
         if (!scope.projectId && 'projects' in data) {
           setProjects(data.projects)
           if (data.projects.length) {
+            const nextProjectId =
+              data.projects.find((p) => p.id === initialProject)?.id ??
+              data.projects[0].id
             setScope({
               ...scope,
-              projectId:
-                data.projects.find((p) => p.id === initialProject)?.id ??
-                data.projects[0].id,
+              projectId: nextProjectId,
             })
             return
           }
         }
+        recordBindings(data, scope.projectId)
         setResult({ data, receivedAt: Date.now() })
       })
       .catch((err) => {
         if (controller.signal.aborted) return
         setProjects([])
+        setSeenBindings([])
         setDraft('')
         setError(
           err instanceof ApiError
@@ -384,6 +547,7 @@ function Browser({
           onDenied={() => {
             setResult(null)
             setProjects([])
+            setSeenBindings([])
             setError('Owner session required.')
           }}
         />
@@ -398,7 +562,7 @@ function Browser({
                   aria-pressed={recall === scope.recall}
                   onClick={() => {
                     setLayer('all')
-                    change({ ...scope, recall, query: '' })
+                    change({ ...scope, recall, query: '', bindingId: '' })
                   }}
                 >
                   {recall ? 'Replacement recall' : 'Project memory'}
@@ -409,7 +573,12 @@ function Browser({
               aria-label="Memory project"
               value={scope.projectId}
               onChange={(e) =>
-                change({ ...scope, projectId: e.target.value, query: '' })
+                change({
+                  ...scope,
+                  projectId: e.target.value,
+                  query: '',
+                  bindingId: '',
+                })
               }
             >
               {projects.map((p) => (
@@ -433,6 +602,22 @@ function Browser({
                   ),
               )}
             </select>
+            {!scope.recall && (
+              <select
+                aria-label="Memory agent"
+                value={scope.bindingId ?? ''}
+                onChange={(e) =>
+                  change({ ...scope, bindingId: e.target.value })
+                }
+              >
+                <option value="">All agents</option>
+                {bindingOptions.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+            )}
             <form
               role="search"
               onSubmit={(e) => {
@@ -462,7 +647,7 @@ function Browser({
             onClick={() =>
               change(
                 error
-                  ? { projectId: '', query: '', recall: false }
+                  ? { projectId: '', query: '', recall: false, bindingId: '' }
                   : { ...scope },
               )
             }
@@ -472,6 +657,22 @@ function Browser({
           </button>
         )}
       </div>
+      {live && !scope.recall && scope.projectId && projects.length > 0 && !error && (
+        <PrivateNoteForm
+          key={scope.projectId}
+          projectId={scope.projectId}
+          defaultBindingId={scope.bindingId ?? ''}
+          bindings={bindingOptions}
+          onSaved={(savedBinding) => {
+            setSeenBindings((prev) =>
+              [...new Set([...prev, savedBinding])].sort((a, b) =>
+                a.localeCompare(b),
+              ),
+            )
+            change({ ...scope })
+          }}
+        />
+      )}
       {error ? (
         <p role="alert" className="mem-card mem-caution">
           {error}

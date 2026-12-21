@@ -38,8 +38,15 @@ export type MemoryService = {
   getSnapshot(params?: {
     projectId?: string | null
     query?: string | null
+    bindingId?: string | null
     ownerId?: string
   }): MemorySnapshot
+  listAgentPrivateNotes(params: {
+    projectId: string
+    bindingId: string
+    ownerId?: string
+    limit?: number
+  }): MemoryRecord[]
   recall(params: {
     projectId: string
     query?: string | null
@@ -63,6 +70,7 @@ export type MemoryService = {
     kind?: 'note' | 'research_evidence'
     sources?: MemoryRecord['sources']
     ttlMs?: number
+    ownerId?: string
   }): MemoryRecord
   recordDecision(input: {
     id?: string
@@ -159,10 +167,12 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
   function getSnapshot(params?: {
     projectId?: string | null
     query?: string | null
+    bindingId?: string | null
     ownerId?: string
   }): MemorySnapshot {
     const ownerId = params?.ownerId ?? 'local-owner'
     const projectId = params?.projectId?.trim() || null
+    const bindingId = params?.bindingId?.trim() || null
     const query = params?.query?.trim() || ''
     const nowMs = clock()
     const authorizedProjects = getAuthorizedProjectMap(ownerId)
@@ -176,6 +186,9 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
     const visibleRecords = allRecords.filter((record) => {
       // Expired private notes drop automatically.
       if (isExpiredAt(record, nowMs)) return false
+      if (bindingId && record.bindingId !== bindingId) {
+        return false
+      }
       if (record.layer === 'org_lesson') {
         return matchesQuery(record, query)
       }
@@ -206,6 +219,32 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       driftConflicts,
       onboardingReports,
     }
+  }
+
+  function listAgentPrivateNotes(params: {
+    projectId: string
+    bindingId: string
+    ownerId?: string
+    limit?: number
+  }): MemoryRecord[] {
+    const ownerId = params.ownerId ?? 'local-owner'
+    ensureProjectAccess(ownerId, params.projectId)
+    const bindingId = params.bindingId.trim()
+    if (!bindingId) return []
+    const limit = params.limit === undefined ? 5 : Math.max(0, Math.trunc(params.limit))
+    if (limit === 0) return []
+    const nowMs = clock()
+    const allRecords = sweepExpiredRecords(nowMs)
+    return allRecords
+      .filter(
+        (record) =>
+          record.layer === 'private_note' &&
+          !isExpiredAt(record, nowMs) &&
+          record.projectId === params.projectId &&
+          record.bindingId === bindingId,
+      )
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, limit)
   }
 
   function recall(params: {
@@ -496,7 +535,11 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
     kind?: 'note' | 'research_evidence'
     sources?: MemoryRecord['sources']
     ttlMs?: number
+    ownerId?: string
   }): MemoryRecord {
+    if (input.ownerId !== undefined) {
+      ensureProjectAccess(input.ownerId, input.projectId)
+    }
     const nowMs = clock()
     const createdAt = new Date(nowMs).toISOString()
     const expiresAt = new Date(nowMs + (input.ttlMs ?? DEFAULT_PRIVATE_NOTE_TTL_MS)).toISOString()
@@ -618,6 +661,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
 
   return {
     getSnapshot,
+    listAgentPrivateNotes,
     recall,
     createHandoff,
     promoteRecord,
