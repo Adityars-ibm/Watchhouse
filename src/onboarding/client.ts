@@ -2,12 +2,14 @@ import {
   isError,
   isDiscarded,
   isPortfolio,
+  isRuntime,
   isScan,
   isPreview,
   isSaved,
   isStarted,
   type PreviewInput,
   type MeetingInput,
+  type RuntimeProvider,
 } from '../../contracts/onboarding-v1.ts'
 export class SetupError extends Error {
   status: number
@@ -54,5 +56,7 @@ export function onboardingClient(signal: AbortSignal) {
     confirm: (previewId: string, idempotencyKey: string) =>
       send('confirm', isSaved, { previewId, idempotencyKey }),
     meeting: (body: MeetingInput) => send('meeting', isStarted, body),
+    setRuntime: (provider: RuntimeProvider) =>
+      send('runtime', isRuntime, { provider }),
   }
 }

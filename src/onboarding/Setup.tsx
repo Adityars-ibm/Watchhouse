@@ -5,6 +5,8 @@ import {
   GitBranch,
   Lightbulb,
   LockKeyhole,
+  Server,
+  Terminal,
   Users,
 } from 'lucide-react'
 import type {
@@ -12,6 +14,8 @@ import type {
   Home,
   Scan,
   Decision,
+  RuntimeProvider,
+  RuntimeState,
 } from '../../contracts/onboarding-v1.ts'
 import { Dialog, Pixel } from '../office/presentation.tsx'
 import { onboardingClient, SetupError } from './client.ts'
@@ -52,12 +56,89 @@ export function Choices({
     </div>
   )
 }
-export function Welcome(props: Parameters<typeof Choices>[0]) {
+export function RuntimePicker({
+  runtime,
+  onChange,
+  busy = false,
+  compact = false,
+}: {
+  runtime: RuntimeState
+  onChange: (provider: RuntimeProvider) => Promise<void> | void
+  busy?: boolean
+  compact?: boolean
+}) {
+  return (
+    <div
+      className={'intake-runtime' + (compact ? ' compact' : '')}
+      role="group"
+      aria-label="Agent runtime"
+    >
+      <div className="intake-runtime-label">Agent runtime</div>
+      <div className="intake-runtime-options">
+        <button
+          type="button"
+          className="intake-runtime-option"
+          aria-pressed={runtime.provider === 'bob'}
+          disabled={busy || !runtime.bobAvailable}
+          onClick={() => {
+            if (runtime.provider !== 'bob') void onChange('bob')
+          }}
+        >
+          <Terminal />
+          <b>Bob Shell (Local)</b>
+          <span>
+            Run local Bob Shell agents on this machine to test planning, specs,
+            prototypes and reviews without a deployed DAM server.
+          </span>
+          {!runtime.bobAvailable && (
+            <small className="intake-runtime-note">Bob CLI unavailable</small>
+          )}
+        </button>
+        <button
+          type="button"
+          className="intake-runtime-option"
+          aria-pressed={runtime.provider === 'dam'}
+          disabled={busy}
+          onClick={() => {
+            if (runtime.provider !== 'dam') void onChange('dam')
+          }}
+        >
+          <Server />
+          <b>DAM Server (Remote)</b>
+          <span>
+            Connect to a deployed DAM server (DAM_SERVER) to observe and run
+            isolated remote agents.
+          </span>
+          {!runtime.damConfigured && (
+            <small className="intake-runtime-note">
+              DAM_SERVER not configured
+            </small>
+          )}
+        </button>
+      </div>
+    </div>
+  )
+}
+export function Welcome({
+  runtime,
+  onSelectRuntime,
+  runtimeBusy,
+  ...props
+}: Parameters<typeof Choices>[0] & {
+  runtime: RuntimeState
+  onSelectRuntime: (provider: RuntimeProvider) => Promise<void> | void
+  runtimeBusy?: boolean
+}) {
   return (
     <section className="intake intake-welcome">
       <Pixel />
       <h1>Bring your first project to Watchhouse</h1>
       <p>Start in Observe mode. You decide when agents can begin work.</p>
+      <RuntimePicker
+        runtime={runtime}
+        onChange={onSelectRuntime}
+        busy={runtimeBusy}
+      />
       <Choices {...props} />
     </section>
   )
@@ -67,11 +148,17 @@ export function ProjectHome({
   open,
   visit,
   observing,
+  runtime,
+  onSelectRuntime,
+  runtimeBusy,
 }: {
   home: Home
   open: (entry: Entry) => void
   visit: (d: Destination, id?: string) => void
   observing: boolean
+  runtime: RuntimeState
+  onSelectRuntime: (provider: RuntimeProvider) => Promise<void> | void
+  runtimeBusy?: boolean
 }) {
   return (
     <section className="intake intake-home">
@@ -96,9 +183,19 @@ export function ProjectHome({
             open questions
           </p>
         )}
-        {!observing && (
-          <p>DAM is disconnected. Configure DAM_SERVER to discover agents.</p>
+        {runtime.provider === 'bob' ? (
+          <p>Runtime: Bob Shell (Local)</p>
+        ) : (
+          !observing && (
+            <p>DAM is disconnected. Configure DAM_SERVER to discover agents.</p>
+          )
         )}
+        <RuntimePicker
+          runtime={runtime}
+          onChange={onSelectRuntime}
+          busy={runtimeBusy}
+          compact
+        />
       </div>
       <div className="intake-actions">
         {home.review ? (
@@ -140,6 +237,8 @@ export function Setup({
   denied,
   visit,
   refresh,
+  onSelectRuntime,
+  runtimeBusy,
 }: {
   entry: Entry
   home?: Home
@@ -149,6 +248,8 @@ export function Setup({
   denied: () => void
   visit: (d: Destination, id?: string) => void
   refresh: () => void
+  onSelectRuntime: (provider: RuntimeProvider) => Promise<void> | void
+  runtimeBusy?: boolean
 }) {
   const [step, setStep] = useState<Entry | 'review' | 'confirm'>(entry)
   const [controller] = useState(() => new AbortController())
@@ -289,7 +390,14 @@ export function Setup({
     <Dialog title={titles[step]} close={cancel}>
       <div className="intake">
         {step === 'choose' ? (
-          <Choices connected={!!repo} open={setStep} />
+          <>
+            <RuntimePicker
+              runtime={data.runtime}
+              onChange={onSelectRuntime}
+              busy={runtimeBusy}
+            />
+            <Choices connected={!!repo} open={setStep} />
+          </>
         ) : step === 'team' && home ? (
           <Team
             home={home}
@@ -357,6 +465,13 @@ export function Setup({
                 ))}
               {(step === 'idea' || step === 'review' || step === 'meeting') && (
                 <>
+                  {step === 'idea' && (
+                    <RuntimePicker
+                      runtime={data.runtime}
+                      onChange={onSelectRuntime}
+                      busy={runtimeBusy || busy}
+                    />
+                  )}
                   {step !== 'meeting' && (
                     <label>
                       Project name

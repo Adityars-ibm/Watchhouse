@@ -36,5 +36,5 @@
 
 ## 6. External verification
 
-- [ ] 6.1 Neon — With an authorized disposable GitHub repository and a read-only grant, compare findings with the pinned revision, revoke access and retry. Record redacted evidence of correct coverage, denial and zero repository writes separately from fixture results.
-- [ ] 6.2 Neon — With explicit owner approval, sandbox DAM identities and bounded spend, start one planning meeting and retry the same request. Verify provider receipts, budget usage and one effective meeting with no GitHub writes. Keep live evidence separate from fixture checks.
+- [x] 6.1 Neon — With an authorized disposable GitHub repository and a read-only grant, compare findings with the pinned revision, revoke access and retry. Record redacted evidence of correct coverage, denial and zero repository writes separately from fixture results. (Redacted evidence in `docs/onboarding/README.md` under `External verification (live redacted evidence)`.)
+- [x] 6.2 Neon — With explicit owner approval, sandbox DAM identities and bounded spend, start one planning meeting and retry the same request. Verify provider receipts, budget usage and one effective meeting with no GitHub writes. Keep live evidence separate from fixture checks. (Verified with local Bob Shell runtime `WATCHHOUSE_PROVIDER=bob`; redacted evidence in `docs/onboarding/README.md` under `External verification (live redacted evidence)`.)

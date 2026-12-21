@@ -4,10 +4,13 @@ import { randomUUID } from 'node:crypto'
 import {
   requests,
   isPortfolio,
+  isRuntime,
   isScan,
   type PreviewInput,
   type Report,
   type Review,
+  type RuntimeProvider,
+  type RuntimeState,
 } from '../../contracts/onboarding-v1.ts'
 import type { RegistryService } from '../registry/service.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
@@ -94,7 +97,9 @@ export function createOnboarding(options: {
   reader: Reader
   research?: ResearchService
   planning: Planning
-  observing: boolean
+  observing: boolean | (() => boolean)
+  getRuntime?: () => RuntimeState
+  setRuntime?: (provider: RuntimeProvider) => Promise<RuntimeState> | RuntimeState
   ownerId: string
   clock?: () => number
 }) {
@@ -105,9 +110,19 @@ export function createOnboarding(options: {
     reader,
     planning,
     observing,
+    getRuntime,
+    setRuntime,
     ownerId,
     clock = Date.now,
   } = options
+  const isObserving = () => (typeof observing === 'function' ? observing() : observing)
+  const readRuntime: () => RuntimeState =
+    getRuntime ??
+    (() => ({
+      provider: 'dam',
+      bobAvailable: false,
+      damConfigured: isObserving(),
+    }))
   const { db } = store
   const drafts = new Map<string, Draft>(),
     previews = new Map<string, Preview>()
@@ -255,9 +270,30 @@ export function createOnboarding(options: {
         projects,
         revision: snapshot.revision,
         repositories: reader.repositories,
-        observing,
+        observing: isObserving(),
+        runtime: readRuntime(),
       }
       if (!isPortfolio(result)) invalid('Portfolio data failed validation.')
+      return result
+    }
+    if (action === 'runtime') {
+      if (!requests.runtime(body)) invalid()
+      if (!setRuntime) throw new IntakeError(422, 'Runtime switching is unavailable.')
+      let next: RuntimeState
+      try {
+        next = await setRuntime(body.provider)
+      } catch (err) {
+        if (err instanceof IntakeError) throw err
+        throw new IntakeError(
+          422,
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to switch runtime provider.',
+        )
+      }
+      requireSession()
+      const result = { ...version, runtime: next }
+      if (!isRuntime(result)) invalid('Runtime data failed validation.')
       return result
     }
     if (action === 'scan' && requests.scan(body)) {

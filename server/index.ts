@@ -14,7 +14,9 @@ import {
 } from './auth.ts'
 import { loadStartupBindings } from './dam/bindings-loader.ts'
 import { createDamCliAdapter, type DamAdapterLogEvent } from './dam/cli-adapter.ts'
+import { createBobCliAdapter } from './dam/bob-cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
+import { createRuntimeController, type RuntimeProvider } from './runtime-provider.ts'
 import { createGitHubDeliveryAdapter } from './delivery/github-adapter.ts'
 import { createDeliveryService, type DeliveryService } from './delivery/service.ts'
 import {
@@ -94,6 +96,7 @@ import {
   validateSubmitPositionRequest,
 } from './rooms/validation.ts'
 import { createDamRunProvider } from './runs/dam-run-provider.ts'
+import { createBobRunProvider, DEFAULT_BOB_AGENTS } from './runs/bob-run-provider.ts'
 import { createDisabledRunProvider } from './runs/provider.ts'
 import {
   createRunSupervisor,
@@ -1562,15 +1565,76 @@ async function main(): Promise<void> {
   }
   const bootstrapSecret = envSecret || randomBytes(24).toString('base64url')
 
+  const registryStore = openRegistryStore({
+    dbPath: process.env.WATCHHOUSE_DB_PATH?.trim() || 'watchhouse.local.sqlite',
+  })
+  const isOwnerAuthorizedForProject = projectAccess(registryStore, ownerId)
+  const bindingToAgentId: Record<string, string> = Object.create(null)
+
+  const bobAvailable = process.env.WATCHHOUSE_DISABLE_BOB !== '1'
+  const bobAgentsEnv = (process.env.WATCHHOUSE_BOB_AGENTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const bobAgents = bobAgentsEnv.length > 0 ? bobAgentsEnv : [...DEFAULT_BOB_AGENTS]
+
+  const bobRunProvider = createBobRunProvider({
+    allowedAgentIds: bobAgents,
+    bindingToAgentId,
+    defaultTimeoutMs: 180_000,
+  })
+  const bobCliAdapter = createBobCliAdapter({
+    provider: bobRunProvider,
+  })
+
   const adapter = createDamCliAdapter({
     serverUrl: damServer || 'https://disabled.invalid',
     defaultTimeoutMs: commandTimeoutMs,
     logger: logRedacted,
   })
 
+  const runControlEnabled = !!damServer && process.env.WATCHHOUSE_ENABLE_RUN_CONTROL === '1'
+  const liveDamRunEnabled = runControlEnabled && process.env.WATCHHOUSE_LIVE_DAM_RUN === '1'
+  const sandboxAgents = (process.env.WATCHHOUSE_SANDBOX_AGENTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const damRunProvider =
+    liveDamRunEnabled && sandboxAgents.length > 0
+      ? createDamRunProvider({
+          serverUrl: damServer,
+          allowedAgentIds: sandboxAgents,
+          bindingToAgentId,
+          defaultTimeoutMs: commandTimeoutMs,
+        })
+      : createDisabledRunProvider()
+
+  const rawProvider = process.env.WATCHHOUSE_PROVIDER?.trim().toLowerCase()
+  const initialProvider: RuntimeProvider =
+    rawProvider === 'bob' && bobAvailable
+      ? 'bob'
+      : rawProvider === 'dam'
+        ? 'dam'
+        : damServer
+          ? 'dam'
+          : bobAvailable
+            ? 'bob'
+            : 'dam'
+
+  const runtimeController = createRuntimeController({
+    store: registryStore,
+    initialProvider,
+    bobAvailable,
+    damConfigured: !!damServer,
+    bobCliAdapter,
+    damCliAdapter: adapter,
+    bobRunProvider,
+    damRunProvider,
+  })
+
   const poller = createDamPoller({
-    disabled: !damServer,
-    adapter,
+    disabled: runtimeController.getState().provider === 'dam' && !damServer,
+    adapter: runtimeController.cliAdapter,
     bindings: bindingsResult.value.bindings,
     pollIntervalMs,
     commandTimeoutMs,
@@ -1578,15 +1642,10 @@ async function main(): Promise<void> {
     logger: logRedacted,
   })
 
-  const registryStore = openRegistryStore({
-    dbPath: process.env.WATCHHOUSE_DB_PATH?.trim() || 'watchhouse.local.sqlite',
-  })
-  const isOwnerAuthorizedForProject = projectAccess(registryStore, ownerId)
   const baseRegistry = createRegistryService({
     store: registryStore,
     getDiscoveredAgents: () => poller.getDiscoveredAgents(),
   })
-  const bindingToAgentId: Record<string, string> = Object.create(null)
   const mappings = () =>
     effectiveBindings(bindingsResult.value.bindings, baseRegistry.getSnapshot(), ownerId)
   function refreshMappings(entries: ReturnType<typeof mappings>) {
@@ -1639,21 +1698,7 @@ async function main(): Promise<void> {
     db: registryStore.db,
     transaction: registryStore.transaction,
   })
-  const runControlEnabled = !!damServer && process.env.WATCHHOUSE_ENABLE_RUN_CONTROL === '1'
-  const liveDamRunEnabled = runControlEnabled && process.env.WATCHHOUSE_LIVE_DAM_RUN === '1'
-  const sandboxAgents = (process.env.WATCHHOUSE_SANDBOX_AGENTS ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const runProvider =
-    liveDamRunEnabled && sandboxAgents.length > 0
-      ? createDamRunProvider({
-          serverUrl: damServer,
-          allowedAgentIds: sandboxAgents,
-          bindingToAgentId,
-          defaultTimeoutMs: commandTimeoutMs,
-        })
-      : createDisabledRunProvider()
+  const runProvider = runtimeController.runProvider
   const enforceBudgetLimits = process.env.WATCHHOUSE_ENFORCE_BUDGETS === '1'
   const memoryInboxStore = createMemoryInboxStore({
     db: registryStore.db,
@@ -1667,10 +1712,11 @@ async function main(): Promise<void> {
     provider: runProvider,
     onTeamResult: (run, context, text) =>
       completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
-    capabilities: runControlEnabled
-      ? fullRunControlCapabilities()
-      : observerOnlyCapabilities(),
-    enforceBudgetLimits,
+    capabilities:
+      runControlEnabled || bobAvailable
+        ? fullRunControlCapabilities()
+        : observerOnlyCapabilities(),
+    enforceBudgetLimits: enforceBudgetLimits || bobAvailable,
   })
   const mcpHandoff = createMcpHandoffService({
     registryStore,
@@ -1745,7 +1791,16 @@ async function main(): Promise<void> {
     store: registryStore,
     registry: baseRegistry,
     memory: memoryService,
-    observing: !!damServer,
+    observing: () => (runtimeController.getState().provider === 'bob' ? true : !!damServer),
+    getRuntime: () => runtimeController.getState(),
+    setRuntime: async (provider) => {
+      const next = runtimeController.setProvider(provider)
+      poller.setDisabled?.(next.provider === 'dam' && !damServer)
+      if (next.provider === 'bob' || damServer) {
+        await poller.pollOnce()
+      }
+      return next
+    },
     reader: githubReader(
       (process.env.WATCHHOUSE_IMPORT_REPOS ?? '').split(',').map((n) => n.trim()),
       process.env.WATCHHOUSE_IMPORT_TOKEN?.trim() ?? '',
@@ -1755,12 +1810,24 @@ async function main(): Promise<void> {
       rooms,
       useReply: (binding, project) => !mcpTokens.some(t => t.bindingId === binding && t.projectId === project),
       supervisor: runSupervisor,
-      enabled: liveDamRunEnabled && sandboxAgents.length > 0,
-      enforced: enforceBudgetLimits,
-      participant: (binding, project, agent) =>
-        sandboxAgents.includes(agent) && bindingToAgentId[binding] === agent
+      enabled: () =>
+        runtimeController.getState().provider === 'bob'
+          ? bobAvailable
+          : liveDamRunEnabled && sandboxAgents.length > 0,
+      enforced: () =>
+        runtimeController.getState().provider === 'bob'
+          ? true
+          : enforceBudgetLimits,
+      participant: (binding, project, agent) => {
+        if (runtimeController.getState().provider === 'bob') {
+          return bobAgents.includes(agent) && bindingToAgentId[binding] === agent
+            ? agent
+            : undefined
+        }
+        return sandboxAgents.includes(agent) && bindingToAgentId[binding] === agent
           ? mcpTokens.find((t) => t.bindingId === binding && t.projectId === project)?.participantId ?? agent
-          : undefined,
+          : undefined
+      },
     },
   })
   const officeServer = createOfficeServer({
@@ -1786,7 +1853,11 @@ async function main(): Promise<void> {
 
   let drainTimer: ReturnType<typeof setInterval> | undefined
   let reconcileTimer: ReturnType<typeof setInterval> | undefined
-  if (runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0) {
+  const activeRuntimeEnabled = () =>
+    runtimeController.getState().provider === 'bob'
+      ? bobAvailable
+      : runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0
+  if (bobAvailable || (runControlEnabled && liveDamRunEnabled && sandboxAgents.length > 0)) {
     const recoverOrphans = (): void => {
       try {
         const recovered = runSupervisor.recoverOrphanedWork('live-supervisor')
@@ -1816,7 +1887,7 @@ async function main(): Promise<void> {
 
     let draining = false
     const drainQueue = async (): Promise<void> => {
-      if (draining) return
+      if (draining || !activeRuntimeEnabled()) return
       draining = true
       try {
         for (let i = 0; i < 5; i += 1) {

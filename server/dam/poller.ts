@@ -51,6 +51,7 @@ export type PollerHealth = {
 
 export type DamPoller = {
   replaceBindings?(entries: BindingEntry[]): void
+  setDisabled?(nextDisabled: boolean): void
   start(): void
   stop(): void
   pollOnce(): Promise<void>
@@ -183,12 +184,13 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
   let activePoll: Promise<void> | null = null
   let activeAbort: AbortController | null = null
   let pollerRunning = false
-  let hasCompletedPoll = !!options.disabled
+  let disabled = !!options.disabled
+  let hasCompletedPoll = disabled
   let lastPollAt: string | null = null
   let lastPollDurationMs: number | null = null
 
   async function executePollCycle(): Promise<void> {
-    if (options.disabled) return
+    if (disabled) return
     const current = generation
     const startMs = clock()
     const abort = new AbortController()
@@ -375,18 +377,46 @@ export function createDamPoller(options: DamPollerOptions): DamPoller {
       cache.clear()
       discoveredAgents = []
       activeAbort?.abort()
-      if (pollerRunning && !options.disabled) {
+      if (pollerRunning && !disabled) {
         if (activePoll) {
           void activePoll.then(() => {
-            if (pollerRunning && !options.disabled) void pollOnce()
+            if (pollerRunning && !disabled) void pollOnce()
           })
         } else {
           void pollOnce()
         }
       }
     },
+    setDisabled(nextDisabled: boolean): void {
+      if (disabled === nextDisabled) return
+      disabled = nextDisabled
+      generation++
+      discoveredAgents = []
+      cache.clear()
+      activeAbort?.abort()
+      activeAbort = null
+      if (disabled) {
+        pollerRunning = false
+        hasCompletedPoll = true
+        if (timer) {
+          clearInterval(timer)
+          timer = null
+        }
+      } else {
+        hasCompletedPoll = false
+        if (!pollerRunning) {
+          pollerRunning = true
+          void adapter.getCliVersion()
+          void pollOnce()
+          timer = setInterval(() => {
+            void pollOnce()
+          }, Math.max(100, pollIntervalMs))
+          timer.unref?.()
+        }
+      }
+    },
     start(): void {
-      if (pollerRunning || options.disabled) return
+      if (pollerRunning || disabled) return
       pollerRunning = true
       void adapter.getCliVersion()
       void pollOnce()

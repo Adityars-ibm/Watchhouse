@@ -55,9 +55,13 @@ test('v1 validates exact contracts and rejects secret or malformed fields', () =
     { token: 'x' },
     { revision: -1 },
     { projects: [{ ...idea, goal: 'secret=abcdef' }] },
+    { runtime: { provider: 'invalid', bobAvailable: true, damConfigured: false } },
   ])
     assert.equal(isPortfolio({ ...empty, ...change }), false)
   assert.equal(requests.scan({ repositoryId: 'x', consent: false }), false)
+  assert.equal(requests.runtime({ provider: 'bob' }), true)
+  assert.equal(requests.runtime({ provider: 'dam' }), true)
+  assert.equal(requests.runtime({ provider: 'invalid' }), false)
 })
 
 function harness(dbPath = ':memory:') {
@@ -811,4 +815,75 @@ test('completeTeamWork records safe stage artifacts to memoryStore once and skip
     .get('run-parser-1')
   assert.ok(storedWork?.output?.includes('const token = next()'))
   assert.equal(inboxStore.listMemoryRecords().length, 2)
+})
+
+test('runtime selection validates input, switches via setRuntime, and updates portfolio and observing()', async (t) => {
+  const h = harness()
+  let runtime = { provider: 'dam', bobAvailable: true, damConfigured: false }
+  const onboarding = createOnboarding({
+    research: h.research,
+    ownerId: 'local-owner',
+    store: h.store,
+    registry: h.registry,
+    memory: h.memory,
+    reader: githubReader(['example/alpha'], 'test-only', async () => new Response(null, { status: 404 })),
+    observing: () => runtime.provider === 'bob' || runtime.damConfigured,
+    getRuntime: () => runtime,
+    setRuntime: async (provider) => {
+      if (provider === 'bob' && !runtime.bobAvailable) throw new Error('Bob unavailable')
+      runtime = { ...runtime, provider }
+      return runtime
+    },
+    planning: h.planning,
+  })
+  const sessionManager = createSessionManager({
+    bootstrapSecret: 'runtime-local-test-only',
+  })
+  const poller = createDamPoller({ bindings: [], disabled: true, adapter: {} })
+  const office = createOfficeServer({
+    poller,
+    sessionManager,
+    onboarding,
+    registry: h.registry,
+    port: 0,
+  })
+  const { port } = await office.listen()
+  t.after(async () => {
+    await office.close()
+    h.store.close()
+  })
+  let cookie = ''
+  async function request(path, body, status = 200) {
+    const res = await fetch('http://127.0.0.1:' + port + '/api/v1/onboarding/' + path, {
+      method: body !== undefined ? 'POST' : 'GET',
+      headers: { cookie, 'Content-Type': 'application/json' },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+    assert.equal(res.status, status, path)
+    assert.equal(res.headers.get('cache-control'), 'no-store')
+    return res.json()
+  }
+
+  await request('runtime', { provider: 'bob' }, 401)
+  cookie = sessionManager.issueSessionCookie().cookie.split(';')[0]
+
+  const before = await request('portfolio')
+  assert.equal(before.observing, false)
+  assert.deepEqual(before.runtime, { provider: 'dam', bobAvailable: true, damConfigured: false })
+
+  await request('runtime', { provider: 'unknown' }, 422)
+  await request('runtime', { provider: 'bob', extra: true }, 422)
+
+  const switched = await request('runtime', { provider: 'bob' })
+  assert.deepEqual(switched, {
+    schemaVersion: 1,
+    runtime: { provider: 'bob', bobAvailable: true, damConfigured: false },
+  })
+
+  const after = await request('portfolio')
+  assert.equal(after.observing, true)
+  assert.deepEqual(after.runtime, { provider: 'bob', bobAvailable: true, damConfigured: false })
+
+  runtime = { ...runtime, bobAvailable: false }
+  await request('runtime', { provider: 'bob' }, 422)
 })

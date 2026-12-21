@@ -3,6 +3,7 @@ export const empty: Portfolio = {
   schemaVersion: 1,
   revision: 0,
   observing: false,
+  runtime: { provider: 'dam', bobAvailable: true, damConfigured: false },
   projects: [],
   repositories: [],
 }

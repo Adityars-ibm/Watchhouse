@@ -1,0 +1,649 @@
+import { spawn } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { ControlRunState } from '../../contracts/run-control-v2.ts'
+import {
+  DamAdapterError,
+  type RawDamAgent,
+  type RawDamSession,
+  validateAgentId,
+} from '../dam/cli-adapter.ts'
+import { buildStructuredPrompt } from './dam-run-provider.ts'
+import type {
+  ProviderCancelInput,
+  ProviderCancelResult,
+  ProviderReconcileInput,
+  ProviderReconcileResult,
+  ProviderSubmitInput,
+  ProviderSubmitResult,
+  ProviderUsageInput,
+  ProviderUsageResult,
+  ProviderUsageSnapshot,
+  RunProviderAdapter,
+} from './provider.ts'
+import { sanitizeSummary } from './validation.ts'
+
+export const DEFAULT_BOB_AGENTS = [
+  'bob-manager',
+  'bob-researcher',
+  'bob-builder',
+  'bob-reviewer',
+] as const
+
+export type BobProcessHandle = {
+  kill(signal?: NodeJS.Signals): boolean
+  onExit(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void
+  onStdout(cb: (chunk: string) => void): void
+  onStderr(cb: (chunk: string) => void): void
+}
+
+export type BobProcessStarter = (
+  command: string,
+  args: string[],
+  options: { cwd: string },
+) => BobProcessHandle
+
+export type BobRunProviderOptions = {
+  allowedAgentIds: readonly string[]
+  bindingToAgentId?: Record<string, string>
+  bobBin?: string
+  workspaceRoot?: string
+  maxTurns?: number
+  defaultTimeoutMs?: number
+  starter?: BobProcessStarter
+  clock?: () => number
+}
+
+export type BobRunProvider = RunProviderAdapter & {
+  getObservedAgents(): RawDamAgent[]
+  getObservedSessions(agentId: string): RawDamSession[]
+  hasSession(sessionId: string): boolean
+  isAllowedAgent(agentId: string): boolean
+}
+
+const MAX_STDIO_BYTES = 5 * 1024 * 1024
+const KILL_GRACE_MS = 1_000
+const DEFAULT_TIMEOUT_MS = 180_000
+
+type BobRunState = {
+  sessionId: string
+  agentId: string
+  runId: string
+  state: ControlRunState
+  startedAt: string
+  updatedAt: string
+  finalText?: string
+  usage?: ProviderUsageSnapshot
+  summary?: string
+  handle: BobProcessHandle | null
+  cancelled: boolean
+  timedOut: boolean
+  stdoutExceeded: boolean
+  stdoutChunks: string[]
+  stdoutBytes: number
+  stderrBytes: number
+  timeoutTimer?: ReturnType<typeof setTimeout>
+  killTimer?: ReturnType<typeof setTimeout>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readNonNegativeNumber(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return null
+  }
+  return value
+}
+
+export function formatBobAgentLabel(agentId: string): string {
+  const parts = agentId
+    .trim()
+    .split(/[-_\s]+/)
+    .filter((part) => part.length > 0)
+  if (parts.length === 0) return agentId
+  return parts
+    .map((part) => part[0].toUpperCase() + part.slice(1))
+    .join(' ')
+}
+
+/**
+ * Default subprocess starter invoking `bob` directly (no shell) with ignored
+ * stdin and piped stdout/stderr.
+ */
+export function defaultBobProcessStarter(
+  command: string,
+  args: string[],
+  options: { cwd: string },
+): BobProcessHandle {
+  const child = spawn(command, args, {
+    cwd: options.cwd,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+
+  const exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = []
+  let exited = false
+  let exitCode: number | null = null
+  let exitSignal: NodeJS.Signals | null = null
+
+  function emitExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (exited) return
+    exited = true
+    exitCode = code
+    exitSignal = signal
+    for (const listener of exitListeners) {
+      listener(code, signal)
+    }
+  }
+
+  child.on('error', () => {
+    emitExit(-1, null)
+  })
+
+  child.on('close', (code, signal) => {
+    emitExit(code, signal)
+  })
+
+  return {
+    kill(signal?: NodeJS.Signals): boolean {
+      if (exited) return false
+      return child.kill(signal)
+    },
+    onExit(cb): void {
+      if (exited) {
+        cb(exitCode, exitSignal)
+        return
+      }
+      exitListeners.push(cb)
+    },
+    onStdout(cb): void {
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        cb(typeof chunk === 'string' ? chunk : chunk.toString('utf8'))
+      })
+    },
+    onStderr(cb): void {
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        cb(typeof chunk === 'string' ? chunk : chunk.toString('utf8'))
+      })
+    },
+  }
+}
+
+const BLOCKED_STATUS_RE = /^(?:max[_-]?turns|max[_-]?cost|interrupted|needs[_-]?input|blocked)$/i
+const BLOCKED_TEXT_RE =
+  /\b(?:cannot proceed|can't proceed|unable to complete|blocked on|need(?:s)? (?:more )?(?:context|clarification|information)|please provide|workspace is empty|no repository|missing required)\b/i
+
+function detectBlockedOutput(text: string): string | null {
+  const trimmed = text.trim()
+  if (!trimmed || trimmed.length >= 600) return null
+  if (/^#\s/m.test(trimmed) || trimmed.includes('```')) return null
+  if (trimmed.startsWith('--- ') || trimmed.includes('\n+++ ')) return null
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (isRecord(parsed)) return null
+    } catch {
+      // Not valid JSON; continue checking text.
+    }
+  }
+  if (BLOCKED_TEXT_RE.test(trimmed)) {
+    return sanitizeSummary(trimmed, 160) || 'Bob run is blocked awaiting input'
+  }
+  return null
+}
+
+function getStopReason(result: Record<string, unknown>): string | null {
+  const candidates = [result.status, result.stop_reason, result.reason]
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && BLOCKED_STATUS_RE.test(raw.trim())) {
+      return raw.trim()
+    }
+  }
+  return null
+}
+
+function parseBobResult(stdout: string): Record<string, unknown> | null {
+  const lines = stdout.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim()
+    if (!trimmed.startsWith('{')) continue
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (isRecord(parsed) && parsed.type === 'result') {
+        return parsed
+      }
+    } catch {
+      // Ignore malformed/non-result lines while scanning bottom-to-top.
+    }
+  }
+  return null
+}
+
+function extractBobUsage(result: Record<string, unknown>): ProviderUsageSnapshot {
+  const stats = isRecord(result.stats) ? result.stats : null
+  const costUsd = stats ? readNonNegativeNumber(stats.session_costs) : null
+  const costMicros = costUsd !== null ? Math.round(costUsd * 1_000_000) : 0
+
+  let tokensUsed = 0
+  if (stats) {
+    const directTotal =
+      readNonNegativeNumber(stats.total_tokens) ??
+      readNonNegativeNumber(stats.totalTokens) ??
+      readNonNegativeNumber(stats.tokens_used) ??
+      readNonNegativeNumber(stats.tokensUsed)
+    if (directTotal !== null) {
+      tokensUsed = Math.round(directTotal)
+    } else {
+      const input =
+        readNonNegativeNumber(stats.input_tokens) ??
+        readNonNegativeNumber(stats.inputTokens)
+      const output =
+        readNonNegativeNumber(stats.output_tokens) ??
+        readNonNegativeNumber(stats.outputTokens)
+      const cacheRead =
+        readNonNegativeNumber(stats.cache_read_tokens) ??
+        readNonNegativeNumber(stats.cacheReadTokens) ??
+        0
+      const cacheWrite =
+        readNonNegativeNumber(stats.cache_creation_tokens) ??
+        readNonNegativeNumber(stats.cacheCreationTokens) ??
+        0
+      if (input !== null || output !== null || cacheRead > 0 || cacheWrite > 0) {
+        tokensUsed = Math.round((input ?? 0) + (output ?? 0) + cacheRead + cacheWrite)
+      }
+    }
+  }
+
+  return {
+    costMicros,
+    tokensUsed,
+    zeroCostModel: costMicros === 0,
+  }
+}
+
+function isTerminalState(
+  state: ControlRunState,
+): state is 'completed' | 'failed' | 'cancelled' {
+  return state === 'completed' || state === 'failed' || state === 'cancelled'
+}
+
+/**
+ * Local Bob Shell execution provider implementing `RunProviderAdapter`.
+ * Enforces an explicit `allowedAgentIds` allowlist, isolates per-agent
+ * workspaces, caps stdio at 5 MB, enforces SIGTERM -> SIGKILL timeouts,
+ * and parses `bob run --format json` output bottom-to-top for `type === 'result'`.
+ */
+export function createBobRunProvider(options: BobRunProviderOptions): BobRunProvider {
+  const bobBin = options.bobBin?.trim() || 'bob'
+  const workspaceRoot = options.workspaceRoot?.trim() || join(tmpdir(), 'watchhouse-bob')
+  const maxTurns = options.maxTurns
+  const defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS
+  const starter = options.starter ?? defaultBobProcessStarter
+  const clock = options.clock ?? (() => Date.now())
+  const bindingToAgentId = options.bindingToAgentId
+
+  const allowedAgentIds = new Set<string>()
+  for (const rawId of options.allowedAgentIds) {
+    allowedAgentIds.add(validateAgentId(rawId))
+  }
+
+  const sessions = new Map<string, BobRunState>()
+
+  function resolveAllowedAgentId(bindingId: string, explicitAgentId?: string): string {
+    let candidate: string | undefined
+    if (explicitAgentId !== undefined && explicitAgentId.trim().length > 0) {
+      candidate = explicitAgentId
+    } else if (
+      bindingToAgentId &&
+      Object.prototype.hasOwnProperty.call(bindingToAgentId, bindingId)
+    ) {
+      candidate = bindingToAgentId[bindingId]
+    } else if (allowedAgentIds.has(bindingId.trim())) {
+      candidate = bindingId.trim()
+    }
+
+    if (candidate === undefined) {
+      throw new DamAdapterError('forbidden', 'Bob agent is not in the configured allowlist')
+    }
+
+    const safeAgentId = validateAgentId(candidate)
+    if (!allowedAgentIds.has(safeAgentId)) {
+      throw new DamAdapterError('forbidden', 'Bob agent is not in the configured allowlist')
+    }
+    return safeAgentId
+  }
+
+  function clearTimers(state: BobRunState): void {
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
+    if (state.killTimer) {
+      clearTimeout(state.killTimer)
+      state.killTimer = undefined
+    }
+  }
+
+  function stopProcess(state: BobRunState): void {
+    const handle = state.handle
+    if (!handle) return
+    try {
+      handle.kill('SIGTERM')
+    } catch {
+      // Ignore kill errors if process already exited.
+    }
+    if (state.killTimer) return
+    state.killTimer = setTimeout(() => {
+      state.killTimer = undefined
+      const currentHandle = state.handle
+      if (!currentHandle) return
+      try {
+        currentHandle.kill('SIGKILL')
+      } catch {
+        // Ignore kill errors if process already exited.
+      }
+    }, KILL_GRACE_MS)
+    state.killTimer.unref?.()
+  }
+
+  function resolveSessionId(damSessionId: string | null | undefined, runId: string): string {
+    return damSessionId ?? `bob-${runId}`
+  }
+
+  return {
+    async submit(input: ProviderSubmitInput): Promise<ProviderSubmitResult> {
+      const safeAgentId = resolveAllowedAgentId(input.bindingId, input.damAgentId)
+      const prompt = buildStructuredPrompt(input)
+      const rawDirName = safeAgentId.replace(/[^A-Za-z0-9._-]/g, '_')
+      const safeDirName =
+        !rawDirName || rawDirName === '.' || rawDirName === '..' ? 'agent' : rawDirName
+      const agentWorkspace = join(workspaceRoot, safeDirName)
+      mkdirSync(agentWorkspace, { recursive: true })
+
+      const sessionId = `bob-${input.runId}`
+      const nowIso = new Date(clock()).toISOString()
+
+      const args = [
+        'run',
+        '--format',
+        'json',
+        '--disable-mcp',
+        '--disable-subagents',
+        ...(maxTurns !== undefined ? ['--max-turns', String(maxTurns)] : []),
+        '--log-level',
+        'error',
+        '--workspace',
+        agentWorkspace,
+        '--',
+        prompt,
+      ]
+
+      const state: BobRunState = {
+        sessionId,
+        agentId: safeAgentId,
+        runId: input.runId,
+        state: 'running',
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        summary: 'Submitted to local Bob Shell',
+        handle: null,
+        cancelled: false,
+        timedOut: false,
+        stdoutExceeded: false,
+        stdoutChunks: [],
+        stdoutBytes: 0,
+        stderrBytes: 0,
+      }
+      sessions.set(sessionId, state)
+
+      let handle: BobProcessHandle
+      try {
+        handle = starter(bobBin, args, { cwd: agentWorkspace })
+      } catch {
+        state.state = 'failed'
+        state.updatedAt = new Date(clock()).toISOString()
+        state.summary = 'Failed to start local Bob Shell process'
+        throw new DamAdapterError('cli_error', 'Failed to start local Bob Shell process')
+      }
+
+      state.handle = handle
+
+      state.timeoutTimer = setTimeout(() => {
+        state.timeoutTimer = undefined
+        if (state.cancelled || isTerminalState(state.state)) return
+        state.timedOut = true
+        stopProcess(state)
+      }, Math.max(1, defaultTimeoutMs))
+      state.timeoutTimer.unref?.()
+
+      handle.onStdout((chunk: string) => {
+        const bytes = Buffer.byteLength(chunk, 'utf8')
+        state.stdoutBytes += bytes
+        if (state.stdoutBytes > MAX_STDIO_BYTES) {
+          if (!state.stdoutExceeded) {
+            state.stdoutExceeded = true
+            stopProcess(state)
+          }
+          return
+        }
+        state.stdoutChunks.push(chunk)
+      })
+
+      handle.onStderr((chunk: string) => {
+        const bytes = Buffer.byteLength(chunk, 'utf8')
+        state.stderrBytes += bytes
+        if (state.stderrBytes > MAX_STDIO_BYTES) {
+          stopProcess(state)
+        }
+      })
+
+      handle.onExit((exitCode, signal) => {
+        clearTimers(state)
+        state.handle = null
+        state.updatedAt = new Date(clock()).toISOString()
+
+        if (state.cancelled) {
+          state.state = 'cancelled'
+          state.summary = 'Bob run cancelled'
+          return
+        }
+
+        if (state.timedOut) {
+          state.state = 'failed'
+          state.summary = 'Bob run timed out'
+          return
+        }
+
+        if (state.stdoutExceeded) {
+          state.state = 'failed'
+          state.summary = 'Bob run stdout exceeded size cap'
+          return
+        }
+
+        const result = parseBobResult(state.stdoutChunks.join(''))
+        if (result) {
+          state.usage = extractBobUsage(result)
+        }
+
+        const stopReason = result ? getStopReason(result) : null
+        if (stopReason && exitCode === 0) {
+          const excerpt =
+            result && typeof result.last_message === 'string' && result.last_message.trim()
+              ? `: ${sanitizeSummary(result.last_message.trim(), 100)}`
+              : ''
+          state.state = 'blocked'
+          state.finalText =
+            result && typeof result.last_message === 'string' ? result.last_message : undefined
+          state.summary = sanitizeSummary(
+            `Bob run stopped before completing (${stopReason})${excerpt}`,
+            160,
+          )
+          return
+        }
+
+        if (
+          exitCode === 0 &&
+          result !== null &&
+          result.status === 'success' &&
+          typeof result.last_message === 'string'
+        ) {
+          const trimmedMessage = result.last_message.trim()
+          if (!trimmedMessage) {
+            state.state = 'failed'
+            state.summary = 'Bob run returned empty output'
+            return
+          }
+          const blockedSummary = detectBlockedOutput(trimmedMessage)
+          if (blockedSummary) {
+            state.state = 'blocked'
+            state.finalText = result.last_message
+            state.summary = blockedSummary
+            return
+          }
+          state.state = 'completed'
+          state.finalText = result.last_message
+          state.summary = sanitizeSummary(trimmedMessage, 160) || 'Bob run completed'
+          return
+        }
+
+        state.state = 'failed'
+        if (exitCode !== 0) {
+          const reason = exitCode !== null ? `exit ${exitCode}` : `signal ${signal ?? 'unknown'}`
+          state.summary = `Bob run failed (${reason})`
+        } else if (result === null) {
+          state.summary = 'Bob run returned malformed output'
+        } else if (stopReason) {
+          state.summary = sanitizeSummary(`Bob run stopped before completing (${stopReason})`, 160)
+        } else if (result.status !== 'success') {
+          const statusText = sanitizeSummary(String(result.status ?? 'unknown'), 40)
+          state.summary = `Bob run failed (status ${statusText})`
+        } else {
+          state.summary = 'Bob run result missing last_message'
+        }
+      })
+
+      return {
+        accepted: true,
+        damSessionId: sessionId,
+        summary: 'Submitted to local Bob Shell',
+      }
+    },
+
+    async cancel(input: ProviderCancelInput): Promise<ProviderCancelResult> {
+      const sessionId = resolveSessionId(input.damSessionId, input.runId)
+      const state = sessions.get(sessionId)
+      if (!state) {
+        return {
+          confirmed: false,
+          timedOut: false,
+          summary: 'Unknown Bob session',
+        }
+      }
+
+      const confirmedAt = new Date(clock()).toISOString()
+      if (isTerminalState(state.state)) {
+        return {
+          confirmed: true,
+          terminalState: state.state,
+          confirmedAt,
+        }
+      }
+
+      state.cancelled = true
+      state.state = 'cancelled'
+      state.updatedAt = confirmedAt
+      state.summary = 'Bob run cancelled'
+      stopProcess(state)
+
+      return {
+        confirmed: true,
+        terminalState: 'cancelled',
+        confirmedAt,
+      }
+    },
+
+    async reconcile(input: ProviderReconcileInput): Promise<ProviderReconcileResult> {
+      const sessionId = resolveSessionId(input.damSessionId, input.runId)
+      const state = sessions.get(sessionId)
+      if (!state) {
+        return {
+          found: false,
+          damSessionId: null,
+          state: 'unknown',
+        }
+      }
+
+      return {
+        found: true,
+        damSessionId: state.sessionId,
+        state: state.state,
+        ...(state.finalText !== undefined ? { finalText: state.finalText } : {}),
+        ...(state.usage ? { usage: { ...state.usage } } : {}),
+        ...(state.summary ? { summary: state.summary } : {}),
+      }
+    },
+
+    async getUsage(input: ProviderUsageInput): Promise<ProviderUsageResult> {
+      const sessionId = resolveSessionId(input.damSessionId, input.runId)
+      const state = sessions.get(sessionId)
+      if (state?.usage) {
+        return { ...state.usage }
+      }
+      return {
+        costMicros: 0,
+        tokensUsed: 0,
+        zeroCostModel: true,
+      }
+    },
+
+    getObservedAgents(): RawDamAgent[] {
+      const agents: RawDamAgent[] = []
+      for (const id of allowedAgentIds) {
+        let hasRunning = false
+        for (const session of sessions.values()) {
+          if (session.agentId === id && session.state === 'running') {
+            hasRunning = true
+            break
+          }
+        }
+        agents.push({
+          id,
+          name: formatBobAgentLabel(id),
+          state: hasRunning ? 'running' : 'idle',
+          disabled: false,
+          overBudget: false,
+        })
+      }
+      return agents
+    },
+
+    getObservedSessions(agentId: string): RawDamSession[] {
+      const observed: RawDamSession[] = []
+      for (const session of sessions.values()) {
+        if (session.agentId !== agentId) continue
+        observed.push({
+          sessionId: session.sessionId,
+          agentId: session.agentId,
+          running: session.state === 'running',
+          runStartedAt: session.startedAt,
+          createdAt: session.startedAt,
+          updatedAt: session.updatedAt,
+          state: session.state,
+          title: null,
+        })
+      }
+      return observed
+    },
+
+    hasSession(sessionId: string): boolean {
+      return sessions.has(sessionId)
+    },
+
+    isAllowedAgent(agentId: string): boolean {
+      if (typeof agentId !== 'string') return false
+      return allowedAgentIds.has(agentId.trim())
+    },
+  }
+}

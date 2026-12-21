@@ -12,8 +12,8 @@ export type Planning = {
   supervisor: RunSupervisor
   rooms: RoomsService
   useReply?: (binding: string, project: string) => boolean
-  enabled: boolean
-  enforced: boolean
+  enabled: boolean | (() => boolean)
+  enforced: boolean | (() => boolean)
   participant: (
     binding: string,
     project: string,
@@ -28,7 +28,9 @@ export function readiness(
   roomId: string | null,
   runs = config.supervisor.getSnapshot(owner),
 ) {
-  const { enabled, enforced, participant } = config
+  const { participant } = config
+  const enabled = typeof config.enabled === 'function' ? config.enabled() : config.enabled
+  const enforced = typeof config.enforced === 'function' ? config.enforced() : config.enforced
   const control = runs.projects.find((p) => p.projectId === project.id)
   const blockers: string[] = []
   const { allowedActions, maxConcurrentRuns, maxSpendUsd, maxTokens } =

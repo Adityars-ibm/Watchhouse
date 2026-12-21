@@ -355,7 +355,7 @@ export function Dashboard({
   bindingOptions = [],
 }: {
   data: RunControlSnapshot
-  send: (req: Submission) => void
+  send: (req: Submission) => boolean
   busy: boolean
   bindingOptions?: BindingOption[]
 }) {
@@ -400,15 +400,15 @@ export function Dashboard({
           <Feed data={data} />
         </div>
       </div>
-      {intent && !busy && (
+      {intent && (
         <Controls
           data={data}
           intent={intent}
           close={close}
+          busy={busy}
           bindingOptions={bindingOptions}
           send={(req) => {
-            close()
-            send(req)
+            if (send(req)) close()
           }}
         />
       )}

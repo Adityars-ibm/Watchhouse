@@ -341,7 +341,7 @@ function parseUsageFields(record: Record<string, unknown>): {
   }
 }
 
-function buildStructuredPrompt(input: ProviderSubmitInput): string {
+export function buildStructuredPrompt(input: ProviderSubmitInput): string {
   const runId = sanitizeSummary(input.runId, 128)
   const assignmentId = sanitizeSummary(input.assignmentId, 128)
   const room = input.room ? sanitizeSummary(input.room, 64) : 'none'

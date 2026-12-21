@@ -65,7 +65,7 @@ export function StarterTeam({
             if (!agent || isUnavailable(agent)) continue
             const id = agent.damAgentId
             if (seen.has(id)) {
-              setError('Choose a different DAM agent for each role.')
+              setError('Choose a different agent for each role.')
               return
             }
             seen.add(id)

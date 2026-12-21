@@ -39,12 +39,14 @@ export function Controls({
   intent,
   close,
   send,
+  busy = false,
   bindingOptions = [],
 }: {
   data: RunControlSnapshot
   intent: Intent
   close: () => void
   send: (req: Submission) => void
+  busy?: boolean
   bindingOptions?: BindingOption[]
 }) {
   const [error, warn] = useState('')
@@ -75,6 +77,7 @@ export function Controls({
     (run ? ' run' : command === 'dispatch' ? ' task' : ' project')
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (busy) return
     const form = new FormData(event.currentTarget)
     const read = (key: string) => String(form.get(key) ?? '').trim()
     const idempotencyKey = crypto.randomUUID()
@@ -204,8 +207,8 @@ export function Controls({
           <button type="button" className="btn" onClick={close}>
             Go back
           </button>
-          <button className={'btn primary' + (danger ? ' rc-risk' : '')}>
-            {danger ? 'Confirm ' + command : title}
+          <button className={'btn primary' + (danger ? ' rc-risk' : '')} disabled={busy}>
+            {busy ? 'Submitting…' : danger ? 'Confirm ' + command : title}
           </button>
         </div>
       </form>

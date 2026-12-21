@@ -172,7 +172,9 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
       if (signal.aborted) return
       const problem = e instanceof RunsError ? e : new RunsError(503)
       denied.current = problem.status === 401 || problem.status === 403
-      set(null)
+      if (denied.current || (!operation && !data)) {
+        set(null)
+      }
       ack(null)
       fail(problem)
     } finally {
@@ -197,11 +199,11 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
       document.removeEventListener('visibilitychange', poll)
     }
   }, [live])
-  function send(req: Submission) {
-    if (!data || busy) return
+  function send(req: Submission): boolean {
+    if (!data || busy) return false
     if (live) {
       void refresh((signal) => api.submit(data, req, signal))
-      return
+      return true
     }
     const result = simulate(
       data,
@@ -211,11 +213,12 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
     if (!result) {
       ack(null)
       fail(new RunsError(422))
-      return
+      return true
     }
     set(result.snapshot)
     ack(result.receipt)
     fail(null)
+    return true
   }
   return (
     <>

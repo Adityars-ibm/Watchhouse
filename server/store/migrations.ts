@@ -687,6 +687,17 @@ const MIGRATIONS: Migration[] = [
     );
     CREATE INDEX team_room ON team_work(project_id,room_id);`,
   },
+  {
+    version: 8,
+    name: '008_runtime_provider',
+    sql: `
+      CREATE TABLE IF NOT EXISTS runtime_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        provider TEXT NOT NULL CHECK (provider IN ('bob', 'dam')),
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync, clock: () => number = Date.now): void {

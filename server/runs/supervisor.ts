@@ -1409,7 +1409,19 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         requiresReconciliation = false
       } else if (!reconcileResult.found) {
         blocker = 'Provider could not locate run during reconciliation.'
+      } else if (nextState === 'blocked' || nextState === 'failed') {
+        blocker = sanitizeSummary(
+          reconcileResult.summary ?? `Provider reported run ${nextState}.`,
+          240,
+        )
       }
+
+      const handoffSummary =
+        nextState === 'completed' &&
+        reconcileResult.finalText?.trim() &&
+        !refreshed.handoffSummary
+          ? sanitizeSummary(reconcileResult.finalText.trim(), 280)
+          : refreshed.handoffSummary
 
       const updated = runStore.updateRun(runId, {
         damSessionId: reconcileResult.damSessionId ?? refreshed.damSessionId,
@@ -1424,6 +1436,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         lastToolSummary: reconcileResult.summary
           ? sanitizeSummary(reconcileResult.summary, 160)
           : refreshed.lastToolSummary,
+        handoffSummary,
       })
 
       const outbox = runStore.getOutboxForRun(runId, 'submit_run')
