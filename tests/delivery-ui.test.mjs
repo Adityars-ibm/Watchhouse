@@ -143,6 +143,28 @@ test('rejects non-fast-path candidate with requiredApprovals === 1', () => {
   assert.equal(validateDeliverySnapshot(bad, 'fixture'), false)
 })
 
+test('allows peerReviewCheck passed while ciPassed is false only when not queued or merged', () => {
+  const passedCiPending = clone(deliveryFixture())
+  passedCiPending.candidates[0].ciPassed = false
+  passedCiPending.candidates[0].peerReviewCheck = 'passed'
+  passedCiPending.candidates[0].eligibleApprovalCount = 2
+  passedCiPending.candidates[0].mergeQueueStatus = 'blocked'
+  assert.equal(validateDeliverySnapshot(passedCiPending, 'fixture'), true)
+
+  const queuedWithoutCi = clone(passedCiPending)
+  queuedWithoutCi.candidates[0].mergeQueueStatus = 'queued'
+  assert.equal(validateDeliverySnapshot(queuedWithoutCi, 'fixture'), false)
+
+  const mergedWithoutCi = clone(passedCiPending)
+  mergedWithoutCi.candidates[0].mergeQueueStatus = 'merged'
+  mergedWithoutCi.candidates[0].mergedCommitSha = 'deadbeef'
+  assert.equal(validateDeliverySnapshot(mergedWithoutCi, 'fixture'), false)
+
+  const mergedWithCi = clone(mergedWithoutCi)
+  mergedWithCi.candidates[0].ciPassed = true
+  assert.equal(validateDeliverySnapshot(mergedWithCi, 'fixture'), true)
+})
+
 test('filterDeliveryTraces filters by projectId', () => {
   const snap = deliveryFixture()
   assert.equal(filterDeliveryTraces(snap, '').length, 1)

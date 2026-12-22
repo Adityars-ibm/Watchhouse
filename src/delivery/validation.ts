@@ -323,7 +323,7 @@ function validCandidateInvariants(
   // Passed peer-review check requires meeting approval count and no stale/veto state.
   if (
     candidate.peerReviewCheck === 'passed' &&
-    (freshApprovals < candidate.requiredApprovals || !candidate.ciPassed)
+    freshApprovals < candidate.requiredApprovals
   ) {
     return false
   }
