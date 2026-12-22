@@ -17,6 +17,7 @@ import { createRunSupervisor, fullRunControlCapabilities } from '../server/runs/
 import { createMemoryInboxStore } from '../server/store/memory-inbox-store.ts'
 import { createRunControlStore } from '../server/store/run-control-store.ts'
 import { openRegistryStore } from '../server/store/sqlite-store.ts'
+import { validateDeliverySnapshot } from '../src/delivery/validation.ts'
 
 function createMockProcess() {
   const stdoutCbs = []
@@ -465,5 +466,89 @@ test('manage step evidence instructs independent reviewer assignment and concise
         line.includes('Never assign a review step to the binding that authors spec or implement') &&
         line.includes('under 1000 characters'),
     ),
+  )
+})
+
+test('validateDeliverySnapshot accepts Manager-created #N parentIssueId and keeps id checks strict', () => {
+  const makeSnapshot = (parentIssueId, overrides = {}) => ({
+    schemaVersion: 1,
+    source: 'live',
+    snapshotAt: '2026-12-22T14:00:00.000Z',
+    projects: [{ id: 'proj-f01', name: 'F01 Pilot' }],
+    traces: [
+      {
+        changeId: 'goal-g1',
+        projectId: 'proj-f01',
+        projectName: 'F01 Pilot',
+        title: 'Add health endpoint',
+        decisionId: 'dec-goal-g1',
+        parentIssueId,
+        parentIssueOpen: true,
+        stage: 'spec_pr',
+        riskTier: 'low',
+        autonomyLevel: 2,
+        specApproved: false,
+        approvedSpecDigest: null,
+        prIds: ['pr-2'],
+        implementationPrsMerged: 0,
+        implementationPrsTotal: 1,
+        archiveCommitSha: null,
+        archivedOnce: false,
+        releaseReceiptId: null,
+        rollbackReceiptId: null,
+        shadowComparisonMode: false,
+        specDriftDetected: false,
+        updatedAt: '2026-12-22T14:00:00.000Z',
+        ...overrides.trace,
+      },
+    ],
+    candidates: [
+      {
+        prId: 'pr-2',
+        changeId: 'goal-g1',
+        projectId: 'proj-f01',
+        kind: 'spec',
+        title: 'Add health endpoint',
+        headSha: 'abc1234',
+        baseSha: 'def5678',
+        specDigest: 'sha256:specdigest1',
+        policyVersion: 'goal-g1-v1',
+        ciPassed: false,
+        peerReviewCheck: 'pending',
+        verdicts: [],
+        requiredApprovals: 2,
+        eligibleApprovalCount: 0,
+        unresolvedBlockers: [],
+        hasSecurityVeto: false,
+        ownerDecisionSatisfied: false,
+        mergeQueueStatus: 'not_queued',
+        staleReason: null,
+        mergedCommitSha: null,
+        updatedAt: '2026-12-22T14:00:00.000Z',
+        ...overrides.candidate,
+      },
+    ],
+    receipts: [],
+  })
+
+  // Manager emits '#<number>' for GitHub parent issues alongside 'pr-<number>' PR IDs
+  assert.equal(validateDeliverySnapshot(makeSnapshot('#1'), 'live'), true)
+  assert.equal(validateDeliverySnapshot(makeSnapshot('#42'), 'live'), true)
+  // Standard id values remain accepted
+  assert.equal(validateDeliverySnapshot(makeSnapshot('issue-101'), 'live'), true)
+
+  // Unsafe or malformed parentIssueId strings remain rejected
+  for (const bad of ['../bad', '#abc', '', '#', '#1/extra', '#1\n', '##1', 'foo#bar', '   ']) {
+    assert.equal(validateDeliverySnapshot(makeSnapshot(bad), 'live'), false, `expected reject for ${JSON.stringify(bad)}`)
+  }
+
+  // Other ID fields keep strict id() validation and still reject '#'
+  assert.equal(
+    validateDeliverySnapshot(makeSnapshot('#1', { trace: { decisionId: '#1' } }), 'live'),
+    false,
+  )
+  assert.equal(
+    validateDeliverySnapshot(makeSnapshot('#1', { candidate: { prId: '#2' } }), 'live'),
+    false,
   )
 })

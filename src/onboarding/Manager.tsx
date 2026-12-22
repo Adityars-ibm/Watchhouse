@@ -12,12 +12,21 @@ import { registryClient } from '../registry/client.ts'
 const publishGuidance =
   'To enable draft GitHub publication, open Registry → Projects → Edit project and add "publish" to Allowed actions. Also confirm the Manager binding\'s allowed actions do not exclude "publish".'
 
+const publishNotices: Record<string, string> = {
+  issue: 'Published GitHub issue — view in Delivery.',
+  spec: 'Opened draft Spec PR — view in Delivery.',
+  implementation: 'Opened draft Implementation PR — view in Delivery.',
+  verify: 'Verified human merge on GitHub — view in Delivery.',
+  archive: 'Verified archive and parent issue closure — view in Delivery.',
+}
+
 export function Manager({ home, room }: { home: Home; room: (id: string) => void }) {
   const [view, set] = useState<ManagerView>(),
     [draft, edit] = useState<Policy>(),
     [preview, show] = useState<ManagerView>()
   const [busy, wait] = useState(false),
     [error, fail] = useState(''),
+    [notice, setNotice] = useState(''),
     [title, rename] = useState(home.goal)
   const [scope, choose] = useState({ binding: '', task: '' })
   const [agentNames, setAgentNames] = useState<Record<string, string>>({})
@@ -30,6 +39,7 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
     if (!quiet) {
       wait(true)
       fail('')
+      setNotice('')
     }
     try {
       const response = await fetch('/api/v1/onboarding/manager', {
@@ -70,6 +80,9 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
         if (action === 'apply') {
           edit(undefined)
           show(undefined)
+        }
+        if (action === 'publish' && stage) {
+          setNotice(publishNotices[stage] ?? 'Published to GitHub — view in Delivery.')
         }
       }
     } catch (e) {
@@ -188,6 +201,11 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
             <p>{error}</p>
             {isPublishError && <p>{publishGuidance}</p>}
           </div>
+        )}
+        {notice && (
+          <p role="status" className="notice" aria-live="polite">
+            {notice}
+          </p>
         )}
         {draft ? (
           <>

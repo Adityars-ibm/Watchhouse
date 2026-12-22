@@ -156,13 +156,16 @@ const receiptShape = shape<DeliveryReceipt>({
   recordedAt: utc,
 })
 
+const issueRef = (v: unknown): v is string =>
+  id(v) || (typeof v === 'string' && /^#\d+$/.test(v))
+
 const traceShape = shape<DeliveryTraceRecord>({
   changeId: id,
   projectId: id,
   projectName: text,
   title: text,
   decisionId: id,
-  parentIssueId: id,
+  parentIssueId: issueRef,
   parentIssueOpen: bool,
   stage: choice(...DELIVERY_STAGES),
   riskTier: choice('low', 'medium', 'high'),
