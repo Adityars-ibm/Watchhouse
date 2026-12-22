@@ -563,6 +563,7 @@ export function createManager(o: Options) {
             level: project.autonomyLevel,
             limits: project.limits,
           }),
+          'Rules: Never assign a review step to the binding that authors spec or implement (if only one independent reviewer exists in the team, include one review step using that independent reviewer). Keep each instruction, check, and rationale concise (under 1000 characters).',
         )
       else
         evidence.push(

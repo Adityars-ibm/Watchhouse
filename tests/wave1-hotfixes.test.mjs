@@ -7,7 +7,9 @@ import test from 'node:test'
 import { defaults } from '../contracts/manager-v1.ts'
 import { registryFixture } from '../contracts/registry-fixtures.ts'
 import { DamAdapterError } from '../server/dam/cli-adapter.ts'
+import { parsePlan } from '../server/manager/plan.ts'
 import { createManager } from '../server/manager/service.ts'
+import { IntakeError } from '../server/onboarding/github.ts'
 import { createMemoryService } from '../server/memory/service.ts'
 import { createRegistryService } from '../server/registry/service.ts'
 import { DEFAULT_BOB_AGENTS, createBobRunProvider } from '../server/runs/bob-run-provider.ts'
@@ -398,4 +400,70 @@ test('registry update advances project.revision and active binding pins; goal ru
   const run = await h.runOnce()
   assert.equal(run.pinnedRevision, 2)
   assert.equal(h.submitted[0].pinnedRevision, 2)
+})
+
+test('parsePlan supports longer concise rationale/instructions and gives explicit validation errors', () => {
+  const fx = registryFixture()
+  const team = [
+    { ...fx.bindings[0], bindingId: 'b-manager', role: 'manager' },
+    { ...fx.bindings[1], bindingId: 'b-research', role: 'research' },
+  ]
+  const makeRaw = (overrides = {}, rationale = 'Plan rationale.') =>
+    JSON.stringify({
+      rationale,
+      steps: [
+        {
+          id: 'research-health',
+          action: 'research',
+          binding: 'b-research',
+          depends: [],
+          instruction: 'Inspect repo conventions.',
+          check: 'Report router and test layout.',
+          ...overrides,
+        },
+      ],
+    })
+
+  // 750-char rationale and 600-char instruction pass parsePlan
+  const longRationale = 'r'.repeat(750)
+  const longInstruction = 'i'.repeat(600)
+  const parsed = parsePlan(makeRaw({ instruction: longInstruction }, longRationale), team)
+  assert.equal(parsed.rationale.length, 750)
+  assert.equal(parsed.steps[0].instruction.length, 600)
+
+  // >1500-char instruction fails explicitly
+  assert.throws(
+    () => parsePlan(makeRaw({ instruction: 'i'.repeat(1501) }), team),
+    (err) => err instanceof IntakeError && err.status === 422 && err.message === 'Step instruction exceeds 1500 characters.',
+  )
+
+  // Secret-bearing text fails explicitly
+  assert.throws(
+    () => parsePlan(makeRaw({ instruction: 'Use token sk-test1234567890 here.' }), team),
+    (err) => err instanceof IntakeError && err.status === 422 && err.message.includes('contains sensitive text.'),
+  )
+
+  // Empty/whitespace check fails explicitly
+  assert.throws(
+    () => parsePlan(makeRaw({ check: '   ' }), team),
+    (err) => err instanceof IntakeError && err.status === 422 && err.message === 'Step check must be non-empty text.',
+  )
+})
+
+test('manage step evidence instructs independent reviewer assignment and concise lengths', async (t) => {
+  const h = createManagerHarness(t)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Add health endpoint' })
+  h.setAnswer(() => JSON.stringify({ rationale: 'Done', steps: [] }))
+  h.tick()
+  await h.runOnce()
+
+  const evidence = h.submitted[0].planning.evidence
+  assert.ok(
+    evidence.some(
+      (line) =>
+        line.includes('Never assign a review step to the binding that authors spec or implement') &&
+        line.includes('under 1000 characters'),
+    ),
+  )
 })
