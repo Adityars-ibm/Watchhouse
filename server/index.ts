@@ -93,7 +93,12 @@ import {
   validateSendToPlanningRequest,
   validateUpdateBudgetCapsRequest,
 } from './research/validation.ts'
-import { createRoomsService, type RoomsService } from './rooms/service.ts'
+import {
+  createRoomsService,
+  formatRoomMirrorComment,
+  type RoomMirrorEvent,
+  type RoomsService,
+} from './rooms/service.ts'
 import {
   RoomsConflictError,
   RoomsForbiddenError,
@@ -1802,6 +1807,28 @@ export function createRunMemoryHooks(
   }
 }
 
+export function createRoomDeliveryMirrorHook(
+  getDelivery: () => Pick<DeliveryService, 'publishRoomComment'> | undefined,
+): (event: RoomMirrorEvent) => Promise<void> {
+  return async (event) => {
+    const delivery = getDelivery()
+    if (!delivery) return
+    const kind =
+      event.type === 'reveal'
+        ? 'room_reveal'
+        : event.type === 'decision'
+          ? 'room_decision'
+          : 'demo_feedback'
+    await delivery.publishRoomComment({
+      projectId: event.room.projectId,
+      workRef: event.room.workRef,
+      body: formatRoomMirrorComment(event),
+      kind,
+      tag: `room:${event.room.kind}:${event.type}`,
+    })
+  }
+}
+
 function logRedacted(entry: DamAdapterLogEvent | PollerLogEvent): void {
   const line = JSON.stringify({
     ts: new Date().toISOString(),
@@ -2133,12 +2160,14 @@ async function main(): Promise<void> {
     store: memoryInboxStore,
     ...inboxCallbacks,
   })
+  let deliveryRef: DeliveryService | undefined
   const rooms = createRoomsService({
     isOwnerAuthorizedForProject,
     store: roomsStore,
     registryStore,
     inboxStore: memoryInboxStore,
     memoryStore: memoryInboxStore,
+    onRoomEvent: createRoomDeliveryMirrorHook(() => deliveryRef),
   })
   const deliveryStore = createDeliveryStore({
     db: registryStore.db,
@@ -2184,6 +2213,7 @@ async function main(): Promise<void> {
       return cached
     },
   })
+  deliveryRef = delivery
   const researchStore = createResearchStore({
     db: registryStore.db,
     transaction: registryStore.transaction,

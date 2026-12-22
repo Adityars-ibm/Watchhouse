@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process'
 import type { CheckStatus } from '../../contracts/delivery-v1.ts'
-import { sanitizeSummary } from '../runs/validation.ts'
+import { redactSecrets, sanitizeSummary } from '../runs/validation.ts'
 import type {
   ArchiveCommitInput,
   ArchiveCommitResult,
   DeliveryRepoAdapter,
   PublishCheckInput,
   PublishCheckResult,
+  PublishPrCommentInput,
+  PublishPrCommentResult,
   QueueMergeInput,
   QueueMergeResult,
   RollbackCommitInput,
@@ -251,11 +253,12 @@ function sanitizeTitle(raw: string, fallback?: string): string {
   throw new Error('GitHub title must be a non-empty string.')
 }
 
-function sanitizeBody(raw: string): string {
-  const normalized = (typeof raw === 'string' ? raw : '')
-    .replace(/\r\n/g, '\n')
-    .replace(UNSAFE_BODY_CONTROL_RE, '')
-    .trim()
+export function sanitizeBody(raw: string): string {
+  const normalized = redactSecrets(
+    (typeof raw === 'string' ? raw : '')
+      .replace(/\r\n/g, '\n')
+      .replace(UNSAFE_BODY_CONTROL_RE, ''),
+  ).trim()
   if (normalized.length > MAX_BODY_LENGTH) {
     return `${normalized.slice(0, MAX_BODY_LENGTH - 3)}...`
   }
@@ -467,6 +470,58 @@ export function createGitHubDeliveryAdapter(
       return {
         checkName: input.checkName,
         status: input.status,
+        recordedAt: new Date(clock()).toISOString(),
+      }
+    },
+
+    async publishPrComment(input: PublishPrCommentInput): Promise<PublishPrCommentResult> {
+      const prNumber = parsePrNumber(input.prId)
+      const body = sanitizeBody(input.body)
+      if (!body) {
+        throw new Error('GitHub PR comment body must be non-empty.')
+      }
+
+      // Intentionally post via issues/{n}/comments (COMMENT semantics) rather than
+      // pulls/{n}/reviews APPROVE/REQUEST_CHANGES so shared tokens never fail with
+      // GitHub's "422 Can not approve your own pull request".
+      const res = await runGhCommand(
+        runner,
+        [
+          'api',
+          '--method',
+          'POST',
+          `repos/${repo}/issues/${prNumber}/comments`,
+          '-f',
+          `body=${body}`,
+        ],
+        defaultTimeoutMs,
+        'publishPrComment',
+      )
+
+      let commentId: string | null = null
+      let url: string | null = null
+      const trimmed = res.stdout.trim()
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>
+          if (typeof parsed.id === 'number' && Number.isSafeInteger(parsed.id)) {
+            commentId = String(parsed.id)
+          } else if (typeof parsed.id === 'string' && parsed.id.trim().length > 0) {
+            commentId = parsed.id.trim()
+          }
+          if (typeof parsed.html_url === 'string' && parsed.html_url.trim().length > 0) {
+            url = parsed.html_url.trim()
+          } else if (typeof parsed.url === 'string' && parsed.url.trim().length > 0) {
+            url = parsed.url.trim()
+          }
+        } catch {
+          // Ignore malformed optional metadata in gh response.
+        }
+      }
+
+      return {
+        commentId,
+        url,
         recordedAt: new Date(clock()).toISOString(),
       }
     },

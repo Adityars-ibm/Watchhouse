@@ -19,6 +19,20 @@ export type PublishCheckResult = {
   recordedAt: string
 }
 
+export type PublishPrCommentInput = {
+  prId: string
+  changeId: string
+  body: string
+  kind?: 'verdict' | 'room_reveal' | 'room_decision' | 'demo_feedback' | string
+  tag?: string
+}
+
+export type PublishPrCommentResult = {
+  commentId: string | null
+  url: string | null
+  recordedAt: string
+}
+
 export type QueueMergeInput = {
   prId: string
   changeId: string
@@ -64,6 +78,7 @@ export type MaybePromise<T> = T | Promise<T>
 
 export type DeliveryRepoAdapter = {
   publishCheck(input: PublishCheckInput): MaybePromise<PublishCheckResult>
+  publishPrComment?(input: PublishPrCommentInput): MaybePromise<PublishPrCommentResult>
   queueMerge(input: QueueMergeInput): MaybePromise<QueueMergeResult>
   archiveCommit(input: ArchiveCommitInput): MaybePromise<ArchiveCommitResult>
   rollbackCommit(input: RollbackCommitInput): MaybePromise<RollbackCommitResult>
@@ -71,6 +86,7 @@ export type DeliveryRepoAdapter = {
 
 export type DisposableRepoAdapter = DeliveryRepoAdapter & {
   getPublishedChecks(): PublishCheckInput[]
+  getPublishedComments(): PublishPrCommentInput[]
   getQueuedMerges(): QueueMergeInput[]
   getArchiveCommits(): ArchiveCommitResult[]
   getRollbackCommits(): RollbackCommitResult[]
@@ -84,6 +100,7 @@ export function createDisposableRepoAdapter(
   clock: () => number = Date.now,
 ): DisposableRepoAdapter {
   const checks: PublishCheckInput[] = []
+  const comments: PublishPrCommentInput[] = []
   const queued: QueueMergeInput[] = []
   const archives: ArchiveCommitResult[] = []
   const rollbacks: RollbackCommitResult[] = []
@@ -94,6 +111,14 @@ export function createDisposableRepoAdapter(
       return {
         checkName: input.checkName,
         status: input.status,
+        recordedAt: new Date(clock()).toISOString(),
+      }
+    },
+    publishPrComment(input) {
+      comments.push({ ...input })
+      return {
+        commentId: `disp-cmt-${comments.length}`,
+        url: null,
         recordedAt: new Date(clock()).toISOString(),
       }
     },
@@ -142,6 +167,9 @@ export function createDisposableRepoAdapter(
     },
     getPublishedChecks() {
       return checks.map((c) => ({ ...c }))
+    },
+    getPublishedComments() {
+      return comments.map((c) => ({ ...c }))
     },
     getQueuedMerges() {
       return queued.map((q) => ({ ...q }))
