@@ -3,9 +3,12 @@ import {
   AlertOctagon,
   AlertTriangle,
   Archive,
+  Check,
   CheckCircle2,
   ChevronRight,
   Clock3,
+  Copy,
+  ExternalLink,
   Eye,
   GitMerge,
   GitPullRequest,
@@ -17,6 +20,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  X,
   XCircle,
 } from 'lucide-react'
 import type {
@@ -26,8 +30,19 @@ import type {
   PullRequestCandidate,
   ReviewVerdict,
 } from '../../contracts/delivery-v1.ts'
+import type { RegistryRole } from '../../contracts/registry-v1.ts'
 import { Panel } from '../memory/Panel.tsx'
-import { createDeliveryClient, DeliveryApiError } from './client.ts'
+import { registryClient } from '../registry/client.ts'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { parseNavState } from '../ui/navigation.ts'
+import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
+import {
+  createDeliveryClient,
+  DeliveryApiError,
+  type SyncPrCiState,
+} from './client.ts'
 import './delivery.css'
 import {
   DELIVERY_FIXTURES,
@@ -57,8 +72,216 @@ function makeIdempotencyKey(): string {
 type DeliveryClient = ReturnType<typeof createDeliveryClient>
 
 type CandidateFeedback = {
-  kind: 'error' | 'success'
+  kind: 'error' | 'success' | 'warn' | 'info'
   message: string
+}
+
+type CiSyncInfo = {
+  state: SyncPrCiState
+  summary: string
+  checkCount: number
+  recordedAt: string
+}
+
+type RegistryReviewerOption = {
+  bindingId: string
+  reviewerId: string
+  displayName: string
+  role: ReviewVerdict['role']
+  isShadow: boolean
+}
+
+type ConfirmRequest = {
+  title: string
+  description: string
+  confirmLabel: string
+  danger?: boolean
+  details: Array<{ label: string; value: string }>
+  onConfirm: () => void
+}
+
+const REPO_SLUG_RE = /^[\w-]+\/[\w.-]+$/
+
+function shortSha(sha: string): string {
+  return sha.length > 7 ? sha.slice(0, 7) : sha
+}
+
+function githubIssueUrl(
+  repoSlug: string | undefined,
+  issueRef: string,
+): string | null {
+  if (!repoSlug || !REPO_SLUG_RE.test(repoSlug)) return null
+  const m = /^#?(\d+)$/.exec(issueRef.trim())
+  if (!m) return null
+  return `https://github.com/${repoSlug}/issues/${m[1]}`
+}
+
+function githubPrUrl(
+  repoSlug: string | undefined,
+  prId: string,
+): string | null {
+  if (!repoSlug || !REPO_SLUG_RE.test(repoSlug)) return null
+  const m = /^(?:PR[-_#]?)?(\d+)$/i.exec(prId.trim())
+  if (!m) return null
+  return `https://github.com/${repoSlug}/pull/${m[1]}`
+}
+
+function mapRegistryRoleToReviewRole(role: RegistryRole): ReviewVerdict['role'] {
+  return role === 'research_lead' ? 'research' : role
+}
+
+const actorLabels: Record<'merge_service' | 'owner', string> = {
+  merge_service: 'Merge service',
+  owner: 'Owner',
+}
+
+const verdictLabels: Record<ReviewVerdict['verdict'], string> = {
+  approve: 'Approve',
+  request_changes: 'Request changes',
+  veto: 'Security veto',
+}
+
+const GATE_HELP = {
+  spec: 'Spec PR gate: the specification PR must be reviewed, approved, and merged before implementation PRs can move forward.',
+  impl: 'Implementation PR gate: code changes linked to the approved spec digest. All required implementation PRs must merge before archiving.',
+  merge:
+    'Merge queue gate: checks passing CI, required peer reviews, owner decision, and matching commit revision before merging.',
+  peerReview:
+    'Requires 2 distinct, active, independent approvals matching the current commit revision (or 1 for low-risk fast-path PRs). Shadow, contributor, alias, and stale votes never count.',
+} as const
+
+function ConfirmDialog({
+  request,
+  busy,
+  onClose,
+}: {
+  request: ConfirmRequest | null
+  busy: boolean
+  onClose: () => void
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null)
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if (request && !dialog.open) {
+      dialog.showModal()
+    } else if (!request && dialog.open) {
+      dialog.close()
+    }
+  }, [request])
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className={
+        'delivery-confirm-dialog' + (request?.danger ? ' danger' : '')
+      }
+      aria-label={request?.title ?? 'Confirm action'}
+      onClose={onClose}
+      onClick={(e) => {
+        if (e.target === dialogRef.current && !busy) {
+          onClose()
+        }
+      }}
+    >
+      {request && (
+        <div className="delivery-confirm-body">
+          <div className="delivery-confirm-head">
+            <h3>
+              {request.danger ? (
+                <AlertTriangle aria-hidden="true" />
+              ) : (
+                <GitMerge aria-hidden="true" />
+              )}
+              {request.title}
+            </h3>
+            <button
+              type="button"
+              className="square"
+              aria-label="Close confirmation dialog"
+              disabled={busy}
+              onClick={onClose}
+            >
+              <X aria-hidden="true" />
+            </button>
+          </div>
+          <p className="delivery-confirm-copy">{request.description}</p>
+          {request.details.length > 0 && (
+            <div className="delivery-confirm-meta">
+              {request.details.map((item) => (
+                <div key={item.label}>
+                  <strong>{item.label}:</strong>{' '}
+                  <span className="delivery-mono">{item.value}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="delivery-confirm-actions">
+            <button
+              type="button"
+              className="btn delivery-btn-compact"
+              disabled={busy}
+              onClick={onClose}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className={
+                request.danger
+                  ? 'btn delivery-btn-compact delivery-btn-danger'
+                  : 'btn primary delivery-btn-compact'
+              }
+              disabled={busy}
+              onClick={() => {
+                onClose()
+                request.onConfirm()
+              }}
+            >
+              {request.confirmLabel}
+            </button>
+          </div>
+        </div>
+      )}
+    </dialog>
+  )
+}
+
+function CopyableVerdictId({ verdictId }: { verdictId: string }) {
+  const [copied, setCopied] = useState(false)
+  const display =
+    verdictId.length > 18 ? `${verdictId.slice(0, 15)}…` : verdictId
+
+  function handleCopy() {
+    if (!navigator.clipboard?.writeText) return
+    void navigator.clipboard.writeText(verdictId).then(
+      () => {
+        setCopied(true)
+        window.setTimeout(() => setCopied(false), 1800)
+      },
+      () => {
+        // Ignore clipboard permission errors cleanly.
+      },
+    )
+  }
+
+  return (
+    <button
+      type="button"
+      className="delivery-verdict-id"
+      title={copied ? 'Copied verdict ID' : `Copy verdict ID: ${verdictId}`}
+      aria-label={`Copy verdict ID ${verdictId}`}
+      onClick={handleCopy}
+    >
+      <span>{copied ? 'Copied' : display}</span>
+      {copied ? (
+        <Check aria-hidden="true" />
+      ) : (
+        <Copy aria-hidden="true" />
+      )}
+    </button>
+  )
 }
 
 type MutationRunner = (
@@ -76,12 +299,14 @@ type ProjectOption = DeliverySnapshot['projects'][number]
 function NewTraceForm({
   client,
   projects,
+  projectLevels,
   defaultProjectId,
   busy,
   runMutation,
 }: {
   client: DeliveryClient
   projects: ProjectOption[]
+  projectLevels: Record<string, 0 | 1 | 2 | 3 | 4>
   defaultProjectId: string
   busy: boolean
   runMutation: MutationRunner
@@ -94,6 +319,11 @@ function NewTraceForm({
         : projects[0].id
       : CUSTOM_PROJECT_OPTION
 
+  const resolveInitialLevel = (projId: string): 0 | 1 | 2 | 3 | 4 =>
+    projId !== CUSTOM_PROJECT_OPTION && projId in projectLevels
+      ? projectLevels[projId]
+      : 1
+
   const [projectChoice, setProjectChoice] = useState(initialSelection)
   const [customProjectId, setCustomProjectId] = useState('')
   const [projectName, setProjectName] = useState('')
@@ -102,7 +332,10 @@ function NewTraceForm({
   const [decisionId, setDecisionId] = useState('')
   const [parentIssueId, setParentIssueId] = useState('')
   const [riskTier, setRiskTier] = useState<'low' | 'medium' | 'high'>('low')
-  const [autonomyLevel, setAutonomyLevel] = useState<0 | 1 | 2 | 3 | 4>(3)
+  const [autonomyLevel, setAutonomyLevel] = useState<0 | 1 | 2 | 3 | 4>(() =>
+    resolveInitialLevel(initialSelection),
+  )
+  const [autonomyTouched, setAutonomyTouched] = useState(false)
   const [implementationPrsTotal, setImplementationPrsTotal] = useState('1')
   const [specApproved, setSpecApproved] = useState(false)
   const [approvedSpecDigest, setApprovedSpecDigest] = useState('')
@@ -120,6 +353,17 @@ function NewTraceForm({
       )
     }
   }, [projects, defaultProjectId, projectChoice])
+
+  useEffect(() => {
+    if (autonomyTouched) return
+    const activeProjId =
+      projects.length === 0 || projectChoice === CUSTOM_PROJECT_OPTION
+        ? customProjectId.trim()
+        : projectChoice
+    if (activeProjId && activeProjId in projectLevels) {
+      setAutonomyLevel(projectLevels[activeProjId])
+    }
+  }, [projectChoice, customProjectId, projects, projectLevels, autonomyTouched])
 
   const useCustomProject =
     projects.length === 0 || projectChoice === CUSTOM_PROJECT_OPTION
@@ -225,7 +469,8 @@ function NewTraceForm({
       setParentIssueId('')
       setProjectName('')
       setRiskTier('low')
-      setAutonomyLevel(3)
+      setAutonomyTouched(false)
+      setAutonomyLevel(resolveInitialLevel(projectChoice))
       setImplementationPrsTotal('1')
       setSpecApproved(false)
       setApprovedSpecDigest('')
@@ -364,9 +609,10 @@ function NewTraceForm({
             <select
               value={autonomyLevel}
               disabled={busy}
-              onChange={(e) =>
+              onChange={(e) => {
+                setAutonomyTouched(true)
                 setAutonomyLevel(Number(e.target.value) as 0 | 1 | 2 | 3 | 4)
-              }
+              }}
             >
               <option value={0}>L0</option>
               <option value={1}>L1</option>
@@ -404,15 +650,18 @@ function NewTraceForm({
           </label>
         </div>
         <div className="delivery-check-row">
-          <label className="delivery-check">
-            <input
-              type="checkbox"
-              checked={specApproved}
-              disabled={busy}
-              onChange={(e) => setSpecApproved(e.target.checked)}
-            />
-            <span>Spec already approved (G1 merged)</span>
-          </label>
+          <span className="delivery-check-wrap">
+            <label className="delivery-check">
+              <input
+                type="checkbox"
+                checked={specApproved}
+                disabled={busy}
+                onChange={(e) => setSpecApproved(e.target.checked)}
+              />
+              <span>Spec already approved</span>
+            </label>
+            <HelpTip label="Spec PR gate help" content={GATE_HELP.spec} />
+          </span>
           <label className="delivery-check">
             <input
               type="checkbox"
@@ -565,8 +814,8 @@ function RegisterPrForm({
         )}
         {!trace.specApproved && kind === 'implementation' && (
           <p className="delivery-hint delivery-hint-warn">
-            Spec-first gate: backend rejects implementation PRs until the G1
-            spec PR is approved and merged.
+            Spec-first gate: implementation PRs cannot proceed until the spec
+            PR is approved and merged.
           </p>
         )}
         {kind === 'fast_path' && trace.riskTier !== 'low' && (
@@ -589,7 +838,13 @@ function RegisterPrForm({
             />
           </label>
           <label className="delivery-field">
-            <span>Kind *</span>
+            <span className="delivery-field-label">
+              <span>Kind *</span>
+              <HelpTip
+                label="PR kind help"
+                content="Spec PR defines the change before coding. Implementation PR delivers the approved spec. Fast-path PR is only for non-functional low-risk updates and needs 1 approval."
+              />
+            </span>
             <select
               value={kind}
               disabled={busy}
@@ -597,8 +852,8 @@ function RegisterPrForm({
                 setKind(e.target.value as PullRequestCandidate['kind'])
               }
             >
-              <option value="spec">Spec PR (G1)</option>
-              <option value="implementation">Implementation PR (G2)</option>
+              <option value="spec">Spec PR</option>
+              <option value="implementation">Implementation PR</option>
               <option value="fast_path">Fast-path PR</option>
             </select>
           </label>
@@ -710,11 +965,13 @@ function TraceActions({
   trace,
   busy,
   runMutation,
+  requestConfirm,
 }: {
   client: DeliveryClient
   trace: DeliveryTraceRecord
   busy: boolean
   runMutation: MutationRunner
+  requestConfirm: (req: ConfirmRequest) => void
 }) {
   const [archiveActor, setArchiveActor] = useState<'merge_service' | 'owner'>(
     'merge_service',
@@ -726,8 +983,7 @@ function TraceActions({
   const [candidateSha, setCandidateSha] = useState(trace.archiveCommitSha ?? '')
   const [rollbackReason, setRollbackReason] = useState('')
 
-  async function handleArchive(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault()
+  function submitArchive() {
     if (busy || trace.archivedOnce) return
     const payload: Record<string, unknown> = {
       actor: archiveActor,
@@ -737,7 +993,7 @@ function TraceActions({
     if (trimmedSummary) {
       payload.summary = trimmedSummary
     }
-    const ok = await runMutation(
+    void runMutation(
       async (signal) => {
         await client.archiveTrace(trace.changeId, payload, signal)
       },
@@ -745,14 +1001,32 @@ function TraceActions({
         notice: `Archived delivery trace ${trace.changeId}.`,
         selectChangeId: trace.changeId,
       },
-    )
-    if (ok) {
-      setArchiveSummary('')
-    }
+    ).then((ok) => {
+      if (ok) {
+        setArchiveSummary('')
+      }
+    })
   }
 
-  async function handleRollback(e: FormEvent<HTMLFormElement>) {
+  function handleArchive(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
+    if (busy || trace.archivedOnce) return
+    const trimmedSummary = archiveSummary.trim()
+    requestConfirm({
+      title: 'Archive delivery trace?',
+      description:
+        'This records the single final archive commit for this delivery trace and closes out the change.',
+      confirmLabel: 'Archive trace',
+      details: [
+        { label: 'Change', value: trace.changeId },
+        { label: 'Actor', value: actorLabels[archiveActor] },
+        ...(trimmedSummary ? [{ label: 'Summary', value: trimmedSummary }] : []),
+      ],
+      onConfirm: submitArchive,
+    })
+  }
+
+  function submitRollback() {
     if (busy) return
     const payload: Record<string, unknown> = {
       actor: rollbackActor,
@@ -766,7 +1040,7 @@ function TraceActions({
     if (trimmedReason) {
       payload.reason = trimmedReason
     }
-    const ok = await runMutation(
+    void runMutation(
       async (signal) => {
         await client.rollbackTrace(trace.changeId, payload, signal)
       },
@@ -774,10 +1048,32 @@ function TraceActions({
         notice: `Recorded rollback for delivery trace ${trace.changeId}.`,
         selectChangeId: trace.changeId,
       },
-    )
-    if (ok) {
-      setRollbackReason('')
-    }
+    ).then((ok) => {
+      if (ok) {
+        setRollbackReason('')
+      }
+    })
+  }
+
+  function handleRollback(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    if (busy) return
+    const trimmedSha = candidateSha.trim()
+    const trimmedReason = rollbackReason.trim()
+    requestConfirm({
+      title: 'Rollback delivery trace?',
+      description:
+        'This records a rollback receipt and transitions the delivery trace to rolled back.',
+      confirmLabel: 'Confirm rollback',
+      danger: true,
+      details: [
+        { label: 'Change', value: trace.changeId },
+        { label: 'Actor', value: actorLabels[rollbackActor] },
+        ...(trimmedSha ? [{ label: 'Candidate SHA', value: trimmedSha }] : []),
+        ...(trimmedReason ? [{ label: 'Reason', value: trimmedReason }] : []),
+      ],
+      onConfirm: submitRollback,
+    })
   }
 
   const readyToArchive =
@@ -789,18 +1085,22 @@ function TraceActions({
     <div className="delivery-trace-actions">
       <form
         className="delivery-action-card"
-        onSubmit={(e) => void handleArchive(e)}
+        onSubmit={handleArchive}
       >
         <h4>
           <Archive aria-hidden="true" />
           Archive trace
+          <HelpTip
+            label="Archive trace help"
+            content="Records the single final archive commit once the spec is approved and every implementation PR has merged. Unlike rollback, archiving marks the delivery complete."
+          />
         </h4>
         <p className="delivery-hint">
           {trace.archivedOnce
-            ? 'Already archived once (idempotent final commit recorded).'
+            ? 'Already archived (final archive commit recorded).'
             : readyToArchive
-              ? 'Ready for single final archive commit.'
-              : `Requires approved spec and all implementation PRs merged (${trace.implementationPrsMerged}/${trace.implementationPrsTotal}).`}
+              ? 'Ready for the single final archive commit.'
+              : `Requires an approved spec and all implementation PRs merged (${trace.implementationPrsMerged}/${trace.implementationPrsTotal}).`}
         </p>
         <label className="delivery-field">
           <span>Actor</span>
@@ -811,8 +1111,8 @@ function TraceActions({
               setArchiveActor(e.target.value as 'merge_service' | 'owner')
             }
           >
-            <option value="merge_service">merge_service</option>
-            <option value="owner">owner</option>
+            <option value="merge_service">Merge service</option>
+            <option value="owner">Owner</option>
           </select>
         </label>
         <label className="delivery-field">
@@ -840,11 +1140,15 @@ function TraceActions({
 
       <form
         className="delivery-action-card delivery-action-card-danger"
-        onSubmit={(e) => void handleRollback(e)}
+        onSubmit={handleRollback}
       >
         <h4>
           <RotateCcw aria-hidden="true" />
           Rollback trace
+          <HelpTip
+            label="Rollback trace help"
+            content="Records a rollback receipt and marks this trace as rolled back if a merged change caused a regression or needs to be reverted. Unlike archive, this flags the delivery as reverted."
+          />
         </h4>
         <p className="delivery-hint">
           Records a rollback receipt and transitions this trace to rolled back.
@@ -858,8 +1162,8 @@ function TraceActions({
               setRollbackActor(e.target.value as 'owner' | 'merge_service')
             }
           >
-            <option value="owner">owner</option>
-            <option value="merge_service">merge_service</option>
+            <option value="owner">Owner</option>
+            <option value="merge_service">Merge service</option>
           </select>
         </label>
         <label className="delivery-field">
@@ -899,23 +1203,12 @@ function TraceActions({
   )
 }
 
-const utcFormat = new Intl.DateTimeFormat('en-GB', {
-  day: 'numeric',
-  month: 'short',
-  year: 'numeric',
-  hour: '2-digit',
-  minute: '2-digit',
-  timeZone: 'UTC',
-})
-
-function Timestamp({ at }: { at: string }) {
-  return <time dateTime={at}>{utcFormat.format(Date.parse(at))} UTC</time>
-}
-
 function PeerReviewBadge({
   status,
+  showHelp = false,
 }: {
   status: PullRequestCandidate['peerReviewCheck']
+  showHelp?: boolean
 }) {
   const Icon =
     status === 'passed'
@@ -924,9 +1217,18 @@ function PeerReviewBadge({
         ? ShieldAlert
         : Clock3
   return (
-    <span className={`delivery-badge delivery-check-${status}`}>
-      <Icon aria-hidden="true" />
-      <code>dam/peer-review</code> · {checkStatusLabels[status]}
+    <span className="delivery-check-wrap">
+      <span className={`delivery-badge delivery-check-${status}`}>
+        <Icon aria-hidden="true" />
+        <code>dam/peer-review</code> · {checkStatusLabels[status]}
+      </span>
+      {showHelp && (
+        <HelpTip
+          label="dam/peer-review check help"
+          align="right"
+          content={GATE_HELP.peerReview}
+        />
+      )}
     </span>
   )
 }
@@ -934,14 +1236,17 @@ function PeerReviewBadge({
 function VerdictRow({
   candidate,
   verdict,
+  agentNames,
 }: {
   candidate: PullRequestCandidate
   verdict: ReviewVerdict
+  agentNames: Record<string, string>
 }) {
   const stale = isVerdictStale(candidate, verdict)
   const mismatches = verdictMismatchFields(candidate, verdict)
   const flags = ineligibleVerdictFlags(candidate, verdict)
   const invalid = !verdict.eligible || stale
+  const displayName = agentNames[verdict.reviewerId] ?? verdict.reviewerId
 
   return (
     <article
@@ -953,17 +1258,16 @@ function VerdictRow({
     >
       <div className="delivery-line spread">
         <div className="delivery-line">
-          <strong>{verdict.reviewerId}</strong>
+          <strong title={displayName !== verdict.reviewerId ? verdict.reviewerId : undefined}>
+            {displayName}
+          </strong>
           <span className="delivery-role">{verdict.role}</span>
           <span
             className={`delivery-badge delivery-vote-${verdict.verdict}`}
           >
-            {verdict.verdict === 'approve'
-              ? 'Approve'
-              : verdict.verdict === 'veto'
-                ? 'Security veto'
-                : 'Request changes'}
+            {verdictLabels[verdict.verdict]}
           </span>
+          <CopyableVerdictId verdictId={verdict.verdictId} />
         </div>
         <span
           className={
@@ -999,17 +1303,22 @@ function VerdictRow({
       {stale && (
         <p className="delivery-reason">
           <strong>Revision mismatch ({mismatches.join(', ')}):</strong>{' '}
-          verdict recorded on <code className="delivery-mono">{verdict.headSha}</code>{' '}
+          verdict recorded on{' '}
+          <code className="delivery-mono" title={verdict.headSha}>
+            {shortSha(verdict.headSha)}
+          </code>{' '}
           / <code className="delivery-mono">{verdict.specDigest}</code>, current PR is{' '}
-          <code className="delivery-mono">{candidate.headSha}</code> /{' '}
-          <code className="delivery-mono">{candidate.specDigest}</code>.
+          <code className="delivery-mono" title={candidate.headSha}>
+            {shortSha(candidate.headSha)}
+          </code>{' '}
+          / <code className="delivery-mono">{candidate.specDigest}</code>.
         </p>
       )}
 
       <div className="delivery-line spread delivery-verdict-foot">
         <span className="muted">Scope: {verdict.scopeChecked}</span>
         <small className="muted">
-          <Timestamp at={verdict.recordedAt} />
+          <Timestamp value={verdict.recordedAt} />
         </small>
       </div>
 
@@ -1025,18 +1334,21 @@ function VerdictRow({
 function RecordVerdictForm({
   candidate,
   client,
+  reviewers,
   busy,
   runMutation,
   onFeedback,
 }: {
   candidate: PullRequestCandidate
   client: DeliveryClient
+  reviewers: RegistryReviewerOption[]
   busy: boolean
   runMutation: MutationRunner
   onFeedback: (feedback: CandidateFeedback | null) => void
 }) {
   const detailsRef = useRef<HTMLDetailsElement>(null)
   const idempotencyRef = useRef<{ signature: string; key: string } | null>(null)
+  const [selectedBindingId, setSelectedBindingId] = useState('')
   const [reviewerId, setReviewerId] = useState('')
   const [role, setRole] = useState<ReviewVerdict['role']>('qa')
   const [verdict, setVerdict] = useState<ReviewVerdict['verdict']>('approve')
@@ -1054,6 +1366,15 @@ function RecordVerdictForm({
     const key = makeIdempotencyKey()
     idempotencyRef.current = { signature, key }
     return key
+  }
+
+  function handleSelectReviewer(bindingId: string) {
+    setSelectedBindingId(bindingId)
+    const picked = reviewers.find((r) => r.bindingId === bindingId)
+    if (!picked) return
+    setReviewerId(picked.reviewerId)
+    setRole(picked.role)
+    setIsShadow(picked.isShadow)
   }
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
@@ -1113,6 +1434,7 @@ function RecordVerdictForm({
     )
     if (ok) {
       idempotencyRef.current = null
+      setSelectedBindingId('')
       setReviewerId('')
       setRole('qa')
       setVerdict('approve')
@@ -1140,27 +1462,73 @@ function RecordVerdictForm({
         <ChevronRight className="delivery-summary-chevron" aria-hidden="true" />
       </summary>
       <form className="delivery-form" onSubmit={(e) => void handleSubmit(e)}>
-        <p className="delivery-hint">
-          Bound to <code className="delivery-mono">{candidate.headSha}</code> ·
-          base <code className="delivery-mono">{candidate.baseSha}</code> ·{' '}
-          <code className="delivery-mono">{candidate.specDigest}</code> · policy{' '}
-          <code className="delivery-mono">{candidate.policyVersion}</code>
-        </p>
+        <div className="delivery-line spread">
+          <span className="delivery-hint">
+            Bound to revision{' '}
+            <span className="delivery-sha-chip" title={candidate.headSha}>
+              {shortSha(candidate.headSha)}
+            </span>
+          </span>
+          <HelpTip
+            label="Revision binding help"
+            align="right"
+            content="Verdicts are pinned to the exact head SHA, base SHA, spec digest, and policy version so stale reviews can never pass a newer revision."
+          />
+        </div>
         <div className="delivery-form-grid">
+          {reviewers.length > 0 && (
+            <label className="delivery-field">
+              <span className="delivery-field-label">
+                <span>Active Registry reviewer (optional)</span>
+                <HelpTip
+                  label="Registry reviewer help"
+                  content="Pick an active reviewer from this project's Registry to auto-fill Reviewer ID, role, and shadow status. You can still enter any custom ID below."
+                />
+              </span>
+              <select
+                value={selectedBindingId}
+                disabled={busy}
+                onChange={(e) => handleSelectReviewer(e.target.value)}
+              >
+                <option value="">Custom Reviewer ID…</option>
+                {reviewers.map((r) => (
+                  <option key={r.bindingId} value={r.bindingId}>
+                    {r.displayName} · {r.role}
+                    {r.isShadow ? ' (shadow)' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label className="delivery-field">
-            <span>Reviewer ID *</span>
+            <span className="delivery-field-label">
+              <span>Reviewer ID *</span>
+              <HelpTip
+                label="Reviewer ID help"
+                content="Unique identifier for the reviewer recording this verdict. Two distinct eligible reviewers are needed for normal PRs."
+              />
+            </span>
             <input
               type="text"
               required
               maxLength={120}
               disabled={busy}
               value={reviewerId}
-              onChange={(e) => setReviewerId(e.target.value)}
+              onChange={(e) => {
+                setSelectedBindingId('')
+                setReviewerId(e.target.value)
+              }}
               placeholder="bob-reviewer"
             />
           </label>
           <label className="delivery-field">
-            <span>Role *</span>
+            <span className="delivery-field-label">
+              <span>Role *</span>
+              <HelpTip
+                label="Role help"
+                content="Review discipline used for this verdict (for example QA, security, backend, or UI)."
+              />
+            </span>
             <select
               value={role}
               disabled={busy}
@@ -1176,7 +1544,13 @@ function RecordVerdictForm({
             </select>
           </label>
           <label className="delivery-field">
-            <span>Verdict *</span>
+            <span className="delivery-field-label">
+              <span>Verdict *</span>
+              <HelpTip
+                label="Verdict help"
+                content="Approve adds an approval if eligible. Request changes blocks merging until addressed. Security veto immediately blocks the PR regardless of other approvals."
+              />
+            </span>
             <select
               value={verdict}
               disabled={busy}
@@ -1184,13 +1558,19 @@ function RecordVerdictForm({
                 setVerdict(e.target.value as ReviewVerdict['verdict'])
               }
             >
-              <option value="approve">approve</option>
-              <option value="request_changes">request_changes</option>
-              <option value="veto">veto</option>
+              <option value="approve">Approve</option>
+              <option value="request_changes">Request changes</option>
+              <option value="veto">Security veto (block)</option>
             </select>
           </label>
           <label className="delivery-field delivery-field-wide">
-            <span>Scope checked *</span>
+            <span className="delivery-field-label">
+              <span>Scope checked *</span>
+              <HelpTip
+                label="Scope checked help"
+                content="Summarize the exact files, invariants, tests, or acceptance criteria you personally verified."
+              />
+            </span>
             <textarea
               required
               maxLength={400}
@@ -1201,7 +1581,13 @@ function RecordVerdictForm({
             />
           </label>
           <label className="delivery-field delivery-field-wide">
-            <span>Omissions (one per line, optional)</span>
+            <span className="delivery-field-label">
+              <span>Omissions (one per line, optional)</span>
+              <HelpTip
+                label="Omissions help"
+                content="List anything intentionally skipped or not yet tested (such as load testing or browser checks) so reviewers and owners can judge risk."
+              />
+            </span>
             <textarea
               disabled={busy}
               value={omissionsText}
@@ -1211,33 +1597,51 @@ function RecordVerdictForm({
           </label>
         </div>
         <div className="delivery-check-row">
-          <label className="delivery-check">
-            <input
-              type="checkbox"
-              checked={isIndependent}
-              disabled={busy}
-              onChange={(e) => setIsIndependent(e.target.checked)}
+          <span className="delivery-check-wrap">
+            <label className="delivery-check">
+              <input
+                type="checkbox"
+                checked={isIndependent}
+                disabled={busy}
+                onChange={(e) => setIsIndependent(e.target.checked)}
+              />
+              <span>Independent reviewer</span>
+            </label>
+            <HelpTip
+              label="Independent reviewer help"
+              content="Only independent reviewers count toward approval gates. Uncheck if the reviewer helped author or direct this change."
             />
-            <span>Independent reviewer</span>
-          </label>
-          <label className="delivery-check">
-            <input
-              type="checkbox"
-              checked={isShadow}
-              disabled={busy}
-              onChange={(e) => setIsShadow(e.target.checked)}
+          </span>
+          <span className="delivery-check-wrap">
+            <label className="delivery-check">
+              <input
+                type="checkbox"
+                checked={isShadow}
+                disabled={busy}
+                onChange={(e) => setIsShadow(e.target.checked)}
+              />
+              <span>Shadow reviewer</span>
+            </label>
+            <HelpTip
+              label="Shadow reviewer help"
+              content="Shadow votes are recorded for calibration and comparison only. They never count toward dam/peer-review approvals."
             />
-            <span>Shadow reviewer</span>
-          </label>
-          <label className="delivery-check">
-            <input
-              type="checkbox"
-              checked={isContributorOrAlias}
-              disabled={busy}
-              onChange={(e) => setIsContributorOrAlias(e.target.checked)}
+          </span>
+          <span className="delivery-check-wrap">
+            <label className="delivery-check">
+              <input
+                type="checkbox"
+                checked={isContributorOrAlias}
+                disabled={busy}
+                onChange={(e) => setIsContributorOrAlias(e.target.checked)}
+              />
+              <span>Contributor or alias</span>
+            </label>
+            <HelpTip
+              label="Contributor or alias help"
+              content="Check this if the reviewer contributed commits or is an alias for an author. Contributor and alias votes are excluded from approval counts."
             />
-            <span>Contributor or alias</span>
-          </label>
+          </span>
         </div>
         <div className="delivery-form-actions">
           <button
@@ -1256,20 +1660,32 @@ function RecordVerdictForm({
 
 function CandidateCard({
   candidate,
+  repoSlug,
+  reviewers,
+  agentNames,
   live,
   client,
   busy,
+  syncing,
+  ciSync,
   feedback,
   onFeedback,
+  onSyncCi,
   runMutation,
   onQueueMerge,
 }: {
   candidate: PullRequestCandidate
+  repoSlug?: string
+  reviewers: RegistryReviewerOption[]
+  agentNames: Record<string, string>
   live: boolean
   client: DeliveryClient
   busy: boolean
+  syncing: boolean
+  ciSync?: CiSyncInfo
   feedback: CandidateFeedback | null
   onFeedback: (feedback: CandidateFeedback | null) => void
+  onSyncCi?: (candidate: PullRequestCandidate) => void
   runMutation: MutationRunner
   onQueueMerge?: (candidate: PullRequestCandidate, mergeNow: boolean) => void
 }) {
@@ -1277,6 +1693,24 @@ function CandidateCard({
     isVerdictStale(candidate, v),
   )
   const isStale = candidate.staleReason !== null || hasStaleVerdict
+  const prHref = githubPrUrl(repoSlug, candidate.prId)
+  const hasCiFailureBlocker = candidate.unresolvedBlockers.some((b) =>
+    /\bci\b.*fail/i.test(b),
+  )
+  const ciBadgeTone = candidate.ciPassed
+    ? 'delivery-badge-good'
+    : ciSync?.state === 'failed' || hasCiFailureBlocker
+      ? 'delivery-badge-danger'
+      : 'delivery-badge-warn'
+  const ciBadgeLabel = candidate.ciPassed
+    ? 'CI passed'
+    : ciSync?.state === 'failed'
+      ? 'CI failed'
+      : ciSync?.state === 'pending' || ciSync?.state === 'unknown'
+        ? 'CI pending'
+        : hasCiFailureBlocker
+          ? 'CI failed'
+          : 'CI pending / not synced'
 
   return (
     <section
@@ -1289,7 +1723,22 @@ function CandidateCard({
             <GitPullRequest aria-hidden="true" />
             {prKindLabels[candidate.kind]}
           </span>
-          <code className="delivery-mono muted">{candidate.prId}</code>
+          {prHref ? (
+            <a
+              href={prHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="delivery-external-link delivery-mono"
+            >
+              {candidate.prId}
+              <ExternalLink aria-label="opens on GitHub in new tab" />
+            </a>
+          ) : (
+            <code className="delivery-mono muted">{candidate.prId}</code>
+          )}
+          <span className="delivery-sha-chip" title={`Head SHA: ${candidate.headSha}`}>
+            {shortSha(candidate.headSha)}
+          </span>
           <span
             className={`delivery-badge delivery-queue-${candidate.mergeQueueStatus}`}
           >
@@ -1297,19 +1746,17 @@ function CandidateCard({
             {mergeQueueStatusLabels[candidate.mergeQueueStatus]}
           </span>
         </div>
-        <PeerReviewBadge status={candidate.peerReviewCheck} />
+        <PeerReviewBadge status={candidate.peerReviewCheck} showHelp />
       </div>
 
       <h3 id={`pr-title-${candidate.prId}`}>{candidate.title}</h3>
 
       <div className="delivery-line delivery-flags">
         <span
-          className={
-            'delivery-badge ' +
-            (candidate.ciPassed ? 'delivery-badge-good' : 'delivery-badge-danger')
-          }
+          className={`delivery-badge ${ciBadgeTone}`}
+          title={ciSync?.summary}
         >
-          CI {candidate.ciPassed ? 'passed' : 'failed'}
+          {ciBadgeLabel}
         </span>
         <span className="delivery-badge delivery-badge-neutral">
           Approvals: {candidate.eligibleApprovalCount}/{candidate.requiredApprovals}
@@ -1334,24 +1781,36 @@ function CandidateCard({
         )}
       </div>
 
-      <dl className="delivery-meta-grid">
-        <div>
-          <dt>Head SHA</dt>
-          <dd className="delivery-mono">{candidate.headSha}</dd>
-        </div>
-        <div>
-          <dt>Base SHA</dt>
-          <dd className="delivery-mono">{candidate.baseSha}</dd>
-        </div>
-        <div>
-          <dt>Spec digest</dt>
-          <dd className="delivery-mono">{candidate.specDigest}</dd>
-        </div>
-        <div>
-          <dt>Policy version</dt>
-          <dd className="delivery-mono">{candidate.policyVersion}</dd>
-        </div>
-      </dl>
+      <TechDetails label="Technical details">
+        <dl className="delivery-tech-dl">
+          <div>
+            <dt>Head SHA</dt>
+            <dd className="delivery-mono">{candidate.headSha}</dd>
+          </div>
+          <div>
+            <dt>Base SHA</dt>
+            <dd className="delivery-mono">{candidate.baseSha}</dd>
+          </div>
+          <div>
+            <dt>Spec digest</dt>
+            <dd className="delivery-mono">{candidate.specDigest}</dd>
+          </div>
+          <div>
+            <dt>Policy version</dt>
+            <dd className="delivery-mono">{candidate.policyVersion}</dd>
+          </div>
+          {ciSync && (
+            <div>
+              <dt>Last CI sync</dt>
+              <dd>
+                {ciSync.summary} ({ciSync.checkCount}{' '}
+                {ciSync.checkCount === 1 ? 'check' : 'checks'} ·{' '}
+                <Timestamp value={ciSync.recordedAt} />)
+              </dd>
+            </div>
+          )}
+        </dl>
+      </TechDetails>
 
       {isStale && (
         <div className="delivery-banner delivery-banner-danger" role="alert">
@@ -1389,7 +1848,12 @@ function CandidateCard({
         ) : (
           <div className="delivery-verdicts-list">
             {candidate.verdicts.map((v) => (
-              <VerdictRow key={v.verdictId} candidate={candidate} verdict={v} />
+              <VerdictRow
+                key={v.verdictId}
+                candidate={candidate}
+                verdict={v}
+                agentNames={agentNames}
+              />
             ))}
           </div>
         )}
@@ -1397,6 +1861,7 @@ function CandidateCard({
           <RecordVerdictForm
             candidate={candidate}
             client={client}
+            reviewers={reviewers}
             busy={busy}
             runMutation={runMutation}
             onFeedback={onFeedback}
@@ -1410,54 +1875,95 @@ function CandidateCard({
             'delivery-banner ' +
             (feedback.kind === 'error'
               ? 'delivery-banner-danger'
-              : 'delivery-banner-good')
+              : feedback.kind === 'warn'
+                ? 'delivery-banner-warn'
+                : feedback.kind === 'info'
+                  ? 'delivery-banner-info'
+                  : 'delivery-banner-good')
           }
           role={feedback.kind === 'error' ? 'alert' : 'status'}
         >
           {feedback.kind === 'error' ? (
             <AlertOctagon aria-hidden="true" />
+          ) : feedback.kind === 'warn' ? (
+            <AlertTriangle aria-hidden="true" />
+          ) : feedback.kind === 'info' ? (
+            <Clock3 aria-hidden="true" />
           ) : (
             <CheckCircle2 aria-hidden="true" />
           )}
           <div>
             <strong>
               {feedback.kind === 'error'
-                ? 'PR action rejected'
-                : feedback.message}
+                ? 'PR action failed'
+                : feedback.kind === 'warn'
+                  ? 'CI status update'
+                  : feedback.kind === 'info'
+                    ? 'CI status update'
+                    : feedback.message}
             </strong>
-            {feedback.kind === 'error' && <p>{feedback.message}</p>}
+            {feedback.kind !== 'success' && <p>{feedback.message}</p>}
           </div>
         </div>
       )}
 
-      {live && onQueueMerge && (
+      {live && (onSyncCi || onQueueMerge) && (
         <div className="delivery-candidate-actions">
           <span className="muted">
             {candidate.mergeQueueStatus === 'merged'
               ? candidate.mergedCommitSha
-                ? `Merged at ${candidate.mergedCommitSha}`
+                ? `Merged at ${shortSha(candidate.mergedCommitSha)}`
                 : 'Already merged'
-              : `Bound to ${candidate.headSha} · ${candidate.specDigest}`}
+              : `Revision ${shortSha(candidate.headSha)}`}
           </span>
           <div className="delivery-line">
-            <button
-              type="button"
-              className="btn delivery-btn-compact"
-              disabled={busy || candidate.mergeQueueStatus === 'merged'}
-              onClick={() => onQueueMerge(candidate, false)}
-            >
-              <GitMerge aria-hidden="true" />
-              Queue merge
-            </button>
-            <button
-              type="button"
-              className="btn primary delivery-btn-compact"
-              disabled={busy || candidate.mergeQueueStatus === 'merged'}
-              onClick={() => onQueueMerge(candidate, true)}
-            >
-              <GitMerge aria-hidden="true" />
-              Merge now
-            </button>
+            {onSyncCi && (
+              <span className="delivery-check-wrap">
+                <button
+                  type="button"
+                  className="btn delivery-btn-compact"
+                  disabled={busy || syncing}
+                  onClick={() => onSyncCi(candidate)}
+                >
+                  <RefreshCw
+                    className={syncing ? 'delivery-spin' : undefined}
+                    aria-hidden="true"
+                  />
+                  {syncing ? 'Syncing CI…' : 'Sync CI'}
+                </button>
+                <HelpTip
+                  label="Sync CI help"
+                  content="Fetches the latest GitHub check-run results for this PR's head commit and updates whether CI passed, failed, or is still pending."
+                />
+              </span>
+            )}
+            {onQueueMerge && (
+              <>
+                <button
+                  type="button"
+                  className="btn delivery-btn-compact"
+                  disabled={busy || candidate.mergeQueueStatus === 'merged'}
+                  onClick={() => onQueueMerge(candidate, false)}
+                >
+                  <GitMerge aria-hidden="true" />
+                  Queue merge
+                </button>
+                <button
+                  type="button"
+                  className="btn primary delivery-btn-compact"
+                  disabled={busy || candidate.mergeQueueStatus === 'merged'}
+                  onClick={() => onQueueMerge(candidate, true)}
+                >
+                  <GitMerge aria-hidden="true" />
+                  Merge now
+                </button>
+                <HelpTip
+                  label="Queue merge vs Merge now help"
+                  align="right"
+                  content="Queue merge adds this PR to the merge queue to land once checks clear. Merge now attempts an immediate merge once gates pass and asks for confirmation."
+                />
+              </>
+            )}
           </div>
         </div>
       )}
@@ -1469,30 +1975,50 @@ function TraceDetail({
   trace,
   candidates,
   receipts,
+  repoSlug,
+  reviewers,
+  agentNames,
   live,
   client,
   busy,
+  syncingPrId,
+  ciSyncByPr,
   actionError,
   actionNotice,
   candidateFeedback,
   onCandidateFeedback,
+  onSyncCi,
+  requestConfirm,
   runMutation,
 }: {
   trace: DeliveryTraceRecord
   candidates: PullRequestCandidate[]
   receipts: DeliveryReceipt[]
+  repoSlug?: string
+  reviewers: RegistryReviewerOption[]
+  agentNames: Record<string, string>
   live: boolean
   client: DeliveryClient
   busy: boolean
+  syncingPrId: string | null
+  ciSyncByPr: Record<string, CiSyncInfo | undefined>
   actionError: string | null
   actionNotice: string | null
   candidateFeedback: Record<string, CandidateFeedback | undefined>
   onCandidateFeedback: (prId: string, feedback: CandidateFeedback | null) => void
+  onSyncCi: (candidate: PullRequestCandidate) => void
+  requestConfirm: (req: ConfirmRequest) => void
   runMutation: MutationRunner
 }) {
   const steps = traceTimelineSteps(trace, candidates)
   const multiPrOpen =
     trace.implementationPrsTotal > 1 && trace.parentIssueOpen
+  const parentIssueHref = githubIssueUrl(repoSlug, trace.parentIssueId)
+  const stepHelp: Record<string, string | undefined> = {
+    'spec-pr': GATE_HELP.spec,
+    'impl-prs': GATE_HELP.impl,
+    'merge-queue': GATE_HELP.merge,
+  }
 
   return (
     <article
@@ -1543,8 +2069,20 @@ function TraceDetail({
           <div>
             <dt>Parent issue</dt>
             <dd>
-              <code className="delivery-mono">{trace.parentIssueId}</code> ·{' '}
-              {trace.parentIssueOpen ? 'Open' : 'Closed'}
+              {parentIssueHref ? (
+                <a
+                  href={parentIssueHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="delivery-external-link delivery-mono"
+                >
+                  {trace.parentIssueId}
+                  <ExternalLink aria-label="opens on GitHub in new tab" />
+                </a>
+              ) : (
+                <code className="delivery-mono">{trace.parentIssueId}</code>
+              )}{' '}
+              · {trace.parentIssueOpen ? 'Open' : 'Closed'}
             </dd>
           </div>
           <div>
@@ -1563,18 +2101,32 @@ function TraceDetail({
             <dt>Archive commit</dt>
             <dd className="delivery-mono">
               {trace.archivedOnce && trace.archiveCommitSha
-                ? `${trace.archiveCommitSha} (once)`
+                ? shortSha(trace.archiveCommitSha)
                 : 'Not archived'}
             </dd>
           </div>
           <div className="delivery-meta-wide">
             <dt>Linked PRs</dt>
             <dd className="delivery-line">
-              {trace.prIds.map((prId) => (
-                <code key={prId} className="delivery-mono delivery-pr-chip">
-                  {prId}
-                </code>
-              ))}
+              {trace.prIds.map((prId) => {
+                const href = githubPrUrl(repoSlug, prId)
+                return href ? (
+                  <a
+                    key={prId}
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="delivery-external-link delivery-mono delivery-pr-chip"
+                  >
+                    {prId}
+                    <ExternalLink aria-label="opens on GitHub in new tab" />
+                  </a>
+                ) : (
+                  <code key={prId} className="delivery-mono delivery-pr-chip">
+                    {prId}
+                  </code>
+                )
+              })}
             </dd>
           </div>
         </dl>
@@ -1587,21 +2139,27 @@ function TraceDetail({
             End-to-end trace timeline
           </h3>
           <span className="muted">
-            Updated <Timestamp at={trace.updatedAt} />
+            Updated <Timestamp value={trace.updatedAt} />
           </span>
         </div>
         <ol className="delivery-timeline">
-          {steps.map((step) => (
-            <li
-              key={step.id}
-              className={`delivery-step delivery-step-${step.state}`}
-            >
-              <span className="delivery-step-label">{step.label}</span>
-              <span className="delivery-step-detail delivery-mono">
-                {step.detail}
-              </span>
-            </li>
-          ))}
+          {steps.map((step) => {
+            const tip = stepHelp[step.id]
+            return (
+              <li
+                key={step.id}
+                className={`delivery-step delivery-step-${step.state}`}
+              >
+                <span className="delivery-step-label-row">
+                  <span className="delivery-step-label">{step.label}</span>
+                  {tip && <HelpTip label={`${step.label} help`} content={tip} />}
+                </span>
+                <span className="delivery-step-detail delivery-mono">
+                  {step.detail}
+                </span>
+              </li>
+            )
+          })}
         </ol>
       </section>
 
@@ -1609,10 +2167,10 @@ function TraceDetail({
         <div className="delivery-banner delivery-banner-warn" role="alert">
           <LockKeyhole aria-hidden="true" />
           <div>
-            <strong>Spec-first gate active — G1 spec PR not yet merged</strong>
+            <strong>Spec-first gate active — spec PR not yet merged</strong>
             <p>
               No implementation PR may start or enter the merge queue until the
-              G1 spec PR merges and sets an approved spec digest.
+              spec PR merges and sets an approved spec digest.
             </p>
           </div>
         </div>
@@ -1630,8 +2188,7 @@ function TraceDetail({
               implementation PRs merged. Parent issue{' '}
               <code className="delivery-mono">{trace.parentIssueId}</code>{' '}
               remains open until all required implementation PRs merge and the
-              single final archive commit lands (<code>archivedOnce: false</code>
-              ).
+              final archive commit is recorded.
             </p>
           </div>
         </div>
@@ -1691,6 +2248,7 @@ function TraceDetail({
             trace={trace}
             busy={busy}
             runMutation={runMutation}
+            requestConfirm={requestConfirm}
           />
         </section>
       )}
@@ -1699,47 +2257,71 @@ function TraceDetail({
         <CandidateCard
           key={candidate.prId}
           candidate={candidate}
+          repoSlug={repoSlug}
+          reviewers={reviewers}
+          agentNames={agentNames}
           live={live}
           client={client}
           busy={busy}
+          syncing={syncingPrId === candidate.prId}
+          ciSync={ciSyncByPr[candidate.prId]}
           feedback={candidateFeedback[candidate.prId] ?? null}
           onFeedback={(fb) => onCandidateFeedback(candidate.prId, fb)}
+          onSyncCi={live ? onSyncCi : undefined}
           runMutation={runMutation}
           onQueueMerge={
             live
               ? (cand, mergeNow) => {
-                  onCandidateFeedback(cand.prId, null)
-                  const payload: Record<string, unknown> = {
-                    actor: 'merge_service',
-                    mergeNow,
-                    headSha: cand.headSha,
-                    baseSha: cand.baseSha,
-                    specDigest: cand.specDigest,
-                    policyVersion: cand.policyVersion,
-                    idempotencyKey: makeIdempotencyKey(),
-                  }
-                  void runMutation(
-                    async (signal) => {
-                      await client.queueMerge(cand.prId, payload, signal)
-                    },
-                    {
-                      selectChangeId: trace.changeId,
-                      onError: (message) =>
-                        onCandidateFeedback(cand.prId, {
-                          kind: 'error',
-                          message,
-                        }),
-                    },
-                  ).then((ok) => {
-                    if (ok) {
-                      onCandidateFeedback(cand.prId, {
-                        kind: 'success',
-                        message: mergeNow
-                          ? `Merged ${cand.prId} (or recorded shadow verdict if shadow mode is enabled).`
-                          : `Queued merge for ${cand.prId}.`,
-                      })
+                  const execute = () => {
+                    onCandidateFeedback(cand.prId, null)
+                    const payload: Record<string, unknown> = {
+                      actor: 'merge_service',
+                      mergeNow,
+                      headSha: cand.headSha,
+                      baseSha: cand.baseSha,
+                      specDigest: cand.specDigest,
+                      policyVersion: cand.policyVersion,
+                      idempotencyKey: makeIdempotencyKey(),
                     }
-                  })
+                    void runMutation(
+                      async (signal) => {
+                        await client.queueMerge(cand.prId, payload, signal)
+                      },
+                      {
+                        selectChangeId: trace.changeId,
+                        onError: (message) =>
+                          onCandidateFeedback(cand.prId, {
+                            kind: 'error',
+                            message,
+                          }),
+                      },
+                    ).then((ok) => {
+                      if (ok) {
+                        onCandidateFeedback(cand.prId, {
+                          kind: 'success',
+                          message: mergeNow
+                            ? `Merged ${cand.prId} (or recorded shadow verdict if shadow mode is enabled).`
+                            : `Queued merge for ${cand.prId}.`,
+                        })
+                      }
+                    })
+                  }
+                  if (mergeNow) {
+                    requestConfirm({
+                      title: 'Merge PR now?',
+                      description:
+                        'This attempts an immediate merge for this pull request if all delivery gates pass.',
+                      confirmLabel: 'Merge now',
+                      details: [
+                        { label: 'PR', value: cand.prId },
+                        { label: 'Title', value: cand.title },
+                        { label: 'Head SHA', value: shortSha(cand.headSha) },
+                      ],
+                      onConfirm: execute,
+                    })
+                  } else {
+                    execute()
+                  }
                 }
               : undefined
           }
@@ -1771,18 +2353,22 @@ function TraceDetail({
                     >
                       {receiptKindLabels[rcpt.kind]}
                     </span>
-                    <span className="delivery-role">{rcpt.actor}</span>
+                    <span className="delivery-role">
+                      {actorLabels[rcpt.actor]}
+                    </span>
                     <code className="delivery-mono muted">{rcpt.receiptId}</code>
                   </div>
                   <small className="muted">
-                    <Timestamp at={rcpt.recordedAt} />
+                    <Timestamp value={rcpt.recordedAt} />
                   </small>
                 </div>
                 <p>{rcpt.summary}</p>
                 <div className="delivery-line muted">
                   <span>
                     Candidate:{' '}
-                    <code className="delivery-mono">{rcpt.candidateSha}</code>
+                    <code className="delivery-mono" title={rcpt.candidateSha}>
+                      {shortSha(rcpt.candidateSha)}
+                    </code>
                   </span>
                   <span>·</span>
                   <span>
@@ -1812,13 +2398,40 @@ function DeliveryWorkspace({
   const [error, setError] = useState<DeliveryApiError | null>(null)
   const [busy, setBusy] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
+  const [syncingPrId, setSyncingPrId] = useState<string | null>(null)
+  const [ciSyncByPr, setCiSyncByPr] = useState<
+    Record<string, CiSyncInfo | undefined>
+  >({})
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionNotice, setActionNotice] = useState<string | null>(null)
   const [candidateFeedback, setCandidateFeedback] = useState<
     Record<string, CandidateFeedback | undefined>
   >({})
-  const [projectFilter, setProjectFilter] = useState('')
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(
+    null,
+  )
+  const [projectRepos, setProjectRepos] = useState<Record<string, string>>({})
+  const [projectLevels, setProjectLevels] = useState<
+    Record<string, 0 | 1 | 2 | 3 | 4>
+  >({})
+  const [reviewersByProject, setReviewersByProject] = useState<
+    Record<string, RegistryReviewerOption[]>
+  >({})
+  const [agentNames, setAgentNames] = useState<Record<string, string>>({})
+  const [projectFilter, setProjectFilter] = useState(() =>
+    live ? parseNavState(window.location.search).projectId : '',
+  )
   const [selectedId, setSelectedId] = useState('')
+
+  useEffect(() => {
+    if (!live) return
+    const handlePop = () => {
+      const next = parseNavState(window.location.search).projectId
+      setProjectFilter(next)
+    }
+    window.addEventListener('popstate', handlePop)
+    return () => window.removeEventListener('popstate', handlePop)
+  }, [live])
 
   function handleCandidateFeedback(
     prId: string,
@@ -1836,6 +2449,194 @@ function DeliveryWorkspace({
   }
   const current = useRef<AbortController | null>(null)
   const mutationController = useRef<AbortController | null>(null)
+  const syncController = useRef<AbortController | null>(null)
+
+  // Non-fatal lookup for project GitHub repo slugs & autonomy levels.
+  useEffect(() => {
+    if (!live || error?.status === 401) return
+    const controller = new AbortController()
+    fetch('/api/v1/onboarding/portfolio', {
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'same-origin',
+    })
+      .then(async (res) => {
+        if (controller.signal.aborted || !res.ok) return
+        const payload = (await res.json().catch(() => null)) as {
+          projects?: Array<{
+            id?: unknown
+            level?: unknown
+            review?: {
+              report?: { repository?: { name?: unknown } }
+            } | null
+          }>
+          repositories?: Array<{ id?: unknown; name?: unknown }>
+        } | null
+        if (!payload || !Array.isArray(payload.projects)) return
+        const repos: Record<string, string> = {}
+        const levels: Record<string, 0 | 1 | 2 | 3 | 4> = {}
+        const repoList = Array.isArray(payload.repositories)
+          ? payload.repositories
+          : []
+        for (const proj of payload.projects) {
+          if (!proj || typeof proj.id !== 'string' || !proj.id) continue
+          if (
+            typeof proj.level === 'number' &&
+            Number.isInteger(proj.level) &&
+            proj.level >= 0 &&
+            proj.level <= 4
+          ) {
+            levels[proj.id] = proj.level as 0 | 1 | 2 | 3 | 4
+          }
+          const reviewRepo = proj.review?.report?.repository?.name
+          if (typeof reviewRepo === 'string' && REPO_SLUG_RE.test(reviewRepo)) {
+            repos[proj.id] = reviewRepo
+          } else {
+            const matched = repoList.find(
+              (r) =>
+                r &&
+                typeof r.name === 'string' &&
+                REPO_SLUG_RE.test(r.name) &&
+                (r.id === proj.id || r.name.endsWith(`/${proj.id}`)),
+            )
+            if (matched && typeof matched.name === 'string') {
+              repos[proj.id] = matched.name
+            }
+          }
+        }
+        if (!controller.signal.aborted) {
+          setProjectRepos(repos)
+          setProjectLevels(levels)
+        }
+      })
+      .catch(() => {
+        // Non-fatal: Delivery remains usable without portfolio metadata.
+      })
+    return () => controller.abort()
+  }, [live, error?.status])
+
+  // Non-fatal lookup for active Registry reviewers & human agent display names.
+  useEffect(() => {
+    if (!live || error?.status === 401) return
+    const controller = new AbortController()
+    registryClient(controller.signal)
+      .load()
+      .then((snapshot) => {
+        if (controller.signal.aborted) return
+        const profileNameById = new Map<string, string>()
+        for (const p of snapshot.profiles) {
+          profileNameById.set(p.id, p.name)
+        }
+        const discoveredLabelById = new Map<string, string>()
+        for (const d of snapshot.discoveredAgents) {
+          discoveredLabelById.set(d.damAgentId, d.displayLabel)
+        }
+        const names: Record<string, string> = {}
+        const byProject: Record<string, RegistryReviewerOption[]> = {}
+        const profileCountByProject = new Map<string, number>()
+
+        for (const b of snapshot.bindings) {
+          const displayName =
+            profileNameById.get(b.profileId) ??
+            discoveredLabelById.get(b.damAgentId) ??
+            b.profileId
+          names[b.bindingId] = displayName
+          names[b.damAgentId] = displayName
+          if (!names[b.profileId]) names[b.profileId] = displayName
+          if (b.status === 'active') {
+            const pk = `${b.projectId}::${b.profileId}`
+            profileCountByProject.set(
+              pk,
+              (profileCountByProject.get(pk) ?? 0) + 1,
+            )
+          }
+        }
+
+        for (const b of snapshot.bindings) {
+          if (b.status !== 'active') continue
+          const displayName =
+            profileNameById.get(b.profileId) ??
+            discoveredLabelById.get(b.damAgentId) ??
+            b.profileId
+          const pk = `${b.projectId}::${b.profileId}`
+          const useUniqueId = (profileCountByProject.get(pk) ?? 0) > 1
+          const list = byProject[b.projectId] ?? []
+          list.push({
+            bindingId: b.bindingId,
+            reviewerId: useUniqueId ? b.bindingId : b.profileId,
+            displayName,
+            role: mapRegistryRoleToReviewRole(b.role),
+            isShadow: b.reviewMode === 'shadow',
+          })
+          byProject[b.projectId] = list
+        }
+        for (const list of Object.values(byProject)) {
+          list.sort((a, b) => a.displayName.localeCompare(b.displayName))
+        }
+        setAgentNames(names)
+        setReviewersByProject(byProject)
+      })
+      .catch(() => {
+        // Non-fatal: falls back cleanly to free-text Reviewer ID input.
+      })
+    return () => controller.abort()
+  }, [live, error?.status])
+
+  async function handleSyncCi(candidate: PullRequestCandidate) {
+    if (!live || syncingPrId) return
+    syncController.current?.abort()
+    const controller = new AbortController()
+    syncController.current = controller
+    const { signal } = controller
+    setSyncingPrId(candidate.prId)
+    handleCandidateFeedback(candidate.prId, null)
+    try {
+      const result = await client.syncPrCi(candidate.prId, signal)
+      if (signal.aborted) return
+      setCiSyncByPr((prev) => ({
+        ...prev,
+        [candidate.prId]: {
+          state: result.sync.state,
+          summary: result.sync.summary,
+          checkCount: result.sync.checkCount,
+          recordedAt: result.sync.recordedAt,
+        },
+      }))
+      const feedbackKind: CandidateFeedback['kind'] =
+        result.sync.state === 'passed'
+          ? 'success'
+          : result.sync.state === 'failed'
+            ? 'error'
+            : result.sync.state === 'pending'
+              ? 'info'
+              : 'warn'
+      handleCandidateFeedback(candidate.prId, {
+        kind: feedbackKind,
+        message: `${result.sync.summary} (${result.sync.checkCount} ${
+          result.sync.checkCount === 1 ? 'check' : 'checks'
+        })${result.changed ? ' — PR state updated.' : ''}`,
+      })
+      if (result.changed) {
+        await load(undefined, projectFilter)
+      }
+    } catch (err) {
+      if (signal.aborted) return
+      const apiErr =
+        err instanceof DeliveryApiError ? err : new DeliveryApiError(503)
+      if (apiErr.status === 401) {
+        setError(apiErr)
+      }
+      handleCandidateFeedback(candidate.prId, {
+        kind: 'error',
+        message: apiErr.message,
+      })
+    } finally {
+      if (!signal.aborted) {
+        syncController.current = null
+        setSyncingPrId(null)
+      }
+    }
+  }
 
   async function load(
     operation?: (signal: AbortSignal) => Promise<void>,
@@ -1929,10 +2730,12 @@ function DeliveryWorkspace({
       current.current = null
       mutationController.current?.abort()
       mutationController.current = null
+      syncController.current?.abort()
+      syncController.current = null
     }
   }, [live])
 
-  const anyBusy = busy || actionBusy
+  const anyBusy = busy || actionBusy || syncingPrId !== null
 
   const traces = data ? filterDeliveryTraces(data, projectFilter) : []
   const activeTrace =
@@ -1989,7 +2792,7 @@ function DeliveryWorkspace({
                 </span>
               )}
               <span className="muted">
-                Snapshot <Timestamp at={data.snapshotAt} />
+                Snapshot <Timestamp value={data.snapshotAt} />
               </span>
             </>
           ) : null}
@@ -2040,8 +2843,7 @@ function DeliveryWorkspace({
             <strong>{error.message}</strong>
             {live && (
               <p>
-                No fixture fallback is shown in live mode. Confirm server
-                connection or owner session and retry.
+                Confirm the server is reachable or sign in again, then retry.
               </p>
             )}
           </div>
@@ -2049,50 +2851,18 @@ function DeliveryWorkspace({
       )}
 
       {live && error?.status === 401 && (
-        <form
-          className="delivery-login"
-          autoComplete="off"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (anyBusy) return
-            const input = e.currentTarget.querySelector('input')
-            if (!input) return
-            const secret = input.value
-            input.value = ''
-            if (secret) {
-              void load((signal) => client.session(secret, signal))
-            }
+        <OwnerAuthPrompt
+          onSignedIn={() => {
+            if (!anyBusy) void load()
           }}
-        >
-          <h3>Owner session required</h3>
-          <p className="muted">
-            Enter the Watchhouse owner secret to start a same-origin{' '}
-            <code>HttpOnly</code> session. The secret is never saved in browser
-            storage.
-          </p>
-          <div className="delivery-line">
-            <label htmlFor="delivery-owner-secret">
-              Owner secret
-              <input
-                id="delivery-owner-secret"
-                type="password"
-                autoComplete="off"
-                required
-                disabled={anyBusy}
-                placeholder="Paste owner secret"
-              />
-            </label>
-            <button className="btn primary" disabled={anyBusy}>
-              Start owner session
-            </button>
-          </div>
-        </form>
+        />
       )}
 
       {live && error?.status !== 401 && (
         <NewTraceForm
           client={client}
           projects={data?.projects ?? []}
+          projectLevels={projectLevels}
           defaultProjectId={projectFilter}
           busy={anyBusy}
           runMutation={runMutation}
@@ -2185,18 +2955,31 @@ function DeliveryWorkspace({
               trace={activeTrace}
               candidates={activeCandidates}
               receipts={activeReceipts}
+              repoSlug={projectRepos[activeTrace.projectId]}
+              reviewers={reviewersByProject[activeTrace.projectId] ?? []}
+              agentNames={agentNames}
               live={live}
               client={client}
               busy={anyBusy}
+              syncingPrId={syncingPrId}
+              ciSyncByPr={ciSyncByPr}
               actionError={actionError}
               actionNotice={actionNotice}
               candidateFeedback={candidateFeedback}
               onCandidateFeedback={handleCandidateFeedback}
+              onSyncCi={(cand) => void handleSyncCi(cand)}
+              requestConfirm={setConfirmRequest}
               runMutation={runMutation}
             />
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        request={confirmRequest}
+        busy={anyBusy}
+        onClose={() => setConfirmRequest(null)}
+      />
     </div>
   )
 }
@@ -2231,7 +3014,7 @@ export function Delivery({
       onScenario={(next) => setScenario(next as DeliveryFixtureName)}
       subtitle={
         live
-          ? 'OpenSpec-first trace, independent peer reviews, merge queue gates, and archive receipts synced from /api/v1/delivery.'
+          ? 'Track OpenSpec-first delivery traces, independent peer reviews, merge checks, and archive receipts.'
           : 'Preview all five governed delivery scenarios offline. No live requests or merge actions leave this page.'
       }
     >

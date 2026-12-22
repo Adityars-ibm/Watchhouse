@@ -33,6 +33,12 @@ import type {
   RevealedPosition,
 } from '../../contracts/rooms-v1.ts'
 import { Panel } from '../memory/Panel.tsx'
+import { registryClient } from '../registry/client.ts'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { parseNavState, serializeNavSearch } from '../ui/navigation.ts'
+import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
 import { createRoomsClient, RoomsApiError } from './client.ts'
 import {
   loadRoomFixture,
@@ -57,17 +63,44 @@ import {
   visiblePositions,
 } from './validation.ts'
 
-const utcFormat = new Intl.DateTimeFormat('en-GB', {
-  day: 'numeric',
-  month: 'short',
-  year: 'numeric',
-  hour: '2-digit',
-  minute: '2-digit',
-  timeZone: 'UTC',
-})
+type AgentNameMap = Record<string, string>
 
-function Timestamp({ at }: { at: string }) {
-  return <time dateTime={at}>{utcFormat.format(Date.parse(at))} UTC</time>
+function resolveAgentName(id: string, agentNames: AgentNameMap): string {
+  return agentNames[id] ?? id
+}
+
+function AgentName({
+  id,
+  agentNames,
+}: {
+  id: string
+  agentNames: AgentNameMap
+}) {
+  const display = resolveAgentName(id, agentNames)
+  return (
+    <span title={display !== id ? id : undefined}>{display}</span>
+  )
+}
+
+function roomDisplayTitle(room: DesignRoomView): {
+  heading: string
+  context: string | null
+  showQuestionSeparately: boolean
+} {
+  const isGenericKickoff = room.title.trim() === 'First planning meeting'
+  const question = room.question.trim()
+  if (isGenericKickoff && question) {
+    return {
+      heading: question,
+      context: 'Planning kickoff',
+      showQuestionSeparately: false,
+    }
+  }
+  return {
+    heading: room.title,
+    context: null,
+    showQuestionSeparately: Boolean(question),
+  }
 }
 
 function EvidenceList({ items }: { items: EvidenceLink[] }) {
@@ -79,7 +112,12 @@ function EvidenceList({ items }: { items: EvidenceLink[] }) {
         return (
           <li key={`${item.kind}-${item.label}-${idx}`}>
             <FileText aria-hidden="true" />
-            <span className="rooms-ev-kind">{item.kind}</span>
+            <span
+              className="rooms-ev-kind"
+              style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+            >
+              {item.kind}
+            </span>
             {href ? (
               <a href={href} target="_blank" rel="noopener noreferrer">
                 {item.label}
@@ -95,7 +133,13 @@ function EvidenceList({ items }: { items: EvidenceLink[] }) {
   )
 }
 
-function PositionCard({ position: p }: { position: RevealedPosition }) {
+function PositionCard({
+  position: p,
+  agentNames,
+}: {
+  position: RevealedPosition
+  agentNames: AgentNameMap
+}) {
   return (
     <article
       className={
@@ -106,7 +150,9 @@ function PositionCard({ position: p }: { position: RevealedPosition }) {
     >
       <div className="rooms-line spread">
         <div className="rooms-line">
-          <strong>{p.participantId}</strong>
+          <strong>
+            <AgentName id={p.participantId} agentNames={agentNames} />
+          </strong>
           <span className="rooms-role">{p.role}</span>
           {p.isChallenger && (
             <span className="rooms-badge rooms-badge-challenger">
@@ -132,13 +178,19 @@ function PositionCard({ position: p }: { position: RevealedPosition }) {
         </div>
       )}
       <small>
-        Round {p.round} · <Timestamp at={p.submittedAt} />
+        Round {p.round} · <Timestamp value={p.submittedAt} />
       </small>
     </article>
   )
 }
 
-function DemoFeedbackCard({ item }: { item: DemoFeedbackItem }) {
+function DemoFeedbackCard({
+  item,
+  agentNames,
+}: {
+  item: DemoFeedbackItem
+  agentNames: AgentNameMap
+}) {
   return (
     <article
       className={
@@ -152,7 +204,9 @@ function DemoFeedbackCard({ item }: { item: DemoFeedbackItem }) {
           <span className={`rooms-fb-kind rooms-fb-${item.kind}`}>
             {demoFeedbackLabels[item.kind]}
           </span>
-          <strong>{item.authorId}</strong>
+          <strong>
+            <AgentName id={item.authorId} agentNames={agentNames} />
+          </strong>
           <span className="rooms-role">{item.role}</span>
         </div>
         {item.reopensSpecGate && (
@@ -165,7 +219,7 @@ function DemoFeedbackCard({ item }: { item: DemoFeedbackItem }) {
       <p>{item.summary}</p>
       <EvidenceList items={item.evidence} />
       <small>
-        <Timestamp at={item.createdAt} />
+        <Timestamp value={item.createdAt} />
       </small>
     </article>
   )
@@ -177,22 +231,24 @@ function IssueIntentCard({ intent }: { intent: IssueIntentRecord }) {
       <div className="rooms-line spread">
         <span className="rooms-badge rooms-badge-queued">
           <Layers aria-hidden="true" />
-          queued_for_08 · GitHub issue not yet created
+          Queued for delivery · GitHub issue pending
         </span>
-        <small className="rooms-mono">{intent.intentId}</small>
+        <small className="muted">
+          <Timestamp value={intent.createdAt} />
+        </small>
       </div>
       <h4>{intent.title}</h4>
       <p>{intent.summary}</p>
-      <dl className="rooms-mini-dl">
-        <dt>Decision key</dt>
-        <dd className="rooms-mono">{intent.decisionId}</dd>
-        <dt>Room</dt>
-        <dd className="rooms-mono">{intent.roomId}</dd>
-        <dt>Created</dt>
-        <dd>
-          <Timestamp at={intent.createdAt} />
-        </dd>
-      </dl>
+      <TechDetails label="Technical details">
+        <dl className="rooms-mini-dl">
+          <dt>Intent ID</dt>
+          <dd className="rooms-mono">{intent.intentId}</dd>
+          <dt>Decision key</dt>
+          <dd className="rooms-mono">{intent.decisionId}</dd>
+          <dt>Room ID</dt>
+          <dd className="rooms-mono">{intent.roomId}</dd>
+        </dl>
+      </TechDetails>
     </article>
   )
 }
@@ -200,9 +256,11 @@ function IssueIntentCard({ intent }: { intent: IssueIntentRecord }) {
 function DecisionCard({
   decision: d,
   intents,
+  agentNames,
 }: {
   decision: MeetingDecision
   intents: IssueIntentRecord[]
+  agentNames: AgentNameMap
 }) {
   const uniqueIntents = deduplicatedIntents(intents)
   return (
@@ -214,10 +272,14 @@ function DecisionCard({
         <h3>
           <Scale aria-hidden="true" />
           Decision record
+          <HelpTip
+            label="Decision record help"
+            content="Meeting decisions capture team alignment and dissent only. They never count as a pull request approval vote."
+          />
         </h3>
         <span className="rooms-badge rooms-badge-zero-pr">
           <ShieldCheck aria-hidden="true" />
-          Meeting decision · Zero PR vote authority
+          Meeting decision · No PR vote authority
         </span>
       </div>
       <div className="rooms-line rooms-decision-meta">
@@ -225,9 +287,12 @@ function DecisionCard({
           {stanceLabels[d.outcome]}
         </span>
         <span>
-          Decided by <b>{d.decidedBy}</b> · <Timestamp at={d.decidedAt} />
+          Decided by{' '}
+          <b>
+            <AgentName id={d.decidedBy} agentNames={agentNames} />
+          </b>{' '}
+          · <Timestamp value={d.decidedAt} />
         </span>
-        <span className="rooms-mono muted">{d.decisionId}</span>
       </div>
       <p className="rooms-rationale">{d.rationale}</p>
       {d.dissent.length > 0 && (
@@ -251,7 +316,9 @@ function DecisionCard({
           <ul>
             {d.actionItems.map((item, idx) => (
               <li key={idx}>
-                <span className="rooms-role">{item.owner}</span>
+                <span className="rooms-role">
+                  <AgentName id={item.owner} agentNames={agentNames} />
+                </span>
                 <span>{item.summary}</span>
                 <small>{item.dueCondition}</small>
               </li>
@@ -262,14 +329,25 @@ function DecisionCard({
       <div className="rooms-pr-note">
         <LockKeyhole aria-hidden="true" />
         <span>
-          <code>prVoteAuthority: false</code> — meeting decisions can never
-          count as a PR approval vote.
+          Meeting decisions never count as a PR approval vote.
         </span>
       </div>
+      <TechDetails label="Technical details">
+        <dl className="rooms-mini-dl">
+          <dt>Decision ID</dt>
+          <dd className="rooms-mono">{d.decisionId}</dd>
+        </dl>
+      </TechDetails>
       {uniqueIntents.length > 0 && (
         <div className="rooms-intents-group">
           <div className="rooms-line spread">
-            <h4>Queued parent issue intents</h4>
+            <h4>
+              Queued follow-up issue intents{' '}
+              <HelpTip
+                label="Issue intents help"
+                content="Accepted planning decisions queue a single deduplicated follow-up issue intent for Delivery so repeated deliveries never create duplicates."
+              />
+            </h4>
             <span className="rooms-badge rooms-badge-good">
               {uniqueIntents.length}{' '}
               {uniqueIntents.length === 1
@@ -286,7 +364,13 @@ function DecisionCard({
   )
 }
 
-function RoomDetail({ room }: { room: DesignRoomView }) {
+function RoomDetail({
+  room,
+  agentNames,
+}: {
+  room: DesignRoomView
+  agentNames: AgentNameMap
+}) {
   const blind = isBlindRound(room)
   const deadlocked = isDeadlocked(room)
   const pausedForSpec = hasScopeChangePause(room)
@@ -295,6 +379,11 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
   const { round1, round2 } = positionsByRound(room)
   const totalRevealed = visiblePositions(room).length
   const showDemoSection = room.kind === 'demo' || room.demoFeedback.length > 0
+  const titleInfo = roomDisplayTitle(room)
+  const inboxHref = `${window.location.pathname}${serializeNavSearch(
+    { tab: 'inbox', projectId: room.projectId },
+    window.location.search,
+  )}`
 
   return (
     <article className="rooms-detail" aria-labelledby={`room-title-${room.id}`}>
@@ -304,6 +393,9 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
             <span className={`rooms-kind rooms-kind-${room.kind}`}>
               {roomKindLabels[room.kind]}
             </span>
+            {titleInfo.context && (
+              <span className="rooms-chip">{titleInfo.context}</span>
+            )}
             <span className="rooms-chip">{room.projectName}</span>
             <span className="rooms-mono muted">{room.workRef}</span>
           </div>
@@ -311,16 +403,22 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
             {phaseLabels[room.phase]}
           </span>
         </div>
-        <h2 id={`room-title-${room.id}`}>{room.title}</h2>
-        <p className="rooms-question">{room.question}</p>
+        <h2 id={`room-title-${room.id}`}>{titleInfo.heading}</h2>
+        {titleInfo.showQuestionSeparately && (
+          <p className="rooms-question">{room.question}</p>
+        )}
         <dl className="rooms-meta-grid">
           <div>
             <dt>Presenter</dt>
-            <dd>{room.presenterId}</dd>
+            <dd>
+              <AgentName id={room.presenterId} agentNames={agentNames} />
+            </dd>
           </div>
           <div>
             <dt>Challenger</dt>
-            <dd>{room.challengerId}</dd>
+            <dd>
+              <AgentName id={room.challengerId} agentNames={agentNames} />
+            </dd>
           </div>
           <div>
             <dt>Required roles</dt>
@@ -333,7 +431,7 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
           <div>
             <dt>Deadline</dt>
             <dd>
-              <Timestamp at={room.deadlineAt} />
+              <Timestamp value={room.deadlineAt} />
             </dd>
           </div>
           <div className="rooms-meta-wide">
@@ -353,7 +451,13 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
         <div className="rooms-banner rooms-banner-blind" role="status">
           <EyeOff aria-hidden="true" />
           <div>
-            <strong>Blind round active — responses hidden until reveal</strong>
+            <div className="rooms-line">
+              <strong>Blind round active — responses hidden until reveal</strong>
+              <HelpTip
+                label="Blind Round 1 help"
+                content="Positions stay hidden until all required roles submit (or the owner forces reveal after the deadline) so participants form independent judgments without anchoring on peer opinions."
+              />
+            </div>
             <p>
               Only submission status is visible until all required roles respond
               or the owner forces reveal after the deadline (missing roles are
@@ -367,23 +471,35 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
         <div className="rooms-banner rooms-banner-deadlock" role="alert">
           <AlertOctagon aria-hidden="true" />
           <div>
-            <strong>
-              Deadlocked after Round 2 — Escalated to owner · Transition blocked
-            </strong>
+            <div className="rooms-line">
+              <strong>
+                Deadlocked after Round 2 — Escalated to owner · Transition blocked
+              </strong>
+              <HelpTip
+                label="Deadlock escalation help"
+                content="If a disagreement or veto stays unresolved after two rounds, Watchhouse escalates the decision to Needs You and blocks the workflow transition until the owner resolves it."
+              />
+            </div>
             <p>
               Unresolved disagreement or veto prevented an eligible decision.
               The affected workflow transition remains blocked until the owner
-              resolves the escalated inbox request.
+              resolves the escalated request in Needs You.
             </p>
             {room.escalatedInboxRequestId && (
-              <div className="rooms-escalation-ref">
-                <Inbox aria-hidden="true" />
-                <span>
-                  Needs You escalation:{' '}
-                  <code className="rooms-mono">
-                    {room.escalatedInboxRequestId}
-                  </code>
-                </span>
+              <div className="rooms-line" style={{ marginTop: 8 }}>
+                <a
+                  href={inboxHref}
+                  className="btn primary"
+                  style={{ minHeight: 32, padding: '5px 12px', fontSize: 12.5 }}
+                  onClick={(e) => {
+                    e.preventDefault()
+                    window.history.pushState(null, '', inboxHref)
+                    window.dispatchEvent(new PopStateEvent('popstate'))
+                  }}
+                >
+                  <Inbox aria-hidden="true" />
+                  Open in Needs You
+                </a>
               </div>
             )}
           </div>
@@ -394,21 +510,31 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
         <div className="rooms-banner rooms-banner-scope" role="alert">
           <PauseCircle aria-hidden="true" />
           <div>
-            <strong>
-              Implementation paused · Spec amendment &amp; re-demo required
-            </strong>
+            <div className="rooms-line">
+              <strong>
+                Implementation paused · Spec update &amp; re-demo required
+              </strong>
+              <HelpTip
+                label="Scope change pause help"
+                content="When demo feedback changes scope, dependent implementation pauses and the spec gate reopens so the updated plan is agreed before coding continues. Prior discussion history stays preserved."
+              />
+            </div>
             <p>
               A demo scope change reopened the spec gate. Dependent
               implementation is paused while all prior positions and demo
               feedback remain preserved.
             </p>
             <div className="rooms-line rooms-flags">
-              <span className="rooms-badge rooms-badge-scope">
-                specAmendmentRequested: {String(room.specAmendmentRequested)}
-              </span>
-              <span className="rooms-badge rooms-badge-scope">
-                requiresReDemo: {String(room.requiresReDemo)}
-              </span>
+              {room.specAmendmentRequested && (
+                <span className="rooms-badge rooms-badge-scope">
+                  Spec update requested
+                </span>
+              )}
+              {room.requiresReDemo && (
+                <span className="rooms-badge rooms-badge-scope">
+                  Re-demo required
+                </span>
+              )}
               <span className="rooms-badge rooms-badge-good">
                 <History aria-hidden="true" />
                 History preserved
@@ -439,7 +565,9 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
               className={s.submitted ? 'submitted' : 'waiting'}
             >
               <div className="rooms-line">
-                <strong>{s.participantId}</strong>
+                <strong>
+                  <AgentName id={s.participantId} agentNames={agentNames} />
+                </strong>
                 <span className="rooms-role">{s.role}</span>
                 {s.isChallenger && (
                   <span className="rooms-badge rooms-badge-challenger">
@@ -454,7 +582,7 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
                     Submitted
                     {s.submittedAt && (
                       <small>
-                        <Timestamp at={s.submittedAt} />
+                        <Timestamp value={s.submittedAt} />
                       </small>
                     )}
                   </span>
@@ -499,7 +627,11 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
               <div className="rooms-round-group">
                 <h4>Round 1 · Independent positions ({round1.length})</h4>
                 {round1.map((pos) => (
-                  <PositionCard key={pos.id} position={pos} />
+                  <PositionCard
+                    key={pos.id}
+                    position={pos}
+                    agentNames={agentNames}
+                  />
                 ))}
               </div>
             )}
@@ -507,7 +639,11 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
               <div className="rooms-round-group">
                 <h4>Round 2 · Rebuttal ({round2.length})</h4>
                 {round2.map((pos) => (
-                  <PositionCard key={pos.id} position={pos} />
+                  <PositionCard
+                    key={pos.id}
+                    position={pos}
+                    agentNames={agentNames}
+                  />
                 ))}
               </div>
             )}
@@ -532,7 +668,11 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
           ) : (
             <div className="rooms-feedback-list">
               {room.demoFeedback.map((item) => (
-                <DemoFeedbackCard key={item.id} item={item} />
+                <DemoFeedbackCard
+                  key={item.id}
+                  item={item}
+                  agentNames={agentNames}
+                />
               ))}
             </div>
           )}
@@ -540,8 +680,29 @@ function RoomDetail({ room }: { room: DesignRoomView }) {
       )}
 
       {room.decision && (
-        <DecisionCard decision={room.decision} intents={room.issueIntents} />
+        <DecisionCard
+          decision={room.decision}
+          intents={room.issueIntents}
+          agentNames={agentNames}
+        />
       )}
+
+      <TechDetails label="Technical details">
+        <dl className="rooms-mini-dl">
+          <dt>Room ID</dt>
+          <dd className="rooms-mono">{room.id}</dd>
+          {room.escalatedInboxRequestId && (
+            <>
+              <dt>Escalation request ID</dt>
+              <dd className="rooms-mono">{room.escalatedInboxRequestId}</dd>
+            </>
+          )}
+          <dt>Presenter ID</dt>
+          <dd className="rooms-mono">{room.presenterId}</dd>
+          <dt>Challenger ID</dt>
+          <dd className="rooms-mono">{room.challengerId}</dd>
+        </dl>
+      </TechDetails>
     </article>
   )
 }
@@ -561,10 +722,56 @@ function RoomsWorkspace({
   )
   const [error, setError] = useState<RoomsApiError | null>(null)
   const [busy, setBusy] = useState(false)
-  const [projectFilter, setProjectFilter] = useState('')
+  const [projectFilter, setProjectFilter] = useState(() =>
+    live ? parseNavState(window.location.search).projectId : '',
+  )
   const [kindFilter, setKindFilter] = useState<MeetingRoomKind | 'all'>('all')
   const [selectedId, setSelectedId] = useState(initialRoom ?? '')
+  const [agentNames, setAgentNames] = useState<AgentNameMap>({})
   const current = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    if (!live) return
+    const handlePop = () => {
+      setProjectFilter(parseNavState(window.location.search).projectId)
+    }
+    window.addEventListener('popstate', handlePop)
+    return () => window.removeEventListener('popstate', handlePop)
+  }, [live])
+
+  // Non-fatal lookup to resolve bindingId / damAgentId UUIDs to human names.
+  useEffect(() => {
+    if (!live || error?.status === 401) return
+    const controller = new AbortController()
+    registryClient(controller.signal)
+      .load()
+      .then((snapshot) => {
+        if (controller.signal.aborted) return
+        const profileNameById = new Map<string, string>()
+        for (const p of snapshot.profiles) {
+          profileNameById.set(p.id, p.name)
+        }
+        const discoveredLabelById = new Map<string, string>()
+        for (const d of snapshot.discoveredAgents) {
+          discoveredLabelById.set(d.damAgentId, d.displayLabel)
+        }
+        const names: AgentNameMap = {}
+        for (const b of snapshot.bindings) {
+          const displayName =
+            profileNameById.get(b.profileId) ??
+            discoveredLabelById.get(b.damAgentId) ??
+            b.profileId
+          names[b.bindingId] = displayName
+          names[b.damAgentId] = displayName
+          if (!names[b.profileId]) names[b.profileId] = displayName
+        }
+        setAgentNames(names)
+      })
+      .catch(() => {
+        // Non-fatal: falls back to raw IDs if Registry is unreachable.
+      })
+    return () => controller.abort()
+  }, [live, error?.status])
 
   async function load(
     operation?: (signal: AbortSignal) => Promise<void>,
@@ -656,7 +863,7 @@ function RoomsWorkspace({
                 queued
               </span>
               <span className="muted">
-                Snapshot <Timestamp at={data.snapshotAt} />
+                Snapshot <Timestamp value={data.snapshotAt} />
               </span>
             </>
           ) : null}
@@ -736,8 +943,7 @@ function RoomsWorkspace({
             <strong>{error.message}</strong>
             {live && (
               <p>
-                No fixture fallback is shown in live mode. Confirm server
-                connection or owner session and retry.
+                Confirm the server is reachable or sign in again, then retry.
               </p>
             )}
           </div>
@@ -745,44 +951,11 @@ function RoomsWorkspace({
       )}
 
       {live && error?.status === 401 && (
-        <form
-          className="rooms-login"
-          autoComplete="off"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (busy) return
-            const input = e.currentTarget.querySelector('input')
-            if (!input) return
-            const secret = input.value
-            input.value = ''
-            if (secret) {
-              void load((signal) => client.session(secret, signal))
-            }
+        <OwnerAuthPrompt
+          onSignedIn={() => {
+            if (!busy) void load()
           }}
-        >
-          <h3>Owner session required</h3>
-          <p className="muted">
-            Enter the Watchhouse owner secret to start a same-origin{' '}
-            <code>HttpOnly</code> session. The secret is never saved in browser
-            storage.
-          </p>
-          <div className="rooms-line">
-            <label htmlFor="rooms-owner-secret">
-              Owner secret
-              <input
-                id="rooms-owner-secret"
-                type="password"
-                autoComplete="off"
-                required
-                disabled={busy}
-                placeholder="Paste owner secret"
-              />
-            </label>
-            <button className="btn primary" disabled={busy}>
-              Start owner session
-            </button>
-          </div>
-        </form>
+        />
       )}
 
       {data && filtered.length === 0 && (
@@ -812,7 +985,7 @@ function RoomsWorkspace({
                       {phaseLabels[room.phase]}
                     </span>
                   </div>
-                  <strong>{room.title}</strong>
+                  <strong>{roomDisplayTitle(room).heading}</strong>
                   <div className="rooms-line muted rooms-agenda-meta">
                     <span>{room.projectName}</span>
                     <span>·</span>
@@ -842,7 +1015,7 @@ function RoomsWorkspace({
           </aside>
           {activeRoom && (
             <div className="rooms-stack">
-              <RoomDetail room={activeRoom} />
+              <RoomDetail room={activeRoom} agentNames={agentNames} />
               {live &&
                 activeRoom.kind === 'planning' &&
                 activeRoom.decision?.outcome === 'accept' && (
@@ -986,17 +1159,21 @@ function RoomsWorkspace({
           <div className="rooms-line spread">
             <h3>
               <Layers aria-hidden="true" />
-              Issue intents queued for Package 08
+              Follow-up issue intents queued for delivery
+              <HelpTip
+                label="Queued issue intents help"
+                content="Accepted planning meetings queue one deduplicated follow-up issue intent per decision so GitHub issues can be created without duplicates."
+              />
             </h3>
             <span className="rooms-badge rooms-badge-queued">
               {uniqueSnapshotIntents.length}{' '}
               {uniqueSnapshotIntents.length === 1 ? 'intent' : 'intents'} ·
-              GitHub writes deferred
+              GitHub issue pending
             </span>
           </div>
           <p className="muted">
-            Deduplicated by <code>decisionId</code>. Repeated acceptance
-            deliveries never create duplicate issue intents.
+            Deduplicated per decision. Repeated acceptance deliveries never
+            create duplicate issue intents.
           </p>
         </section>
       )}
@@ -1035,7 +1212,7 @@ export function Rooms({
       onScenario={(next) => setScenario(next as RoomFixtureName)}
       subtitle={
         live
-          ? 'Blind round-1 positions, owner escalations, and demo scope gates synced from /api/v1/rooms.'
+          ? 'Review blind round-1 discussions, owner escalations, and demo scope gates.'
           : 'Preview all four meeting room protocols offline. No live requests or GitHub writes leave this page.'
       }
     >
