@@ -366,9 +366,14 @@ export function createManager(o: Options) {
           g.steps.push(...plan.steps)
           g.rationale = plan.rationale
           t.output = plan.rationale
-        } catch {
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : ''
+          const safe = detail ? sanitizeSummary(detail, 240) : ''
           g.status = 'paused'
-          g.reason = 'Invalid manager plan. Review the team and goal.'
+          g.reason =
+            safe && !safe.includes('[redacted]')
+              ? 'Invalid manager plan: ' + safe
+              : 'Invalid manager plan. Review the team and goal.'
           return
         }
       } else t.output = output
@@ -889,6 +894,7 @@ export function createManager(o: Options) {
                 g.pending = undefined
                 g.request = undefined
                 g.status = 'active'
+                g.reason = 'Retrying ' + t.id
               } else if (action === 'pause') g.status = 'paused'
               else if (action === 'resume') {
                 check(

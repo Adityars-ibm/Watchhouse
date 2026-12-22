@@ -637,6 +637,9 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           : undefined) ??
         (projectWorkspaces && Object.prototype.hasOwnProperty.call(projectWorkspaces, input.projectId)
           ? projectWorkspaces[input.projectId]
+          : undefined) ??
+        (projectWorkspaces && Object.prototype.hasOwnProperty.call(projectWorkspaces, '*')
+          ? projectWorkspaces['*']
           : undefined)
 
       let agentWorkspace: string
