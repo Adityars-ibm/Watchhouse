@@ -29,6 +29,10 @@ import type {
 import { Dialog } from '../office/presentation.tsx'
 import { Panel } from '../memory/Panel.tsx'
 import { ApiError, apiJson } from '../memory/shared.ts'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
 import {
   canReply,
   canVerify,
@@ -53,16 +57,56 @@ const statusLabels = {
   resolved: 'Resolved',
   proceeded_reversible: 'Reversible fallback applied',
 }
-const format = new Intl.DateTimeFormat('en-GB', {
-  day: 'numeric',
-  month: 'short',
-  year: 'numeric',
-  hour: '2-digit',
-  minute: '2-digit',
-  timeZone: 'UTC',
-})
-function Timestamp({ at }: { at: string }) {
-  return <time dateTime={at}>{format.format(Date.parse(at))} UTC</time>
+const riskCategoryHelp: Record<OwnerInboxRequest['riskCategory'], string> = {
+  credential:
+    'Requires updating a credential or access token in the provider portal. Secrets are never collected in Watchhouse.',
+  production:
+    'Changes affecting a live production release or environment. Never auto-approved on timeout.',
+  spending:
+    'Requests extra budget or token capacity above the project cap. Never auto-approved on timeout.',
+  security:
+    'Touches permissions, isolation, or security boundaries. Requires explicit owner review.',
+  irreversible:
+    'Cannot be cleanly undone once executed. Remains parked until explicitly authorized.',
+  reversible_assumption:
+    'Low-risk choice that can safely use a pre-authorized default if an owner and revisit date are recorded.',
+}
+
+function isApprovalOption(option: DecisionOption): boolean {
+  if (option.requiresOwnerAuth) return true
+  return /\b(approve|authorize|confirm|accept)\b/i.test(option.label)
+}
+
+function extractSpendEstimates(request: OwnerInboxRequest): string[] {
+  if (request.riskCategory !== 'spending') return []
+  const text = [
+    request.title,
+    request.whatIsBlocked,
+    request.exactDecision,
+    ...request.options.map((o) => o.consequence),
+  ].join(' · ')
+  const matches = [
+    ...(text.match(/[+-]?\$[\d,]+(?:\.\d{1,2})?/g) ?? []),
+    ...(text.match(/\b\d[\d,]*(?:\.\d+)?\s*[kKmM]?\s*token(?:\s+cap)?s?\b/gi) ??
+      []),
+  ]
+  return [...new Set(matches.map((m) => m.trim()))]
+}
+
+function decisionButtonLabel(
+  decision: Decision,
+  live: boolean,
+  note: string,
+): string {
+  if (!decision.option) {
+    return live ? 'Run verification' : 'Preview verification'
+  }
+  const hasNote = note.trim().length > 0
+  if (isApprovalOption(decision.option)) {
+    if (live) return hasNote ? 'Approve & send note' : 'Approve'
+    return hasNote ? 'Preview approve & note' : 'Preview approve'
+  }
+  return live ? 'Send decision' : 'Preview decision'
 }
 
 type Decision = { request: OwnerInboxRequest; option?: DecisionOption }
@@ -123,6 +167,7 @@ function Queue({
   const [authRequired, setAuthRequired] = useState(false)
   const [error, setError] = useState('')
   const [decision, setDecision] = useState<Decision | null>(null)
+  const [note, setNote] = useState('')
   const current = useRef<AbortController | null>(null)
   const retryKeys = useRef(new Map<string, string>())
   const [focus, setFocus] = useState('')
@@ -133,7 +178,17 @@ function Queue({
     }
   }, [focus])
 
-  async function update(intent?: Decision) {
+  function openDecision(next: Decision) {
+    setNote('')
+    setDecision(next)
+  }
+
+  function closeDecision() {
+    setDecision(null)
+    setNote('')
+  }
+
+  async function update(intent?: Decision, rationale = '') {
     if (current.current) return
     const controller = new AbortController()
     current.current = controller
@@ -142,6 +197,7 @@ function Queue({
     setError('')
     setAuthRequired(false)
     setDecision(null)
+    setNote('')
     try {
       if (intent) {
         const { request, option } = intent
@@ -152,7 +208,11 @@ function Queue({
           const idempotencyKey =
             retryKeys.current.get(key) ?? crypto.randomUUID()
           retryKeys.current.set(key, idempotencyKey)
-          body = { optionId: option.id, note: '', idempotencyKey }
+          body = {
+            optionId: option.id,
+            note: rationale.trim(),
+            idempotencyKey,
+          }
         }
         if (!live) {
           if (!data) throw new Error()
@@ -218,7 +278,7 @@ function Queue({
             'Updating inbox…'
           ) : data ? (
             <>
-              <InboxIcon /> Snapshot <Timestamp at={data.snapshotAt} />
+              <InboxIcon /> Snapshot <Timestamp value={data.snapshotAt} />
             </>
           ) : null}
         </span>
@@ -227,64 +287,20 @@ function Queue({
           {live ? 'Refresh' : 'Reset preview'}
         </button>
       </div>
-      {error && (
+      {error && !authRequired && (
         <div role="alert" className="notice">
           {error}
         </div>
       )}
       {live && authRequired && (
-        <form
-          className="rc-login rc-panel"
-          autoComplete="off"
-          onSubmit={async (e) => {
-            e.preventDefault()
-            if (busy) return
-            const input = e.currentTarget.querySelector('input')
-            if (!input) return
-            const secret = input.value
-            input.value = ''
-            if (!secret) return
-            setBusy(true)
-            setError('')
-            try {
-              const res = await fetch('/api/v1/auth/session', {
-                method: 'POST',
-                cache: 'no-store',
-                credentials: 'same-origin',
-                redirect: 'error',
-                headers: { Authorization: 'Bearer ' + secret },
-              })
-              if (res.status === 200 || res.status === 204) {
-                setAuthRequired(false)
-                setBusy(false)
-                void update()
-                return
-              }
-              setError(
-                res.status === 401 || res.status === 403
-                  ? 'Invalid owner secret or request rejected. Try again.'
-                  : 'Unable to start owner session.',
-              )
-            } catch {
-              setError('Unable to reach Watchhouse backend.')
-            } finally {
-              setBusy(false)
-            }
+        <OwnerAuthPrompt
+          title="Sign in to view Needs You"
+          description="Enter your local owner secret to review pending approvals and verify blocked dependencies."
+          onSignedIn={() => {
+            setAuthRequired(false)
+            void update()
           }}
-        >
-          <label>
-            Owner secret
-            <input
-              type="password"
-              autoComplete="off"
-              required
-              disabled={busy}
-            />
-          </label>
-          <button className="btn primary" disabled={busy}>
-            Start owner session
-          </button>
-        </form>
+        />
       )}
       {data && (
         <>
@@ -305,7 +321,7 @@ function Queue({
                   <RequestCard
                     key={request.id}
                     request={request}
-                    choose={setDecision}
+                    choose={openDecision}
                     busy={busy}
                     receipts={data.receipts.filter(
                       (rec) => rec.requestId === request.id,
@@ -320,23 +336,43 @@ function Queue({
       {decision && (
         <Dialog
           title={decision.option ? 'Review decision' : 'Verify dependency'}
-          close={() => setDecision(null)}
+          close={closeDecision}
         >
           <div>
-            <small>
-              {decision.request.projectName} · {decision.request.id}
-            </small>
-            <h3>{decision.request.title}</h3>
+            <small>{decision.request.projectName}</small>
+            <h3
+              title={decision.request.title}
+              style={{
+                overflowWrap: 'break-word',
+                wordBreak: 'normal',
+                whiteSpace: 'normal',
+              }}
+            >
+              {decision.request.title}
+            </h3>
           </div>
           {decision.option ? (
-            <div>
-              <strong>{decision.option.label}</strong>
-              <p>{decision.option.consequence}</p>
-              {decision.option.requiresOwnerAuth && (
-                <strong className="inbox-gold">
-                  Requires explicit owner authorization
-                </strong>
-              )}
+            <div style={{ display: 'grid', gap: 10 }}>
+              <div>
+                <strong>{decision.option.label}</strong>
+                <p>{decision.option.consequence}</p>
+                {decision.option.requiresOwnerAuth && (
+                  <strong className="inbox-gold">
+                    Requires explicit owner authorization
+                  </strong>
+                )}
+              </div>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <span>Owner rationale (optional)</span>
+                <textarea
+                  rows={3}
+                  maxLength={1000}
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  placeholder="Add context or conditions for this decision…"
+                  disabled={busy}
+                />
+              </label>
             </div>
           ) : (
             <p>{decision.request.verification.description}</p>
@@ -347,20 +383,14 @@ function Queue({
               : 'Fixture preview only. No live changes or external checks.'}
           </div>
           <div className="row spread">
-            <button className="btn" onClick={() => setDecision(null)}>
+            <button className="btn" onClick={closeDecision}>
               Cancel
             </button>
             <button
               className="btn primary"
-              onClick={() => void update(decision)}
+              onClick={() => void update(decision, note)}
             >
-              {decision.option
-                ? live
-                  ? 'Send reply'
-                  : 'Preview reply'
-                : live
-                  ? 'Run verification'
-                  : 'Preview verification'}
+              {decisionButtonLabel(decision, live, note)}
               <ArrowUpRight />
             </button>
           </div>
@@ -374,7 +404,14 @@ function Digest({ digest: d }: { digest: OwnerInboxSnapshot['digest'] }) {
   return (
     <div className="inbox-digest" aria-live="polite">
       <div>
-        <h2>Needs You</h2>
+        <h2>
+          Needs You{' '}
+          <HelpTip
+            label="About Needs You"
+            align="left"
+            content="Decisions that cannot proceed without explicit owner input. Ordinary blocked items are resolved by agents without bothering you."
+          />
+        </h2>
         <div className="inbox-stats">
           <span>
             <b className="inbox-gold">{d.waitingOwnerCount}</b>Waiting
@@ -412,11 +449,19 @@ function RequestCard({
   const closed = r.status === 'resolved' || r.status === 'proceeded_reversible'
   const failure = r.status === 'verification_failed'
   const parked = r.status === 'expired_parked'
+  const spendEstimates = extractSpendEstimates(r)
   return (
     <article className="inbox-card" aria-labelledby={'inbox-' + r.id}>
       <div className="inbox-meta">
         <strong className={'inbox-priority ' + r.priority}>{r.priority}</strong>
-        <span>{r.riskCategory.replaceAll('_', ' ')}</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          {r.riskCategory.replaceAll('_', ' ')}
+          <HelpTip
+            label={`About ${r.riskCategory.replaceAll('_', ' ')} risk`}
+            align="left"
+            content={riskCategoryHelp[r.riskCategory]}
+          />
+        </span>
         <span>
           <Timer />
           {r.effortEstimate}
@@ -433,12 +478,41 @@ function RequestCard({
           {statusLabels[r.status]}
         </b>
       </div>
-      <h3 tabIndex={-1} id={'inbox-' + r.id}>
+      <h3
+        tabIndex={-1}
+        id={'inbox-' + r.id}
+        title={r.title}
+        style={{
+          overflowWrap: 'break-word',
+          wordBreak: 'normal',
+          whiteSpace: 'normal',
+        }}
+      >
         {r.title}
       </h3>
+      {spendEstimates.length > 0 && (
+        <div
+          className="inbox-meta"
+          aria-label="Estimated spend or token impact"
+          style={{
+            background: '#ffbf5c14',
+            border: '1px solid #ffbf5c44',
+            borderRadius: 8,
+            padding: '7px 10px',
+            color: '#ffd996',
+          }}
+        >
+          <strong>Estimate:</strong>
+          <span>{spendEstimates.join(' · ')}</span>
+        </div>
+      )}
       <div className="inbox-meta">
         <Clock3 />
-        Deadline <Timestamp at={r.deadlineAt} />
+        Deadline <Timestamp value={r.deadlineAt} />
+        <HelpTip
+          label="About expiry and reversible fallback"
+          content="Missing a deadline never grants consent on high-risk actions—requests remain parked and escalated. Only low-risk reversible assumptions may use a pre-authorized fallback with an owner and revisit date."
+        />
       </div>
       {(failure || parked) && (
         <div className="inbox-warning">
@@ -455,7 +529,7 @@ function RequestCard({
           {r.fallbackOwner && <div>Owner · {r.fallbackOwner}</div>}
           {r.revisitAt && (
             <div>
-              Revisit <Timestamp at={r.revisitAt} />
+              Revisit <Timestamp value={r.revisitAt} />
             </div>
           )}
         </div>
@@ -518,13 +592,17 @@ function RequestCard({
                 ? 'Failed'
                 : r.status === 'verification_pending'
                   ? 'Pending'
-                  : 'Unchecked'}
+                  : 'Unchecked'}{' '}
+            <HelpTip
+              label="About verification before resume"
+              content="Replying records your decision, but blocked work resumes only after an independent check confirms the dependency is satisfied."
+            />
           </strong>
           <p>{check.description}</p>
           {check.failureReason && (
             <p className="inbox-danger">{check.failureReason}</p>
           )}
-          {check.lastCheckedAt && <Timestamp at={check.lastCheckedAt} />}
+          {check.lastCheckedAt && <Timestamp value={check.lastCheckedAt} />}
         </div>
         {canVerify(r) && (
           <button
@@ -539,7 +617,8 @@ function RequestCard({
       {receipts.map((rec) => (
         <div className="inbox-receipt" key={rec.receiptId}>
           <strong>
-            <ReceiptText /> Receipt · {rec.receiptId}
+            <ReceiptText /> Decision receipt ·{' '}
+            <Timestamp value={rec.recordedAt} />
           </strong>
           <p>
             {rec.actor} · {r.options.find((o) => o.id === rec.optionId)?.label}
@@ -547,17 +626,34 @@ function RequestCard({
           <p>{rec.summary}</p>
           {rec.resumeCommandId ? (
             <strong className="inbox-good">
-              <CheckCircle2 /> Resume · {rec.resumeCommandId}
+              <CheckCircle2 /> Work resumed once
             </strong>
           ) : (
             <small>No resume dispatched</small>
           )}
         </div>
       ))}
-      <small>
-        {r.id}
-        {r.linkedRunIds.length ? ' · ' + r.linkedRunIds.join(', ') : ''}
-      </small>
+      <TechDetails label="Technical details">
+        <div>
+          Request ID: <code>{r.id}</code>
+        </div>
+        {r.linkedRunIds.length > 0 && (
+          <div>
+            Linked runs: <code>{r.linkedRunIds.join(', ')}</code>
+          </div>
+        )}
+        {receipts.map((rec) => (
+          <div key={rec.receiptId}>
+            Receipt: <code>{rec.receiptId}</code>
+            {rec.resumeCommandId && (
+              <>
+                {' '}
+                · Resume command: <code>{rec.resumeCommandId}</code>
+              </>
+            )}
+          </div>
+        ))}
+      </TechDetails>
     </article>
   )
 }
