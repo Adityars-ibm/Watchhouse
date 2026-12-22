@@ -137,6 +137,8 @@
 
 .delivery-check {
   display: inline-flex;
+  flex-direction: row;
+  flex: 0 0 auto;
   align-items: center;
   gap: 7px;
   font-size: 12.5px;

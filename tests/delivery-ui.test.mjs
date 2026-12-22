@@ -212,3 +212,62 @@ test('delivery client hits documented mutation routes', async () => {
   assert.equal(calls[5].url, '/api/v1/delivery/traces/chg%2F1/archive')
   assert.equal(calls[6].url, '/api/v1/delivery/traces/chg-1/rollback')
 })
+
+test('recordVerdict forwards server-valid payload and surfaces HTTP 422 detail', async () => {
+  const { validateSubmitVerdictRequest } = await import(
+    '../server/delivery/validation.ts'
+  )
+  let capturedBody = null
+  const okClient = createDeliveryClient(async (_url, init) => {
+    capturedBody = JSON.parse(init.body)
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  })
+  await okClient.recordVerdict(
+    'pr-2',
+    {
+      reviewerId: 'bob-reviewer',
+      role: 'qa',
+      verdict: 'approve',
+      isIndependent: true,
+      isShadow: false,
+      isContributorOrAlias: false,
+      headSha: 'abc1234',
+      baseSha: 'def5678',
+      specDigest: 'sha256:spec-v1',
+      policyVersion: 'v1',
+      scopeChecked: 'Verified spec acceptance criteria and diff',
+      omissions: ['load test deferred'],
+      idempotencyKey: 'idem-verdict-1',
+    },
+    new AbortController().signal,
+  )
+  const validated = validateSubmitVerdictRequest(capturedBody)
+  assert.equal(validated.reviewerId, 'bob-reviewer')
+  assert.equal(validated.role, 'qa')
+  assert.equal(validated.verdict, 'approve')
+  assert.equal(validated.isIndependent, true)
+  assert.equal(validated.isShadow, false)
+  assert.equal(validated.isContributorOrAlias, false)
+  assert.deepEqual(validated.omissions, ['load test deferred'])
+  assert.equal(validated.idempotencyKey, 'idem-verdict-1')
+
+  const rejectedClient = createDeliveryClient(
+    async () =>
+      new Response(
+        JSON.stringify({ message: 'dam/peer-review requires 2 eligible approvals.' }),
+        { status: 422, headers: { 'Content-Type': 'application/json' } },
+      ),
+  )
+  await assert.rejects(
+    () =>
+      rejectedClient.queueMerge(
+        'pr-2',
+        { actor: 'merge_service', mergeNow: false },
+        new AbortController().signal,
+      ),
+    (err) =>
+      err instanceof DeliveryApiError &&
+      err.status === 422 &&
+      err.message === 'dam/peer-review requires 2 eligible approvals.',
+  )
+})

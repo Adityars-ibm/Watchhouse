@@ -43,6 +43,7 @@ import {
   mergeQueueStatusLabels,
   prKindLabels,
   receiptKindLabels,
+  REVIEW_ROLES,
   traceTimelineSteps,
   verdictMismatchFields,
 } from './validation.ts'
@@ -54,6 +55,11 @@ function makeIdempotencyKey(): string {
 }
 
 type DeliveryClient = ReturnType<typeof createDeliveryClient>
+
+type CandidateFeedback = {
+  kind: 'error' | 'success'
+  message: string
+}
 
 type MutationRunner = (
   operation: (signal: AbortSignal) => Promise<void>,
@@ -1016,15 +1022,255 @@ function VerdictRow({
   )
 }
 
+function RecordVerdictForm({
+  candidate,
+  client,
+  busy,
+  runMutation,
+  onFeedback,
+}: {
+  candidate: PullRequestCandidate
+  client: DeliveryClient
+  busy: boolean
+  runMutation: MutationRunner
+  onFeedback: (feedback: CandidateFeedback | null) => void
+}) {
+  const detailsRef = useRef<HTMLDetailsElement>(null)
+  const idempotencyRef = useRef<{ signature: string; key: string } | null>(null)
+  const [reviewerId, setReviewerId] = useState('')
+  const [role, setRole] = useState<ReviewVerdict['role']>('qa')
+  const [verdict, setVerdict] = useState<ReviewVerdict['verdict']>('approve')
+  const [isIndependent, setIsIndependent] = useState(true)
+  const [isShadow, setIsShadow] = useState(false)
+  const [isContributorOrAlias, setIsContributorOrAlias] = useState(false)
+  const [scopeChecked, setScopeChecked] = useState('')
+  const [omissionsText, setOmissionsText] = useState('')
+
+  function idempotencyKeyFor(payloadWithoutKey: Record<string, unknown>): string {
+    const signature = JSON.stringify(payloadWithoutKey)
+    if (idempotencyRef.current?.signature === signature) {
+      return idempotencyRef.current.key
+    }
+    const key = makeIdempotencyKey()
+    idempotencyRef.current = { signature, key }
+    return key
+  }
+
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    if (busy) return
+    onFeedback(null)
+
+    const trimmedReviewerId = reviewerId.trim()
+    const trimmedScope = scopeChecked.trim()
+    const omissions = omissionsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+
+    if (!trimmedReviewerId || trimmedReviewerId.length > 120) {
+      onFeedback({
+        kind: 'error',
+        message: 'Reviewer ID must be between 1 and 120 characters.',
+      })
+      return
+    }
+    if (!trimmedScope || trimmedScope.length > 400) {
+      onFeedback({
+        kind: 'error',
+        message: 'Scope checked must be between 1 and 400 characters.',
+      })
+      return
+    }
+
+    const basePayload: Record<string, unknown> = {
+      reviewerId: trimmedReviewerId,
+      role,
+      verdict,
+      isIndependent,
+      isShadow,
+      isContributorOrAlias,
+      headSha: candidate.headSha,
+      baseSha: candidate.baseSha,
+      specDigest: candidate.specDigest,
+      policyVersion: candidate.policyVersion,
+      scopeChecked: trimmedScope,
+      omissions,
+    }
+    const payload: Record<string, unknown> = {
+      ...basePayload,
+      idempotencyKey: idempotencyKeyFor(basePayload),
+    }
+
+    const ok = await runMutation(
+      async (signal) => {
+        await client.recordVerdict(candidate.prId, payload, signal)
+      },
+      {
+        selectChangeId: candidate.changeId,
+        onError: (message) => onFeedback({ kind: 'error', message }),
+      },
+    )
+    if (ok) {
+      idempotencyRef.current = null
+      setReviewerId('')
+      setRole('qa')
+      setVerdict('approve')
+      setIsIndependent(true)
+      setIsShadow(false)
+      setIsContributorOrAlias(false)
+      setScopeChecked('')
+      setOmissionsText('')
+      if (detailsRef.current) detailsRef.current.open = false
+      onFeedback({
+        kind: 'success',
+        message: 'Verdict recorded · dam/peer-review updated',
+      })
+    }
+  }
+
+  return (
+    <details
+      ref={detailsRef}
+      className="delivery-details delivery-details-nested delivery-verdict-form"
+    >
+      <summary>
+        <ShieldCheck aria-hidden="true" />
+        <span>Record review verdict</span>
+        <ChevronRight className="delivery-summary-chevron" aria-hidden="true" />
+      </summary>
+      <form className="delivery-form" onSubmit={(e) => void handleSubmit(e)}>
+        <p className="delivery-hint">
+          Bound to <code className="delivery-mono">{candidate.headSha}</code> ·
+          base <code className="delivery-mono">{candidate.baseSha}</code> ·{' '}
+          <code className="delivery-mono">{candidate.specDigest}</code> · policy{' '}
+          <code className="delivery-mono">{candidate.policyVersion}</code>
+        </p>
+        <div className="delivery-form-grid">
+          <label className="delivery-field">
+            <span>Reviewer ID *</span>
+            <input
+              type="text"
+              required
+              maxLength={120}
+              disabled={busy}
+              value={reviewerId}
+              onChange={(e) => setReviewerId(e.target.value)}
+              placeholder="bob-reviewer"
+            />
+          </label>
+          <label className="delivery-field">
+            <span>Role *</span>
+            <select
+              value={role}
+              disabled={busy}
+              onChange={(e) =>
+                setRole(e.target.value as ReviewVerdict['role'])
+              }
+            >
+              {REVIEW_ROLES.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="delivery-field">
+            <span>Verdict *</span>
+            <select
+              value={verdict}
+              disabled={busy}
+              onChange={(e) =>
+                setVerdict(e.target.value as ReviewVerdict['verdict'])
+              }
+            >
+              <option value="approve">approve</option>
+              <option value="request_changes">request_changes</option>
+              <option value="veto">veto</option>
+            </select>
+          </label>
+          <label className="delivery-field delivery-field-wide">
+            <span>Scope checked *</span>
+            <textarea
+              required
+              maxLength={400}
+              disabled={busy}
+              value={scopeChecked}
+              onChange={(e) => setScopeChecked(e.target.value)}
+              placeholder="Describe the files, invariants, and checks verified"
+            />
+          </label>
+          <label className="delivery-field delivery-field-wide">
+            <span>Omissions (one per line, optional)</span>
+            <textarea
+              disabled={busy}
+              value={omissionsText}
+              onChange={(e) => setOmissionsText(e.target.value)}
+              placeholder="List any areas not reviewed, one per line"
+            />
+          </label>
+        </div>
+        <div className="delivery-check-row">
+          <label className="delivery-check">
+            <input
+              type="checkbox"
+              checked={isIndependent}
+              disabled={busy}
+              onChange={(e) => setIsIndependent(e.target.checked)}
+            />
+            <span>Independent reviewer</span>
+          </label>
+          <label className="delivery-check">
+            <input
+              type="checkbox"
+              checked={isShadow}
+              disabled={busy}
+              onChange={(e) => setIsShadow(e.target.checked)}
+            />
+            <span>Shadow reviewer</span>
+          </label>
+          <label className="delivery-check">
+            <input
+              type="checkbox"
+              checked={isContributorOrAlias}
+              disabled={busy}
+              onChange={(e) => setIsContributorOrAlias(e.target.checked)}
+            />
+            <span>Contributor or alias</span>
+          </label>
+        </div>
+        <div className="delivery-form-actions">
+          <button
+            type="submit"
+            className="btn primary delivery-btn-compact"
+            disabled={busy}
+          >
+            <ShieldCheck aria-hidden="true" />
+            Submit verdict
+          </button>
+        </div>
+      </form>
+    </details>
+  )
+}
+
 function CandidateCard({
   candidate,
   live,
+  client,
   busy,
+  feedback,
+  onFeedback,
+  runMutation,
   onQueueMerge,
 }: {
   candidate: PullRequestCandidate
   live: boolean
+  client: DeliveryClient
   busy: boolean
+  feedback: CandidateFeedback | null
+  onFeedback: (feedback: CandidateFeedback | null) => void
+  runMutation: MutationRunner
   onQueueMerge?: (candidate: PullRequestCandidate, mergeNow: boolean) => void
 }) {
   const hasStaleVerdict = candidate.verdicts.some((v) =>
@@ -1147,7 +1393,42 @@ function CandidateCard({
             ))}
           </div>
         )}
+        {live && (
+          <RecordVerdictForm
+            candidate={candidate}
+            client={client}
+            busy={busy}
+            runMutation={runMutation}
+            onFeedback={onFeedback}
+          />
+        )}
       </div>
+
+      {live && feedback && (
+        <div
+          className={
+            'delivery-banner ' +
+            (feedback.kind === 'error'
+              ? 'delivery-banner-danger'
+              : 'delivery-banner-good')
+          }
+          role={feedback.kind === 'error' ? 'alert' : 'status'}
+        >
+          {feedback.kind === 'error' ? (
+            <AlertOctagon aria-hidden="true" />
+          ) : (
+            <CheckCircle2 aria-hidden="true" />
+          )}
+          <div>
+            <strong>
+              {feedback.kind === 'error'
+                ? 'PR action rejected'
+                : feedback.message}
+            </strong>
+            {feedback.kind === 'error' && <p>{feedback.message}</p>}
+          </div>
+        </div>
+      )}
 
       {live && onQueueMerge && (
         <div className="delivery-candidate-actions">
@@ -1193,6 +1474,8 @@ function TraceDetail({
   busy,
   actionError,
   actionNotice,
+  candidateFeedback,
+  onCandidateFeedback,
   runMutation,
 }: {
   trace: DeliveryTraceRecord
@@ -1203,6 +1486,8 @@ function TraceDetail({
   busy: boolean
   actionError: string | null
   actionNotice: string | null
+  candidateFeedback: Record<string, CandidateFeedback | undefined>
+  onCandidateFeedback: (prId: string, feedback: CandidateFeedback | null) => void
   runMutation: MutationRunner
 }) {
   const steps = traceTimelineSteps(trace, candidates)
@@ -1415,10 +1700,15 @@ function TraceDetail({
           key={candidate.prId}
           candidate={candidate}
           live={live}
+          client={client}
           busy={busy}
+          feedback={candidateFeedback[candidate.prId] ?? null}
+          onFeedback={(fb) => onCandidateFeedback(candidate.prId, fb)}
+          runMutation={runMutation}
           onQueueMerge={
             live
               ? (cand, mergeNow) => {
+                  onCandidateFeedback(cand.prId, null)
                   const payload: Record<string, unknown> = {
                     actor: 'merge_service',
                     mergeNow,
@@ -1433,12 +1723,23 @@ function TraceDetail({
                       await client.queueMerge(cand.prId, payload, signal)
                     },
                     {
-                      notice: mergeNow
-                        ? `Merged ${cand.prId} (or recorded shadow verdict if shadow mode is enabled).`
-                        : `Queued merge for ${cand.prId}.`,
                       selectChangeId: trace.changeId,
+                      onError: (message) =>
+                        onCandidateFeedback(cand.prId, {
+                          kind: 'error',
+                          message,
+                        }),
                     },
-                  )
+                  ).then((ok) => {
+                    if (ok) {
+                      onCandidateFeedback(cand.prId, {
+                        kind: 'success',
+                        message: mergeNow
+                          ? `Merged ${cand.prId} (or recorded shadow verdict if shadow mode is enabled).`
+                          : `Queued merge for ${cand.prId}.`,
+                      })
+                    }
+                  })
                 }
               : undefined
           }
@@ -1513,8 +1814,26 @@ function DeliveryWorkspace({
   const [actionBusy, setActionBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionNotice, setActionNotice] = useState<string | null>(null)
+  const [candidateFeedback, setCandidateFeedback] = useState<
+    Record<string, CandidateFeedback | undefined>
+  >({})
   const [projectFilter, setProjectFilter] = useState('')
   const [selectedId, setSelectedId] = useState('')
+
+  function handleCandidateFeedback(
+    prId: string,
+    feedback: CandidateFeedback | null,
+  ) {
+    setCandidateFeedback((prev) => {
+      if (feedback === null) {
+        if (!(prId in prev)) return prev
+        const next = { ...prev }
+        delete next[prId]
+        return next
+      }
+      return { ...prev, [prId]: feedback }
+    })
+  }
   const current = useRef<AbortController | null>(null)
   const mutationController = useRef<AbortController | null>(null)
 
@@ -1686,6 +2005,7 @@ function DeliveryWorkspace({
                 setSelectedId('')
                 setActionError(null)
                 setActionNotice(null)
+                setCandidateFeedback({})
                 if (live) void load(undefined, next)
               }}
             >
@@ -1703,6 +2023,7 @@ function DeliveryWorkspace({
             onClick={() => {
               setActionError(null)
               setActionNotice(null)
+              setCandidateFeedback({})
               void load()
             }}
           >
@@ -1823,6 +2144,7 @@ function DeliveryWorkspace({
                     setSelectedId(trace.changeId)
                     setActionError(null)
                     setActionNotice(null)
+                    setCandidateFeedback({})
                   }}
                 >
                   <div className="delivery-line spread">
@@ -1868,6 +2190,8 @@ function DeliveryWorkspace({
               busy={anyBusy}
               actionError={actionError}
               actionNotice={actionNotice}
+              candidateFeedback={candidateFeedback}
+              onCandidateFeedback={handleCandidateFeedback}
               runMutation={runMutation}
             />
           )}
