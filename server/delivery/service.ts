@@ -15,6 +15,7 @@ import type { RegistryStore } from '../store/sqlite-store.ts'
 import {
   createDisposableRepoAdapter,
   type DeliveryRepoAdapter,
+  type FetchCheckStatusResult,
   type PublishCheckInput,
   type PublishPrCommentInput,
 } from './adapter.ts'
@@ -85,6 +86,13 @@ export type RollbackTraceResult = {
   trace: DeliveryTraceRecord
   receipt: DeliveryReceipt
   noOp: boolean
+}
+
+export type SyncPrCiResult = {
+  candidate: PullRequestCandidate
+  trace: DeliveryTraceRecord
+  sync: FetchCheckStatusResult
+  changed: boolean
 }
 
 export type PublishRoomCommentInput = {
@@ -172,6 +180,7 @@ export type DeliveryService = {
     ownerId?: string,
   ): Promise<SubmitVerdictResult>
   publishRoomComment(input: PublishRoomCommentInput): Promise<PublishRoomCommentResult>
+  syncPrCi(prId: string, ownerId?: string): Promise<SyncPrCiResult>
   queueMerge(
     prId: string,
     input: QueueMergeRequest,
@@ -409,7 +418,7 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
       }
       if (v.eligible) {
         latestEligibleByReviewer.set(v.reviewerId, v)
-      } else if (v.verdict === 'approve') {
+      } else if (v.verdict === 'approve' && !v.isShadow) {
         hasIneligibleApproval = true
       }
     }
@@ -997,6 +1006,86 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           reason: 'publish_failed',
         }
       }
+    },
+
+    async syncPrCi(prId, ownerId = 'local-owner') {
+      const prep = store.transaction(() => {
+        const pr = store.getPr(prId)
+        if (!pr) {
+          throw new DeliveryNotFoundError(`PR ${prId} not found`)
+        }
+        ensureProjectAccess(ownerId, pr.projectId)
+        const trace = store.getTrace(pr.changeId)
+        if (!trace) {
+          throw new DeliveryNotFoundError(`Delivery trace ${pr.changeId} not found`)
+        }
+        const projectAdapter = resolveProjectAdapter(pr.projectId)
+        return { pr, trace, projectAdapter }
+      })
+
+      if (typeof prep.projectAdapter.fetchCheckStatus !== 'function') {
+        return {
+          candidate: hydratePr(prep.pr),
+          trace: prep.trace,
+          sync: {
+            headSha: prep.pr.headSha,
+            ciPassed: prep.pr.ciPassed,
+            state: 'unknown',
+            summary: 'Configured adapter does not support live CI status sync.',
+            checkCount: 0,
+            recordedAt: new Date(clock()).toISOString(),
+          },
+          changed: false,
+        }
+      }
+
+      // Perform external GitHub/adapter I/O strictly outside SQLite transactions.
+      const syncResult = await prep.projectAdapter.fetchCheckStatus(prep.pr.headSha)
+
+      return store.transaction(() => {
+        const currentPr = store.getPr(prId)
+        if (!currentPr) {
+          throw new DeliveryNotFoundError(`PR ${prId} not found`)
+        }
+        const currentTrace = store.getTrace(currentPr.changeId)
+        if (!currentTrace) {
+          throw new DeliveryNotFoundError(`Delivery trace ${currentPr.changeId} not found`)
+        }
+        if (currentPr.headSha !== prep.pr.headSha) {
+          return {
+            candidate: hydratePr(currentPr),
+            trace: currentTrace,
+            sync: {
+              ...syncResult,
+              ciPassed: currentPr.ciPassed,
+              state: 'unknown' as const,
+              summary: `PR head SHA changed during CI sync (${prep.pr.headSha} -> ${currentPr.headSha}); retry sync.`,
+            },
+            changed: false,
+          }
+        }
+        const changed = currentPr.ciPassed !== syncResult.ciPassed
+        if (!changed) {
+          return {
+            candidate: hydratePr(currentPr),
+            trace: currentTrace,
+            sync: syncResult,
+            changed: false,
+          }
+        }
+        const nowIso = new Date(clock()).toISOString()
+        const recomputed = recomputePrState(
+          { ...currentPr, ciPassed: syncResult.ciPassed },
+          currentTrace,
+          { nowIso },
+        )
+        return {
+          candidate: { ...recomputed.pr, verdicts: recomputed.verdicts },
+          trace: currentTrace,
+          sync: syncResult,
+          changed: true,
+        }
+      })
     },
 
     async queueMerge(prId, input, ownerId = 'local-owner') {
