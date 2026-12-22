@@ -11,6 +11,10 @@ import type {
   RuntimeProvider,
 } from '../../contracts/onboarding-v1.ts'
 import { useRef, useEffect, useState, type ReactNode, type Ref } from 'react'
+import { useInsideShell } from '../ui/AppHeader.tsx'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
 import {
   Activity,
   ChevronDown,
@@ -128,10 +132,9 @@ export function Observer({
   const officeClientRef = useRef<ReturnType<typeof createOfficeClient> | null>(
     null,
   )
+  const insideShell = useInsideShell()
   const [selection, select] = useState<Selection>(null)
   const [sessionEpoch, setSessionEpoch] = useState(0)
-  const [authBusy, setAuthBusy] = useState(false)
-  const [authError, setAuthError] = useState('')
   const [runtimeBusy, setRuntimeBusy] = useState(false)
   const [runtimeError, setRuntimeError] = useState('')
   useEffect(() => {
@@ -290,73 +293,88 @@ export function Observer({
   const close = () => select(null)
   const onFloor = profiles.filter((p) => p.room !== null)
   const unlocated = profiles.filter((p) => p.room === null)
+  const autonomyLevels = ['Observe', 'Suggest', 'Develop', 'Deliver', 'Operate']
+  const autonomyPill = home
+    ? `${autonomyLevels[home.level] ?? 'Observe'} · L${home.level}`
+    : 'Portfolio'
+  const showLegacyHeader = !insideShell || mode === 'fixture'
   return (
     <>
-      <header className="observer-head">
-        <div className="brand">
-          <Pixel />
-          Watchhouse
-        </div>
-        {source}
-        {available.length > 0 && (
-          <div className="project">
-            <LayoutGrid />
-            <span>{current?.name ?? 'Portfolio'}</span>
-            <ChevronDown />
-            <select
-              ref={picker}
-              aria-label="Select project"
-              value={project}
-              onChange={(e) => {
-                close()
-                if (e.target.selectedOptions[0]?.hasAttribute('data-add')) {
-                  open('choose')
-                  return
-                }
-                filter(e.target.value)
-              }}
-            >
-              <option value="">Portfolio</option>
-              {available.map((p) => (
-                <option value={p.id} key={p.id}>
-                  {p.name}
-                </option>
-              ))}
-              {portfolio && (
-                <option value="__add__" data-add="">
-                  ＋ Add project
-                </option>
+      {showLegacyHeader && (
+        <header className="observer-head">
+          {!insideShell && (
+            <>
+              <div className="brand">
+                <Pixel />
+                Watchhouse
+              </div>
+              {source}
+              {available.length > 0 && (
+                <div className="project">
+                  <LayoutGrid />
+                  <span>{current?.name ?? 'Portfolio'}</span>
+                  <ChevronDown />
+                  <select
+                    ref={picker}
+                    aria-label="Select project"
+                    value={project}
+                    onChange={(e) => {
+                      close()
+                      if (e.target.selectedOptions[0]?.hasAttribute('data-add')) {
+                        open('choose')
+                        return
+                      }
+                      filter(e.target.value)
+                    }}
+                  >
+                    <option value="">Portfolio</option>
+                    {available.map((p) => (
+                      <option value={p.id} key={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                    {portfolio && (
+                      <option value="__add__" data-add="">
+                        ＋ Add project
+                      </option>
+                    )}
+                  </select>
+                </div>
               )}
-            </select>
-          </div>
-        )}
-        {mode === 'fixture' && (
-          <label className="scenario">
-            Scenario
-            <select
-              aria-label="Fixture scenario"
-              value={scenario}
-              onChange={(e) => {
-                const next = e.target.value as Scenario
-                close()
-                setScenario(next)
-                update(preview(next))
-              }}
-            >
-              {Object.keys(scenarios).map((name) => (
-                <option key={name}>{name}</option>
-              ))}
-            </select>
-          </label>
-        )}
-      </header>
+            </>
+          )}
+          {mode === 'fixture' && (
+            <label className="scenario">
+              Scenario
+              <select
+                aria-label="Fixture scenario"
+                value={scenario}
+                onChange={(e) => {
+                  const next = e.target.value as Scenario
+                  close()
+                  setScenario(next)
+                  update(preview(next))
+                }}
+              >
+                {Object.keys(scenarios).map((name) => (
+                  <option key={name}>{name}</option>
+                ))}
+              </select>
+            </label>
+          )}
+        </header>
+      )}
       <main className="observer">
         <div className="row spread overview">
           <div className="row">
             <h1>{mode === 'live' ? 'Live office' : 'Office preview'}</h1>
             <span className="count">
               <Eye />
-              Observation
+              {autonomyPill}
+              <HelpTip
+                label="Autonomy levels"
+                content="L0 Observe (read-only) · L1 Suggest (plans on demand) · L2 Develop (changes for human merge) · L3 Deliver (approved low-risk changes) · L4 Operate (scheduled workflows). Shows Portfolio when viewing all projects."
+              />
             </span>
             {portfolio && available.length > 0 && (
               <button className="btn" onClick={() => open('choose')}>
@@ -389,59 +407,17 @@ export function Observer({
         )}
         {status === 'denied' && (
           <div className="stack">
-            <p role="alert" className="notice row">
-              <ShieldAlert />
-              {authError ||
-                'Sign in with the local owner secret to see your portfolio or add a project.'}
-            </p>
-            {mode === 'live' && (
-              <form
-                className="rc-login rc-panel"
-                autoComplete="off"
-                onSubmit={async (e) => {
-                  e.preventDefault()
-                  if (authBusy) return
-                  const input = e.currentTarget.querySelector('input')!
-                  const secret = input.value
-                  input.value = ''
-                  if (!secret) return
-                  setAuthBusy(true)
-                  setAuthError('')
-                  try {
-                    const res = await fetch('/api/v1/auth/session', {
-                      method: 'POST',
-                      cache: 'no-store',
-                      headers: { Authorization: 'Bearer ' + secret },
-                    })
-                    if (res.status === 200 || res.status === 204) {
-                      setSessionEpoch((n) => n + 1)
-                    } else if (res.status === 401 || res.status === 403) {
-                      setAuthError(
-                        'Invalid owner secret or request rejected. Try again.',
-                      )
-                    } else {
-                      setAuthError('Unable to start owner session.')
-                    }
-                  } catch {
-                    setAuthError('Unable to reach Watchhouse backend.')
-                  } finally {
-                    setAuthBusy(false)
-                  }
-                }}
-              >
-                <label>
-                  Owner secret
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    required
-                    disabled={authBusy}
-                  />
-                </label>
-                <button className="btn primary" disabled={authBusy}>
-                  Start owner session
-                </button>
-              </form>
+            {mode === 'live' ? (
+              <OwnerAuthPrompt
+                title="Sign in to view live office"
+                description="Enter your local owner secret to see your portfolio, watch live agents, or add a project."
+                onSignedIn={() => setSessionEpoch((n) => n + 1)}
+              />
+            ) : (
+              <p role="alert" className="notice row">
+                <ShieldAlert />
+                Preview access is unavailable.
+              </p>
             )}
           </div>
         )}
@@ -671,10 +647,9 @@ function Freshness({ project: p }: { project: Observation }) {
         {p.stale ? 'Stale' : 'Fresh'}
       </span>
       {p.observedAt && p.ageMs !== null ? (
-        <time dateTime={p.observedAt} title={p.observedAt}>
-          {duration(p.ageMs)} ago · {p.observedAt.slice(0, 10)}{' '}
-          {p.observedAt.slice(11, 19)} UTC
-        </time>
+        <span>
+          {duration(p.ageMs)} ago · <Timestamp value={p.observedAt} />
+        </span>
       ) : (
         <small>No observation time</small>
       )}

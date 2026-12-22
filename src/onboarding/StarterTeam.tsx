@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { HelpTip } from '../ui/HelpTip.tsx'
 import type { RuntimeState } from '../../contracts/onboarding-v1.ts'
 import type {
   RegistryRole,
@@ -173,7 +174,12 @@ export function StarterTeam({
           Choose separate agents for planning. Add builders and reviewers for
           later steps. This stages Develop permissions for planning,
           implementation, review, and draft GitHub publication with two
-          concurrent runs.
+          concurrent runs. Non-fast-path PRs require 2 independent approvals
+          before merge.{' '}
+          <HelpTip
+            label="Shadow vs Active reviewer mode"
+            content="New reviewers start in Shadow mode (advisory only, no vote). Promote a reviewer to Active in Registry after reviewing evaluation evidence (missed defects and false positives)."
+          />
         </p>
         {roles.map((role, i) => (
           <label key={role}>
@@ -205,7 +211,13 @@ export function StarterTeam({
         ))}
         <div className="work-row">
           <label>
-            Project spend cap (USD, optional)
+            <span>
+              Project spend cap (USD, optional){' '}
+              <HelpTip
+                label="Spend cap"
+                content="0 or blank means uncapped. Set a finite dollar amount to stop new dispatches once project spend reaches the cap."
+              />
+            </span>
             <input
               type="number"
               step="0.01"
@@ -215,7 +227,13 @@ export function StarterTeam({
             />
           </label>
           <label>
-            Project token cap (optional)
+            <span>
+              Project token cap (optional){' '}
+              <HelpTip
+                label="Token cap"
+                content="0 or blank means uncapped. Set a finite token count to stop new dispatches once token usage reaches the cap."
+              />
+            </span>
             <input
               type="number"
               min="2"
@@ -227,8 +245,14 @@ export function StarterTeam({
         {isBob ? (
           <>
             <p className="intake-note">
-              Using local Bob Shell runtime on this machine. DAM container
-              isolation attestation is not required.
+              <span className="rg-tag">Optional / Local runtime</span> Using
+              local Bob Shell runtime on this machine. Remote container
+              isolation attestation and remote credential references are not
+              required.{' '}
+              <HelpTip
+                label="Isolation evidence"
+                content="Remote DAM agents must attest separate containers and project-isolated credentials. Local Bob Shell agents run directly on this machine, so isolation proof is optional."
+              />
             </p>
             <label>
               Local runtime note (optional)
@@ -242,7 +266,13 @@ export function StarterTeam({
         ) : (
           <>
             <label>
-              Isolation evidence reference
+              <span>
+                Isolation evidence reference{' '}
+                <HelpTip
+                  label="Isolation evidence"
+                  content="Enter a reference (ticket ID, audit note, or boundary name — never a secret) confirming separate containers and project-isolated credentials for each bound agent."
+                />
+              </span>
               <input
                 required
                 name="proof"

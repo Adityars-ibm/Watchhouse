@@ -6,6 +6,10 @@ import type {
   RunDetail,
 } from '../../contracts/run-control-v2.ts'
 import { Pixel } from '../office/presentation.tsx'
+import { useInsideShell } from '../ui/AppHeader.tsx'
+import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
+import { parseNavState } from '../ui/navigation.ts'
 import { runsClient, RunsError, allowed, type Intent, type Submission } from './client.ts'
 import { scenarios, simulate } from './fixtures.ts'
 import { canRunControl, isRunControlSnapshot, isTerminalRun } from './validation.ts'
@@ -23,6 +27,7 @@ export function Runs({
   live?: boolean
   onLiveChange?: (live: boolean) => void
 }) {
+  const insideShell = useInsideShell()
   const [localLive, setLocalLive] = useState(false)
   const live = controlledLive ?? localLive
   const mode = (next: boolean) => {
@@ -30,49 +35,60 @@ export function Runs({
     else setLocalLive(next)
   }
   const [scenario, choose] = useState<Scenario>('Run control')
+  const activeProjectId = insideShell
+    ? parseNavState(window.location.search).projectId
+    : ''
+  const showLegacyHeader = !insideShell || !live
   return (
     <div className="rc">
-      <div className="rc-header">
-        <div className="brand">
-          <Pixel />
-          Watchhouse
+      {showLegacyHeader && (
+        <div className="rc-header">
+          {!insideShell && (
+            <>
+              <div className="brand">
+                <Pixel />
+                Watchhouse
+              </div>
+              <button className="btn" onClick={back}>
+                <ArrowLeft />
+                Office
+              </button>
+              <div className={'rc-mode ' + (live ? 'live' : '')}>
+                {live ? <Radio /> : <FlaskConical />}
+                <select
+                  aria-label="Runs source"
+                  autoFocus
+                  value={live ? 'live' : 'fixture'}
+                  onChange={(e) => mode(e.target.value === 'live')}
+                >
+                  <option value="fixture">Fixture preview</option>
+                  <option value="live">Live control</option>
+                </select>
+              </div>
+            </>
+          )}
+          {!live && (
+            <label>
+              Scenario
+              <select
+                aria-label="Runs scenario"
+                value={scenario}
+                onChange={(e) => choose(e.target.value as Scenario)}
+              >
+                {Object.keys(scenarios).map((name) => (
+                  <option key={name}>{name}</option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
-        <button className="btn" onClick={back}>
-          <ArrowLeft />
-          Office
-        </button>
-        <div className={'rc-mode ' + (live ? 'live' : '')}>
-          {live ? <Radio /> : <FlaskConical />}
-          <select
-            aria-label="Runs source"
-            autoFocus
-            value={live ? 'live' : 'fixture'}
-            onChange={(e) => mode(e.target.value === 'live')}
-          >
-            <option value="fixture">Fixture preview</option>
-            <option value="live">Live control</option>
-          </select>
-        </div>
-        {!live && (
-          <label>
-            Scenario
-            <select
-              aria-label="Runs scenario"
-              value={scenario}
-              onChange={(e) => choose(e.target.value as Scenario)}
-            >
-              {Object.keys(scenarios).map((name) => (
-                <option key={name}>{name}</option>
-              ))}
-            </select>
-          </label>
-        )}
-      </div>
+      )}
       <main>
         <Workspace
           key={live ? 'live' : scenario}
           scenario={scenario}
           live={live}
+          activeProjectId={activeProjectId}
         />
       </main>
     </div>
@@ -85,7 +101,15 @@ function fixture(name: Scenario) {
     throw new Error('Invalid run control fixture')
   return initial
 }
-function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
+function Workspace({
+  live,
+  scenario,
+  activeProjectId,
+}: {
+  live: boolean
+  scenario: Scenario
+  activeProjectId: string
+}) {
   const [data, set] = useState<RunControlSnapshot | null>(() =>
     live ? null : fixture(scenario),
   )
@@ -368,11 +392,7 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
           </p>
         </div>
         <div className="row">
-          {data && (
-            <time dateTime={data.snapshotAt}>
-              {data.snapshotAt.slice(11, 19)} UTC
-            </time>
-          )}
+          {data && <Timestamp value={data.snapshotAt} />}
           <button
             className="btn"
             disabled={busy}
@@ -390,7 +410,7 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
           </button>
         </div>
       </div>
-      {error && (
+      {error && !(live && (error.status === 401 || error.status === 403)) && (
         <p role="alert" className="notice">
           {error.message}
           {live &&
@@ -398,32 +418,16 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
             ' Refresh to verify the current state before sending another command.'}
         </p>
       )}
-      {live && error?.status === 401 && (
-        <form
-          className="rc-login rc-panel"
-          autoComplete="off"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (busy) return
-            const input = e.currentTarget.querySelector('input')!
-            const secret = input.value
-            input.value = ''
-            if (secret) void refresh((signal) => api.session(secret, signal))
+      {live && (error?.status === 401 || error?.status === 403) && (
+        <OwnerAuthPrompt
+          title="Sign in to view run control"
+          description="Enter your local owner secret to inspect live runs, budgets, and control commands."
+          onSignedIn={() => {
+            denied.current = false
+            fail(null)
+            void refresh()
           }}
-        >
-          <label>
-            Owner secret
-            <input
-              type="password"
-              autoComplete="off"
-              required
-              disabled={busy}
-            />
-          </label>
-          <button className="btn primary" disabled={busy}>
-            Start owner session
-          </button>
-        </form>
+        />
       )}
       {busy && <p role="status">Waiting for server confirmation…</p>}
       {!data && !error && !busy && <p role="status">Loading run control…</p>}
@@ -448,6 +452,7 @@ function Workspace({ live, scenario }: { live: boolean; scenario: Scenario }) {
             send={send}
             busy={busy}
             bindingOptions={bindingOptions}
+            activeProjectId={activeProjectId}
             onOpenRunDetail={openRunDetail}
             onOpenControl={setIntent}
           />

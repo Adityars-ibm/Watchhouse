@@ -15,6 +15,10 @@ import type {
 } from '../../contracts/registry-v1.ts'
 import { planUnchangedReapplyFixture } from '../../contracts/registry-fixtures.ts'
 import { Pixel } from '../office/presentation.tsx'
+import { useInsideShell } from '../ui/AppHeader.tsx'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
 import {
   applyEnabled,
   isRegistrySnapshot,
@@ -48,6 +52,7 @@ export function Registry({
   live?: boolean
   onLiveChange?: (live: boolean) => void
 }) {
+  const insideShell = useInsideShell()
   const [localLive, setLocalLive] = useState(false)
   const live = controlledLive ?? localLive
   const setLive = (next: boolean) => {
@@ -56,44 +61,51 @@ export function Registry({
   }
   const [scenario, change] = useState<Scenario>('Registry')
   const [version, reset] = useState(0)
+  const showLegacyHeader = !insideShell || !live
   return (
     <div className="registry">
-      <div className="rg-header">
-        <div className="brand">
-          <Pixel />
-          Watchhouse
+      {showLegacyHeader && (
+        <div className="rg-header">
+          {!insideShell && (
+            <>
+              <div className="brand">
+                <Pixel />
+                Watchhouse
+              </div>
+              <button className="btn" onClick={back}>
+                <ArrowLeft />
+                Office
+              </button>
+              <div className={'rg-mode ' + (live ? 'online' : '')}>
+                {live ? <Radio /> : <FlaskConical />}
+                <select
+                  aria-label="Registry source"
+                  autoFocus
+                  value={live ? 'live' : 'fixture'}
+                  onChange={(e) => setLive(e.target.value === 'live')}
+                >
+                  <option value="fixture">Fixture preview</option>
+                  <option value="live">Live registry</option>
+                </select>
+              </div>
+            </>
+          )}
+          {!live && (
+            <label>
+              Scenario
+              <select
+                aria-label="Registry scenario"
+                value={scenario}
+                onChange={(e) => change(e.target.value as Scenario)}
+              >
+                {scenarios.map((s) => (
+                  <option key={s}>{s}</option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
-        <button className="btn" onClick={back}>
-          <ArrowLeft />
-          Office
-        </button>
-        <div className={'rg-mode ' + (live ? 'online' : '')}>
-          {live ? <Radio /> : <FlaskConical />}
-          <select
-            aria-label="Registry source"
-            autoFocus
-            value={live ? 'live' : 'fixture'}
-            onChange={(e) => setLive(e.target.value === 'live')}
-          >
-            <option value="fixture">Fixture preview</option>
-            <option value="live">Live registry</option>
-          </select>
-        </div>
-        {!live && (
-          <label>
-            Scenario
-            <select
-              aria-label="Registry scenario"
-              value={scenario}
-              onChange={(e) => change(e.target.value as Scenario)}
-            >
-              {scenarios.map((s) => (
-                <option key={s}>{s}</option>
-              ))}
-            </select>
-          </label>
-        )}
-      </div>
+      )}
       <main>
         <Workspace
           key={(live ? 'live' : scenario) + version}
@@ -164,7 +176,7 @@ function Workspace({
       const problem = e instanceof RegistryError ? e : new RegistryError(503)
       if (problem.status === 401 || problem.status === 403) {
         set(null)
-        if (problem.status === 401) setAuthRequired(true)
+        setAuthRequired(true)
       } else
         set(
           (old) =>
@@ -198,7 +210,15 @@ function Workspace({
       <div>
         <h1>
           Team registry{' '}
-          {model && <small>Revision {model.snapshot.revision}</small>}
+          {model && (
+            <small>
+              Revision {model.snapshot.revision}{' '}
+              <HelpTip
+                label="Registry revisions"
+                content="Every applied plan increments the global Registry revision. Active runs keep their pinned revision so policy changes only affect future runs."
+              />
+            </small>
+          )}
         </h1>
         <p>
           {live
@@ -215,49 +235,21 @@ function Workspace({
   const status = (
     <>
       {heading}
-      {error && (
+      {error && !authRequired && (
         <p role="alert" className="notice">
           {error}
         </p>
       )}
       {live && authRequired && (
-        <form
-          className="rc-login rc-panel"
-          autoComplete="off"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (busy) return
-            const input = e.currentTarget.querySelector('input')
-            if (!input) return
-            const secret = input.value
-            input.value = ''
-            if (!secret) return
-            void run(async () => {
-              const res = await fetch('/api/v1/auth/session', {
-                method: 'POST',
-                cache: 'no-store',
-                credentials: 'same-origin',
-                redirect: 'error',
-                headers: { Authorization: 'Bearer ' + secret },
-              })
-              if (!res.ok) throw new RegistryError(res.status)
-              await load()
-            })
+        <OwnerAuthPrompt
+          title="Sign in to view live registry"
+          description="Enter your local owner secret to inspect or update projects, profiles, and agent bindings."
+          onSignedIn={() => {
+            setAuthRequired(false)
+            fail('')
+            void run(load)
           }}
-        >
-          <label>
-            Owner secret
-            <input
-              type="password"
-              autoComplete="off"
-              required
-              disabled={busy}
-            />
-          </label>
-          <button className="btn primary" disabled={busy}>
-            Start owner session
-          </button>
-        </form>
+        />
       )}
       {busy && <p role="status">Checking registry…</p>}
       {message && (
@@ -508,6 +500,10 @@ function Workspace({
                     <span className="rg-tag ok">Active</span>
                   )}
                   <span className="rg-tag">{title(b.reviewMode)} review</span>
+                  <HelpTip
+                    label="Shadow vs Active review mode"
+                    content="Shadow reviewers leave advisory notes with no vote. Active reviewers count toward the 2 independent approvals required for non-fast-path PRs."
+                  />
                   {!dirty && (
                     <>
                       {b.reviewMode === 'shadow' && !blocked(b) && (
@@ -534,6 +530,10 @@ function Workspace({
           {tab === 'History' && (
             <>
               <h2>Retired bindings</h2>
+              <p className="empty">
+                Bindings retired from active projects stay here for audit
+                history.
+              </p>
               {retired.map((b) => (
                 <article key={b.bindingId} className="rg-history">
                   <h3>
@@ -544,7 +544,7 @@ function Workspace({
                     {b.bindingId} · Pinned r{b.pinnedRevision}
                   </small>
                   <p>{b.retirementReason}</p>
-                  <time>{b.retiredAt}</time>
+                  <Timestamp value={b.retiredAt} />
                 </article>
               ))}
             </>
