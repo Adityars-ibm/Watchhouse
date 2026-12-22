@@ -160,6 +160,7 @@ export function StarterTeam({
                         'plan',
                         'implement',
                         'review',
+                        'publish',
                       ],
                     },
                   }
@@ -171,7 +172,8 @@ export function StarterTeam({
         <p>
           Choose separate agents for planning. Add builders and reviewers for
           later steps. This stages Develop permissions for planning,
-          implementation and review with two concurrent runs.
+          implementation, review, and draft GitHub publication with two
+          concurrent runs.
         </p>
         {roles.map((role, i) => (
           <label key={role}>

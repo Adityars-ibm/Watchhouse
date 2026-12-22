@@ -378,7 +378,12 @@ function Workspace({
         <section className="rg-box rg-list">
           <div className="rg-tabs">
             {tabs.map((t) => (
-              <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>
+              <button
+                key={t}
+                aria-pressed={tab === t}
+                title={t === 'History' ? 'Retired bindings' : undefined}
+                onClick={() => show(t)}
+              >
                 {t} <small>{views[t].length}</small>
               </button>
             ))}
@@ -427,7 +432,9 @@ function Workspace({
                 <span>
                   <b>{p.name}</b>
                   <small>
-                    {p.id} · Revision {p.revision}
+                    {p.id} · Registry rev {snapshot.revision}
+                    {p.revision !== snapshot.revision &&
+                      ` (project rev ${p.revision})`}
                   </small>
                   <small>
                     Autonomy {p.autonomyLevel} · {title(p.riskTier)} risk · {p.limits.maxSpendUsd ? '$'+p.limits.maxSpendUsd+' cap' : 'No spend cap'}

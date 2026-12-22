@@ -7,6 +7,10 @@ import {
   type Restriction,
 } from '../../contracts/manager-v1.ts'
 import type { Home } from '../../contracts/onboarding-v1.ts'
+import { registryClient } from '../registry/client.ts'
+
+const publishGuidance =
+  'To enable draft GitHub publication, open Registry → Projects → Edit project and add "publish" to Allowed actions. Also confirm the Manager binding\'s allowed actions do not exclude "publish".'
 
 export function Manager({ home, room }: { home: Home; room: (id: string) => void }) {
   const [view, set] = useState<ManagerView>(),
@@ -16,10 +20,13 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
     [error, fail] = useState(''),
     [title, rename] = useState(home.goal)
   const [scope, choose] = useState({ binding: '', task: '' })
+  const [agentNames, setAgentNames] = useState<Record<string, string>>({})
+  const [retryingStep, setRetryingStep] = useState('')
   const generation = useRef(0)
   const base = useRef(0)
   async function send(action: string, quiet = false, stage?: string, retry?: string) {
     const req = ++generation.current
+    if (action === 'retry' && retry) setRetryingStep(retry)
     if (!quiet) {
       wait(true)
       fail('')
@@ -59,12 +66,14 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
       if (action === 'preview') show(data)
       else {
         set(data)
+        if (data.goal?.status !== 'paused') setRetryingStep('')
         if (action === 'apply') {
           edit(undefined)
           show(undefined)
         }
       }
     } catch (e) {
+      if (action === 'retry' && req === generation.current) setRetryingStep('')
       if (req === generation.current) fail(e instanceof Error ? e.message : 'Manager unavailable.')
     } finally {
       if (req === generation.current && !quiet) wait(false)
@@ -81,10 +90,61 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
     const timer = setInterval(() => void send('status', true), 5000)
     return () => clearInterval(timer)
   }, [view, busy, draft])
+  const registryRev = view?.registry
+  useEffect(() => {
+    if (registryRev === undefined) return
+    const controller = new AbortController()
+    void registryClient(controller.signal)
+      .load()
+      .then((snap) => {
+        if (controller.signal.aborted) return
+        const profiles = new Map(snap.profiles.map((pr) => [pr.id, pr.name]))
+        const discovered = new Map(
+          snap.discoveredAgents.map((a) => [a.damAgentId, a.displayLabel]),
+        )
+        const names: Record<string, string> = {}
+        for (const b of snap.bindings) {
+          const name = profiles.get(b.profileId) ?? discovered.get(b.damAgentId)
+          if (name) names[b.bindingId] = name
+        }
+        setAgentNames(names)
+      })
+      .catch(() => {
+        // Non-fatal: fall back to role/binding ID when registry names are unavailable.
+      })
+    return () => controller.abort()
+  }, [registryRev])
   if (!view) return error ? <p role="alert">{error}</p> : null
   const g = view.goal,
     p = draft ?? view.policy
   const active = g && !['cancelled', 'completed', 'failed'].includes(g.status)
+  const formatAgent = (bindingId: string) => {
+    const name = agentNames[bindingId]
+    const role = view.bindings.find((b) => b.id === bindingId)?.role
+    if (name && role) return `${name} (${role})`
+    if (name) return name
+    if (role) return `${role} · ${bindingId}`
+    return bindingId
+  }
+  const runningStep = g?.steps.find(
+    (t) => t.id === retryingStep || (g.status === 'active' && t.run && !t.output),
+  )
+  const isRetrying = Boolean(retryingStep && g?.status === 'paused')
+  const hasStaleReason = /invalid manager plan|error|failed|restricted|stale/i.test(
+    g?.reason ?? '',
+  )
+  const statusLabel = view.frozen
+    ? 'Frozen'
+    : isRetrying
+      ? 'retrying'
+      : runningStep
+        ? 'running'
+        : (g?.status ?? 'Ready')
+  const publishDisabledInPreview =
+    preview?.effective.find((a) => a.action === 'publish')?.rule === 'disabled'
+  const publishDisabledInView =
+    view.effective.find((a) => a.action === 'publish')?.rule === 'disabled'
+  const isPublishError = /publication restricted/i.test(error)
   function change(x: Partial<Policy>) {
     edit({ ...p, ...x })
     show(undefined)
@@ -106,7 +166,7 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
     <details className="goal-manager">
       <summary>
         Manager · {view.provider === 'bob' ? 'Bob Shell' : 'DAM'} · {view.policy.mode} ·{' '}
-        {view.frozen ? 'Frozen' : (g?.status ?? 'Ready')}
+        {statusLabel}
       </summary>
       <fieldset disabled={busy}>
         <p>
@@ -123,7 +183,12 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
             or reapply the policy for this runtime.
           </p>
         )}
-        {error && <p role="alert">{error}</p>}
+        {error && (
+          <div role="alert" className={isPublishError ? 'notice' : undefined}>
+            <p>{error}</p>
+            {isPublishError && <p>{publishGuidance}</p>}
+          </div>
+        )}
         {draft ? (
           <>
             <label>
@@ -204,7 +269,7 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
                     <option value="">All agents</option>
                     {view.bindings.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {b.role} · {b.id}
+                        {formatAgent(b.id)}
                       </option>
                     ))}
                   </select>
@@ -260,7 +325,9 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
                 >
                   <option value="">Project</option>
                   {view.bindings.map((b) => (
-                    <option key={b.id}>{b.id}</option>
+                    <option key={b.id} value={b.id}>
+                      {formatAgent(b.id)}
+                    </option>
                   ))}
                 </select>
               </label>
@@ -276,13 +343,22 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
               </label>
             </div>
             {preview && (
-              <ul>
-                {preview.effective.map((a) => (
-                  <li key={a.action}>
-                    {a.action} · {a.rule} · {a.reason}
-                  </li>
-                ))}
-              </ul>
+              <>
+                <p className="muted">
+                  Previewing permissions for{' '}
+                  {scope.binding ? formatAgent(scope.binding) : 'Project'}.
+                </p>
+                <ul>
+                  {preview.effective.map((a) => (
+                    <li key={a.action}>
+                      {a.action} · {a.rule} · {a.reason}
+                    </li>
+                  ))}
+                </ul>
+                {publishDisabledInPreview && (
+                  <p className="notice">{publishGuidance}</p>
+                )}
+              </>
             )}
             <div className="intake-actions">
               {button('Preview', 'preview')}
@@ -305,38 +381,63 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
               <>
                 <strong>{g.title}</strong>
                 <p>Delivery reference · goal-{g.id}</p>
-                <p aria-live="polite">{g.reason}</p>
+                {isRetrying ? (
+                  <p aria-live="polite">Retrying {retryingStep}…</p>
+                ) : runningStep && hasStaleReason ? (
+                  <p aria-live="polite">Running {runningStep.id}…</p>
+                ) : (
+                  <p aria-live="polite">{g.reason}</p>
+                )}
                 {g.amendment && (
                   <p>
                     Spec revision {g.amendment.revision} · {g.amendment.feedback.join(' · ')}
                   </p>
                 )}
                 <p>{g.rationale}</p>
-                {g.steps.map((t) => (
-                  <details key={t.id}>
-                    <summary>
-                      {t.id} · {t.binding} ·{' '}
-                      {t.output ? 'Returned' : t.run ? 'Submitted' : 'Waiting'}
-                    </summary>
-                    <p>{t.instruction}</p>
-                    <p>Check · {t.check}</p>
-                    <p>{t.run}</p>
-                    {t.run && !t.output && g.status === 'paused' && (t.attempt ?? 0) < 2 && (
-                      <button
-                        className="btn"
-                        onClick={() => {
-                          if (window.confirm('Retry this finished run with a new reservation?'))
-                            void send('retry', false, undefined, t.id)
-                        }}
-                      >
-                        Retry step
-                      </button>
-                    )}
-                    {t.output && <pre>{t.output}</pre>}
-                  </details>
-                ))}
+                {g.steps.map((t) => {
+                  const stepStatus = t.output
+                    ? 'Returned'
+                    : t.id === retryingStep
+                      ? 'Retrying'
+                      : t.run
+                        ? g.status === 'active'
+                          ? 'Running'
+                          : 'Submitted'
+                        : 'Waiting'
+                  return (
+                    <details key={t.id}>
+                      <summary>
+                        {t.id} · {formatAgent(t.binding)} · {stepStatus}
+                      </summary>
+                      <p>{t.instruction}</p>
+                      <p className="muted">Agent binding · {t.binding}</p>
+                      <p>Check · {t.check}</p>
+                      <p>{t.run}</p>
+                      {t.run &&
+                        !t.output &&
+                        g.status === 'paused' &&
+                        retryingStep !== t.id &&
+                        (t.attempt ?? 0) < 2 && (
+                          <button
+                            className="btn"
+                            onClick={() => {
+                              if (window.confirm('Retry this finished run with a new reservation?'))
+                                void send('retry', false, undefined, t.id)
+                            }}
+                          >
+                            Retry step
+                          </button>
+                        )}
+                      {t.output && <pre>{t.output}</pre>}
+                    </details>
+                  )
+                })}
                 {g.room && active && (
-                  <div className="intake-actions">
+                  <>
+                    {publishDisabledInView && (
+                      <p className="notice">{publishGuidance}</p>
+                    )}
+                    <div className="intake-actions">
                     {['issue', 'spec', 'implementation', 'verify', 'archive'].map((stage, i) => (
                       <button
                         className="btn"
@@ -365,7 +466,8 @@ export function Manager({ home, room }: { home: Home; room: (id: string) => void
                         }
                       </button>
                     ))}
-                  </div>
+                    </div>
+                  </>
                 )}
                 {g.room && (
                   <button className="btn" onClick={() => room(g.room!)}>
