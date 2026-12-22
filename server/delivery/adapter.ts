@@ -74,11 +74,21 @@ export type RollbackCommitResult = {
   recordedAt: string
 }
 
+export type FetchCheckStatusResult = {
+  headSha: string
+  ciPassed: boolean
+  state: 'passed' | 'failed' | 'pending' | 'unknown'
+  summary: string
+  checkCount: number
+  recordedAt: string
+}
+
 export type MaybePromise<T> = T | Promise<T>
 
 export type DeliveryRepoAdapter = {
   publishCheck(input: PublishCheckInput): MaybePromise<PublishCheckResult>
   publishPrComment?(input: PublishPrCommentInput): MaybePromise<PublishPrCommentResult>
+  fetchCheckStatus?(headSha: string): MaybePromise<FetchCheckStatusResult>
   queueMerge(input: QueueMergeInput): MaybePromise<QueueMergeResult>
   archiveCommit(input: ArchiveCommitInput): MaybePromise<ArchiveCommitResult>
   rollbackCommit(input: RollbackCommitInput): MaybePromise<RollbackCommitResult>

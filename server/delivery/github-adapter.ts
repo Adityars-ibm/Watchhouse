@@ -5,6 +5,7 @@ import type {
   ArchiveCommitInput,
   ArchiveCommitResult,
   DeliveryRepoAdapter,
+  FetchCheckStatusResult,
   PublishCheckInput,
   PublishCheckResult,
   PublishPrCommentInput,
@@ -523,6 +524,126 @@ export function createGitHubDeliveryAdapter(
         commentId,
         url,
         recordedAt: new Date(clock()).toISOString(),
+      }
+    },
+
+    async fetchCheckStatus(headShaInput: string): Promise<FetchCheckStatusResult> {
+      const headSha = validateCommitSha(headShaInput, 'headSha')
+      const recordedAt = new Date(clock()).toISOString()
+      const res = await runGhCommand(
+        runner,
+        ['api', `repos/${repo}/commits/${headSha}/check-runs`],
+        defaultTimeoutMs,
+        'fetchCheckStatus',
+      )
+      const payload = parseJsonObject(res.stdout, 'fetchCheckStatus')
+      const rawRuns = payload.check_runs
+      if (!Array.isArray(rawRuns)) {
+        return {
+          headSha,
+          ciPassed: false,
+          state: 'unknown',
+          summary: sanitizeSummary('GitHub check-runs response was missing check_runs array.', 240),
+          checkCount: 0,
+          recordedAt,
+        }
+      }
+
+      const runs: Array<{ name: string; status: string; conclusion: string | null }> = []
+      for (const item of rawRuns) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return {
+            headSha,
+            ciPassed: false,
+            state: 'unknown',
+            summary: sanitizeSummary('GitHub check-runs response contained invalid entry.', 240),
+            checkCount: rawRuns.length,
+            recordedAt,
+          }
+        }
+        const entry = item as Record<string, unknown>
+        const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+        // Exclude Watchhouse's own peer-review status/checks if ever surfaced as check-runs.
+        if (name === 'dam/peer-review' || name.startsWith('dam/')) continue
+        const status = typeof entry.status === 'string' ? entry.status.toLowerCase() : ''
+        const conclusion =
+          typeof entry.conclusion === 'string' ? entry.conclusion.toLowerCase() : null
+        runs.push({ name: name || 'unnamed-check', status, conclusion })
+      }
+
+      if (runs.length === 0) {
+        return {
+          headSha,
+          ciPassed: false,
+          state: 'unknown',
+          summary: sanitizeSummary('No CI check runs found for commit.', 240),
+          checkCount: 0,
+          recordedAt,
+        }
+      }
+
+      const passingConclusions = new Set(['success', 'neutral', 'skipped'])
+      const failedRuns = runs.filter(
+        (r) =>
+          r.status === 'completed' &&
+          (r.conclusion === null || !passingConclusions.has(r.conclusion)),
+      )
+      if (failedRuns.length > 0) {
+        const names = failedRuns.map((r) => `${r.name} (${r.conclusion ?? 'no conclusion'})`).join(', ')
+        return {
+          headSha,
+          ciPassed: false,
+          state: 'failed',
+          summary: sanitizeSummary(
+            `CI failed (${failedRuns.length}/${runs.length}): ${names}`,
+            240,
+          ),
+          checkCount: runs.length,
+          recordedAt,
+        }
+      }
+
+      const pendingRuns = runs.filter((r) => r.status === 'queued' || r.status === 'in_progress')
+      if (pendingRuns.length > 0) {
+        const names = pendingRuns.map((r) => `${r.name} (${r.status})`).join(', ')
+        return {
+          headSha,
+          ciPassed: false,
+          state: 'pending',
+          summary: sanitizeSummary(
+            `CI pending (${pendingRuns.length}/${runs.length}): ${names}`,
+            240,
+          ),
+          checkCount: runs.length,
+          recordedAt,
+        }
+      }
+
+      if (
+        runs.every(
+          (r) => r.status === 'completed' && r.conclusion !== null && passingConclusions.has(r.conclusion),
+        )
+      ) {
+        return {
+          headSha,
+          ciPassed: true,
+          state: 'passed',
+          summary: sanitizeSummary(
+            `CI passed (${runs.length}/${runs.length} checks completed successfully).`,
+            240,
+          ),
+          checkCount: runs.length,
+          recordedAt,
+        }
+      }
+
+      return {
+        headSha,
+        ciPassed: false,
+        state: 'unknown',
+        summary: sanitizeSummary(`CI status could not be determined (${runs.length} checks).`, 240),
+        checkCount: runs.length,
+        recordedAt,
       }
     },
 

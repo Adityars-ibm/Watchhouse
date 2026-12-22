@@ -203,6 +203,7 @@ const ROOMS_DECISION_RE = /^\/api\/v1\/rooms\/([^/]+)\/decision$/
 const ROOMS_DEMO_FEEDBACK_RE = /^\/api\/v1\/rooms\/([^/]+)\/demo-feedback$/
 const DELIVERY_PR_VERDICTS_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/verdicts$/
 const DELIVERY_PR_QUEUE_MERGE_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/queue-merge$/
+const DELIVERY_PR_SYNC_CI_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/sync-ci$/
 const DELIVERY_TRACE_ARCHIVE_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/archive$/
 const DELIVERY_TRACE_ROLLBACK_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/rollback$/
 const RESEARCH_FEED_PRECHECK_RE = /^\/api\/v1\/research\/feeds\/([^/]+)\/precheck$/
@@ -1432,6 +1433,30 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         const body = await readJsonBody(req)
         const parsed = validateSubmitVerdictRequest(body)
         sendJson(res, 200, await options.delivery.submitVerdict(prId, parsed, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const deliverySyncCiMatch = DELIVERY_PR_SYNC_CI_RE.exec(pathname)
+    if (deliverySyncCiMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const prId = decodePathParam(deliverySyncCiMatch[1], 'prId')
+        sendJson(res, 200, await options.delivery.syncPrCi(prId, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }

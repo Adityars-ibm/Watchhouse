@@ -103,6 +103,15 @@ export type Step = {
   run?: string
   output?: string
 }
+export type GoalLinks = {
+  repo?: string
+  issueNumber?: number
+  issueUrl?: string
+  specPrNumber?: number
+  specPrUrl?: string
+  implPrNumber?: number
+  implPrUrl?: string
+}
 export type Goal = {
   provider: import('./onboarding-v1.ts').RuntimeProvider
   id: string
@@ -126,6 +135,7 @@ export type Goal = {
   pending?: string
   rationale?: string
   created: number
+  links?: GoalLinks
 }
 export type ManagerView = {
   provider: Goal['provider']
