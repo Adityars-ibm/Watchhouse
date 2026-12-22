@@ -11,10 +11,10 @@ import {
   ShieldAlert,
 } from 'lucide-react'
 import {
-  behaviorMismatchDriftFixture,
   memoryFixture,
   replacementHandoffFixture,
   untrustedLessonFixture,
+  behaviorMismatchDriftFixture,
 } from '../../contracts/memory-fixtures.ts'
 import type {
   DriftConflict,
@@ -24,6 +24,11 @@ import type {
   OnboardingReport,
   RecallBundle,
 } from '../../contracts/memory-v1.ts'
+import { registryClient } from '../registry/client.ts'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
+import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
 import { Panel } from './Panel'
 import { ApiError, httpsUrl } from './shared'
 import { createPrivateNote, loadLive, type Scope } from './client'
@@ -42,15 +47,41 @@ const fixtures: Record<string, () => MemorySnapshot> = {
   'Untrusted lesson': untrustedLessonFixture,
   'Code vs. spec drift': behaviorMismatchDriftFixture,
 }
-const dateFormat = new Intl.DateTimeFormat('en', {
-  day: 'numeric',
-  month: 'short',
-  year: 'numeric',
-  timeZone: 'UTC',
-})
-function date(value: string | number) {
-  return dateFormat.format(new Date(value))
+
+type AgentInfo = {
+  name: string
+  role?: string
 }
+
+function formatAgentLabel(bindingId: string, agentInfo: Map<string, AgentInfo>): string {
+  const info = agentInfo.get(bindingId)
+  if (!info) return bindingId
+  return info.role ? `${info.name} (${info.role})` : info.name
+}
+
+const memoryLayersHelp = (
+  <div>
+    <strong>Four memory layers</strong>
+    <ul style={{ margin: '6px 0 0', paddingLeft: 16 }}>
+      <li>
+        <strong>Private notes:</strong> Working notes for one agent. Expire
+        after 30 days and are excluded from replacement handoffs.
+      </li>
+      <li>
+        <strong>Assignment handoffs:</strong> Verified progress, dead ends, and
+        next checks passed to the next agent on a task.
+      </li>
+      <li>
+        <strong>Project decisions:</strong> Approved decisions and failed
+        experiments scoped to this project.
+      </li>
+      <li>
+        <strong>Organization lessons:</strong> Reviewed lessons safe to reuse
+        across projects.
+      </li>
+    </ul>
+  </div>
+)
 
 function Citation({ source }: { source: MemorySourceRef }) {
   return (
@@ -63,7 +94,7 @@ function Citation({ source }: { source: MemorySourceRef }) {
       ) : (
         <span>{source.label}</span>
       )}
-      <time dateTime={source.recordedAt}>{date(source.recordedAt)}</time>
+      <Timestamp value={source.recordedAt} />
     </span>
   )
 }
@@ -73,10 +104,15 @@ function Drift({ conflict: d }: { conflict: DriftConflict }) {
       <div className="mem-line">
         <GitCompareArrows aria-hidden="true" />
         Code vs. spec drift{' '}
+        <HelpTip
+          label="About code vs. spec drift"
+          align="left"
+          content="Observed code behavior differs from the approved spec. Drift stays flagged as unresolved until a reviewer updates either the code or the spec."
+        />
         <span className="mem-tag mem-warning">Unresolved</span>
       </div>
       <h2>{d.title}</h2>
-      <p>{d.summary}</p>
+      <MarkdownBlock content={d.summary} />
       <div className="mem-comparison">
         <div>
           <b>Observed code</b>
@@ -118,7 +154,9 @@ function Onboarding({ report: r }: { report: OnboardingReport }) {
         <BookOpen aria-hidden="true" />
         <h2>Onboarding report</h2>
       </div>
-      <small>Read-only · Scanned {date(r.scannedAt)}</small>
+      <small>
+        Read-only · Scanned <Timestamp value={r.scannedAt} />
+      </small>
       <Facts title="Architecture" items={r.architectureSummary} />
       <Facts title="Dependencies" items={r.dependencies} />
       <Facts title="Test entry points" items={r.testEntryPoints} />
@@ -136,10 +174,12 @@ function RecordCard({
   record: r,
   nowMs,
   records,
+  agentInfo,
 }: {
   record: MemoryRecord
   nowMs: number
   records: Map<string, MemoryRecord>
+  agentInfo: Map<string, AgentInfo>
 }) {
   function related(label: string, id: string | null) {
     if (!id) return null
@@ -155,6 +195,9 @@ function RecordCard({
       </div>
     )
   }
+  const resolvedAgent = r.bindingId
+    ? formatAgentLabel(r.bindingId, agentInfo)
+    : null
   return (
     <article
       id={'memory-' + r.id}
@@ -163,7 +206,11 @@ function RecordCard({
     >
       <div className="mem-line">
         <b>{layers[r.layer]}</b>
-        {r.bindingId && <span className="mem-tag">Agent {r.bindingId}</span>}
+        {r.bindingId && (
+          <span className="mem-tag" title={r.bindingId}>
+            Agent {resolvedAgent}
+          </span>
+        )}
         {r.assignmentId && (
           <span className="mem-tag">Assignment {r.assignmentId}</span>
         )}
@@ -176,7 +223,7 @@ function RecordCard({
         {r.trustStatus === 'untrusted_evidence' ? (
           <span className="mem-tag mem-warning">
             <ShieldAlert aria-hidden="true" />
-            Untrusted evidence · Policy writes blocked
+            Untrusted external evidence · Read-only
           </span>
         ) : (
           <span
@@ -188,14 +235,15 @@ function RecordCard({
             {r.trustStatus === 'reviewed' ? 'Reviewed' : 'Superseded'}
           </span>
         )}
-        <time dateTime={r.createdAt}>{date(r.createdAt)}</time>
+        <Timestamp value={r.createdAt} />
       </div>
       <h2>{r.title}</h2>
-      <p>{r.summary}</p>
+      <MarkdownBlock content={r.summary} />
       {r.layer === 'private_note' && (
         <div className="mem-line mem-expiry">
           <Clock3 aria-hidden="true" />
-          {expiryLabel(r, nowMs)} · {date(expiresAtMs(r))} UTC
+          <span>{expiryLabel(r, nowMs)}</span>
+          <Timestamp value={expiresAtMs(r)} />
         </div>
       )}
       {related('Supersedes', r.supersedesId)}
@@ -224,6 +272,36 @@ function RecordCard({
           {r.confidence} confidence{r.reviewedBy && ' · ' + r.reviewedBy}
         </small>
       </div>
+      <div style={{ marginTop: 10 }}>
+        <TechDetails label="Technical details">
+          <div>
+            Record ID: <code>{r.id}</code>
+          </div>
+          {r.bindingId && (
+            <div>
+              Agent binding ID: <code>{r.bindingId}</code>
+            </div>
+          )}
+          {r.assignmentId && (
+            <div>
+              Assignment ID: <code>{r.assignmentId}</code>
+            </div>
+          )}
+          {r.supersedesId && (
+            <div>
+              Supersedes ID: <code>{r.supersedesId}</code>
+            </div>
+          )}
+          {r.supersededById && (
+            <div>
+              Superseded by ID: <code>{r.supersededById}</code>
+            </div>
+          )}
+          {r.policyWriteBlocked && (
+            <div>Policy updates from this record are disabled.</div>
+          )}
+        </TechDetails>
+      </div>
     </article>
   )
 }
@@ -234,10 +312,14 @@ function Results({
   result,
   scope,
   layer,
+  live,
+  agentInfo,
 }: {
   result: Result
   scope: Scope
   layer: string
+  live: boolean
+  agentInfo: Map<string, AgentInfo>
 }) {
   const { data, receivedAt } = result
   const snapshotMs = Date.parse(
@@ -261,7 +343,9 @@ function Results({
     (r) => (layer === 'all' || r.layer === layer) && expiresAtMs(r) > nowMs,
   )
   const records = new Map(rows.map((r) => [r.id, r]))
-  const reports = 'onboardingReports' in scoped ? scoped.onboardingReports : []
+  // In live mode, onboarding reports live inside the single collapsible ReviewHistory section.
+  const reports =
+    !live && 'onboardingReports' in scoped ? scoped.onboardingReports : []
   const conflicts = scoped.driftConflicts.filter(
     (d) => d.status === 'unresolved',
   )
@@ -297,7 +381,13 @@ function Results({
       <div className={reports.length ? 'mem-columns' : ''}>
         <div className="mem-stack">
           {rows.map((r) => (
-            <RecordCard key={r.id} record={r} records={records} nowMs={nowMs} />
+            <RecordCard
+              key={r.id}
+              record={r}
+              records={records}
+              nowMs={nowMs}
+              agentInfo={agentInfo}
+            />
           ))}
           {!rows.length && (
             <p className="mem-card">No matching records in this project.</p>
@@ -319,11 +409,13 @@ function PrivateNoteForm({
   projectId,
   defaultBindingId,
   bindings,
+  agentInfo,
   onSaved,
 }: {
   projectId: string
   defaultBindingId: string
   bindings: string[]
+  agentInfo: Map<string, AgentInfo>
   onSaved: (bindingId: string) => void
 }) {
   const listId = useId()
@@ -342,7 +434,7 @@ function PrivateNoteForm({
     const trimmedSummary = summary.trim()
     if (!trimmedBinding || !trimmedTitle || !trimmedSummary) {
       setStatus('')
-      setNoteError('Binding ID, title, and summary are required.')
+      setNoteError('Agent, title, and summary are required.')
       return
     }
     abortRef.current?.abort()
@@ -379,6 +471,9 @@ function PrivateNoteForm({
       if (!controller.signal.aborted) setSaving(false)
     }
   }
+  const selectedName = bindingId.trim()
+    ? agentInfo.get(bindingId.trim())
+    : undefined
   return (
     <details className="mem-card" style={{ marginBottom: 16 }}>
       <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
@@ -389,23 +484,40 @@ function PrivateNoteForm({
         style={{ gap: 10, marginTop: 12 }}
         onSubmit={handleSubmit}
       >
-        <p style={{ margin: 0 }}>
-          Private notes expire after 30 days and are excluded from replacement
-          recall.
+        <p className="mem-line" style={{ margin: 0 }}>
+          <span>
+            Private notes expire after 30 days and are excluded from replacement
+            recall.
+          </span>
+          <HelpTip
+            label="About private notes"
+            align="left"
+            content="Private notes stay scoped to a single agent and project. They are automatically purged after 30 days and never appear in replacement handoff bundles."
+          />
         </p>
         <label className="mem-stack" style={{ gap: 4 }}>
-          <span>Binding ID</span>
+          <span>Agent</span>
           <input
             type="text"
             list={listId}
             value={bindingId}
             onChange={(e) => setBindingId(e.target.value)}
-            placeholder="agent-binding-id"
+            placeholder="Select or enter an agent"
             required
           />
+          {selectedName && (
+            <small className="muted">
+              Selected: {selectedName.name}
+              {selectedName.role ? ` (${selectedName.role})` : ''}
+            </small>
+          )}
           <datalist id={listId}>
             {bindings.map((id) => (
-              <option key={id} value={id} />
+              <option
+                key={id}
+                value={id}
+                label={formatAgentLabel(id, agentInfo)}
+              />
             ))}
           </datalist>
         </label>
@@ -467,11 +579,13 @@ function Browser({
     bindingId: '',
   })
   const [seenBindings, setSeenBindings] = useState<string[]>([])
+  const [agentInfo, setAgentInfo] = useState<Map<string, AgentInfo>>(
+    () => new Map(),
+  )
   const [draft, setDraft] = useState('')
   const [layer, setLayer] = useState('all')
   const [error, setError] = useState('')
   const [authRequired, setAuthRequired] = useState(false)
-  const [authBusy, setAuthBusy] = useState(false)
   const [result, setResult] = useState<Result | null>(null)
   function change(next: Scope) {
     setResult(null)
@@ -497,6 +611,29 @@ function Browser({
         a.localeCompare(b),
       )
     : seenBindings
+  useEffect(() => {
+    if (!live || authRequired) return
+    const controller = new AbortController()
+    void registryClient(controller.signal)
+      .load()
+      .then((snap) => {
+        if (controller.signal.aborted) return
+        const profiles = new Map(snap.profiles.map((pr) => [pr.id, pr.name]))
+        const discovered = new Map(
+          snap.discoveredAgents.map((a) => [a.damAgentId, a.displayLabel]),
+        )
+        const next = new Map<string, AgentInfo>()
+        for (const b of snap.bindings) {
+          const name = profiles.get(b.profileId) ?? discovered.get(b.damAgentId)
+          if (name) next.set(b.bindingId, { name, role: b.role })
+        }
+        setAgentInfo(next)
+      })
+      .catch(() => {
+        // Non-fatal: fall back to raw binding IDs if registry lookup fails.
+      })
+    return () => controller.abort()
+  }, [live, authRequired])
   useEffect(() => {
     if (fixture) {
       recordBindings(fixture.data, scope.projectId)
@@ -533,7 +670,8 @@ function Browser({
         setProjects([])
         setSeenBindings([])
         setDraft('')
-        setAuthRequired(err instanceof ApiError && err.status === 401)
+        const is401 = err instanceof ApiError && err.status === 401
+        setAuthRequired(is401)
         setError(
           err instanceof ApiError
             ? err.message
@@ -541,13 +679,20 @@ function Browser({
         )
       })
     return () => controller.abort()
-  }, [scope, fixture])
+  }, [scope, fixture, initialProject])
+  const fallbackReports =
+    live && result?.data && 'onboardingReports' in result.data
+      ? result.data.onboardingReports.filter(
+          (r) => r.projectId === scope.projectId,
+        )
+      : []
   return (
     <div className="mem-browser">
       {live && !scope.recall && scope.projectId && projects.length > 0 && !error && (
         <ReviewHistory
           key={'review-' + scope.projectId}
           projectId={scope.projectId}
+          fallbackReports={fallbackReports}
           onDenied={() => {
             setResult(null)
             setProjects([])
@@ -574,6 +719,11 @@ function Browser({
                 </button>
               ))}
             </div>
+            <HelpTip
+              label="About replacement recall"
+              align="left"
+              content="Project memory shows all active records for this project. Replacement recall builds a safe handoff bundle for an incoming agent and always excludes private notes."
+            />
             <select
               aria-label="Memory project"
               value={scope.projectId}
@@ -592,21 +742,27 @@ function Browser({
                 </option>
               ))}
             </select>
-            <select
-              aria-label="Memory layer"
-              value={layer}
-              onChange={(e) => setLayer(e.target.value)}
-            >
-              <option value="all">All layers</option>
-              {Object.entries(layers).map(
-                ([id, name]) =>
-                  (!scope.recall || id !== 'private_note') && (
-                    <option key={id} value={id}>
-                      {name}
-                    </option>
-                  ),
-              )}
-            </select>
+            <span className="mem-line" style={{ gap: 4 }}>
+              <select
+                aria-label="Memory layer"
+                value={layer}
+                onChange={(e) => setLayer(e.target.value)}
+              >
+                <option value="all">All layers</option>
+                {Object.entries(layers).map(
+                  ([id, name]) =>
+                    (!scope.recall || id !== 'private_note') && (
+                      <option key={id} value={id}>
+                        {name}
+                      </option>
+                    ),
+                )}
+              </select>
+              <HelpTip
+                label="About the 4 memory layers"
+                content={memoryLayersHelp}
+              />
+            </span>
             {!scope.recall && (
               <select
                 aria-label="Memory agent"
@@ -618,7 +774,7 @@ function Browser({
                 <option value="">All agents</option>
                 {bindingOptions.map((id) => (
                   <option key={id} value={id}>
-                    {id}
+                    {formatAgentLabel(id, agentInfo)}
                   </option>
                 ))}
               </select>
@@ -668,6 +824,7 @@ function Browser({
           projectId={scope.projectId}
           defaultBindingId={scope.bindingId ?? ''}
           bindings={bindingOptions}
+          agentInfo={agentInfo}
           onSaved={(savedBinding) => {
             setSeenBindings((prev) =>
               [...new Set([...prev, savedBinding])].sort((a, b) =>
@@ -680,65 +837,24 @@ function Browser({
       )}
       {error ? (
         <div className="mem-stack">
-          <p role="alert" className="mem-card mem-caution">
-            {error}
-          </p>
-          {live && authRequired && (
-            <form
-              className="rc-login rc-panel"
-              autoComplete="off"
-              onSubmit={async (e) => {
-                e.preventDefault()
-                if (authBusy) return
-                const input = e.currentTarget.querySelector('input')
-                if (!input) return
-                const secret = input.value
-                input.value = ''
-                if (!secret) return
-                setAuthBusy(true)
-                try {
-                  const res = await fetch('/api/v1/auth/session', {
-                    method: 'POST',
-                    cache: 'no-store',
-                    credentials: 'same-origin',
-                    redirect: 'error',
-                    headers: { Authorization: 'Bearer ' + secret },
-                  })
-                  if (res.status === 200 || res.status === 204) {
-                    setAuthRequired(false)
-                    change({
-                      projectId: '',
-                      query: '',
-                      recall: false,
-                      bindingId: '',
-                    })
-                  } else if (res.status === 401 || res.status === 403) {
-                    setError(
-                      'Invalid owner secret or request rejected. Try again.',
-                    )
-                  } else {
-                    setError('Unable to start owner session.')
-                  }
-                } catch {
-                  setError('Unable to reach Watchhouse backend.')
-                } finally {
-                  setAuthBusy(false)
-                }
+          {live && authRequired ? (
+            <OwnerAuthPrompt
+              title="Sign in to view team memory"
+              description="Enter your local owner secret to load live handoffs, decisions, and evidence for your projects."
+              onSignedIn={() => {
+                setAuthRequired(false)
+                change({
+                  projectId: '',
+                  query: '',
+                  recall: false,
+                  bindingId: '',
+                })
               }}
-            >
-              <label>
-                Owner secret
-                <input
-                  type="password"
-                  autoComplete="off"
-                  required
-                  disabled={authBusy}
-                />
-              </label>
-              <button className="btn primary" disabled={authBusy}>
-                Start owner session
-              </button>
-            </form>
+            />
+          ) : (
+            <p role="alert" className="mem-card mem-caution">
+              {error}
+            </p>
           )}
         </div>
       ) : !result ? (
@@ -746,7 +862,13 @@ function Browser({
       ) : !projects.length ? (
         <p role="status">No projects available.</p>
       ) : (
-        <Results result={result} scope={scope} layer={layer} />
+        <Results
+          result={result}
+          scope={scope}
+          layer={layer}
+          live={live}
+          agentInfo={agentInfo}
+        />
       )}
     </div>
   )

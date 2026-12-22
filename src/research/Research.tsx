@@ -25,6 +25,10 @@ import type {
   ReviewerScorecard,
 } from '../../contracts/research-v1.ts'
 import { Panel } from '../memory/Panel.tsx'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
 import { createResearchClient, ResearchApiError } from './client.ts'
 import {
   loadResearchFixture,
@@ -39,18 +43,25 @@ import {
   usagePercent,
 } from './validation.ts'
 
-const utcFormat = new Intl.DateTimeFormat('en-GB', {
-  day: 'numeric',
-  month: 'short',
-  year: 'numeric',
-  hour: '2-digit',
-  minute: '2-digit',
-  timeZone: 'UTC',
-})
-
-function Timestamp({ at }: { at: string }) {
-  return <time dateTime={at}>{utcFormat.format(Date.parse(at))} UTC</time>
+const autonomyLabels: Record<ResearchFeedConfig['autonomyRequired'], string> = {
+  1: 'On-demand checks (L1)',
+  4: 'Scheduled checks (L4)',
 }
+
+const riceFormulaHelp = (
+  <span>
+    RICE score = <strong>(Reach × Impact × Confidence) / Effort</strong>. Higher
+    scores sort first. Effort must be greater than zero.
+  </span>
+)
+
+const planningRoomHelp = (
+  <span>
+    External research signals are untrusted evidence, so shortlisted pitches
+    always go through a Planning Room for team review before any code work
+    starts.
+  </span>
+)
 
 function MeterBar({
   label,
@@ -132,7 +143,7 @@ function BudgetCard({
       <div className="research-line spread">
         <div className="research-line">
           <span className="research-chip">{projectName}</span>
-          <code className="research-mono muted">{budget.weekKey}</code>
+          <span className="muted">Weekly budget window</span>
         </div>
         {atCap ? (
           <span className="research-badge research-badge-danger">
@@ -273,6 +284,12 @@ function BudgetCard({
           )}
         </div>
       )}
+
+      <TechDetails label="Technical details">
+        <div>
+          Week key: <code>{budget.weekKey}</code>
+        </div>
+      </TechDetails>
     </article>
   )
 }
@@ -301,9 +318,12 @@ function FeedCard({
               : 'research-badge-autonomy-1')
           }
         >
-          Autonomy L{feed.autonomyRequired} ·{' '}
-          {feed.autonomyRequired === 4 ? 'Scheduled' : 'On-demand'}
+          {autonomyLabels[feed.autonomyRequired]}
         </span>
+        <HelpTip
+          label="About check autonomy levels"
+          content="On-demand checks (L1) only run when requested. Scheduled checks (L4) run automatically on a cadence and still skip unchanged sources."
+        />
       </div>
 
       <h3>{feed.name}</h3>
@@ -329,17 +349,23 @@ function FeedCard({
       </div>
 
       <div className="research-line spread research-feed-foot muted">
-        <span className="research-mono">
-          Hash: {feed.lastContentHash ?? 'none'}
-        </span>
         <small>
           {feed.lastCheckedAt ? (
-            <Timestamp at={feed.lastCheckedAt} />
+            <>
+              Last checked <Timestamp value={feed.lastCheckedAt} />
+            </>
           ) : (
             'Never checked'
           )}
         </small>
       </div>
+
+      <TechDetails label="Technical details">
+        <div>
+          Content fingerprint:{' '}
+          <code>{feed.lastContentHash ?? 'none recorded'}</code>
+        </div>
+      </TechDetails>
     </article>
   )
 }
@@ -384,7 +410,10 @@ function PitchCard({
           className="research-score"
           aria-label={`RICE score ${pitch.score}`}
         >
-          <span>RICE</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            RICE
+            <HelpTip label="RICE score formula" content={riceFormulaHelp} />
+          </span>
           <strong>{pitch.score}</strong>
         </div>
       </div>
@@ -398,11 +427,12 @@ function PitchCard({
         </span>
         <span className="research-badge research-badge-lock">
           <LockKeyhole aria-hidden="true" />
-          Planning only · Direct impl blocked
+          Needs Planning Room review
         </span>
-        <span className="research-mono muted research-key">
-          {pitch.normalizedSignalKey}
-        </span>
+        <HelpTip
+          label="Why shortlisted pitches go to Planning Rooms"
+          content={planningRoomHelp}
+        />
       </div>
 
       {isReconsideration && pitch.linkedDecisionId && (
@@ -410,12 +440,11 @@ function PitchCard({
           <Link2 aria-hidden="true" />
           <div>
             <strong>
-              Repeated discovery — linked to prior declined decision
+              Repeated discovery — linked to a prior declined decision
             </strong>
             <p>
-              Linked decision:{' '}
-              <code className="research-mono">{pitch.linkedDecisionId}</code> ·
-              Corroborated instead of creating a duplicate delivery issue.
+              Corroborated against the previous decision instead of creating a
+              duplicate delivery issue.
             </p>
           </div>
         </div>
@@ -463,21 +492,45 @@ function PitchCard({
 
       <dl className="research-rice-grid">
         <div>
-          <dt>Reach</dt>
+          <dt>
+            Reach{' '}
+            <HelpTip
+              label="About Reach"
+              content="How many users, teams, or workflows benefit from this change."
+            />
+          </dt>
           <dd className="research-mono">{pitch.reach}</dd>
         </div>
         <div>
-          <dt>Impact</dt>
+          <dt>
+            Impact{' '}
+            <HelpTip
+              label="About Impact"
+              content="Estimated improvement per affected user or workflow."
+            />
+          </dt>
           <dd className="research-mono">{pitch.impact}</dd>
         </div>
         <div>
-          <dt>Confidence</dt>
+          <dt>
+            Confidence{' '}
+            <HelpTip
+              label="About Confidence"
+              content="How certain the team is in the reach and impact estimates."
+            />
+          </dt>
           <dd className="research-mono">
             {Math.round(pitch.confidence * 100)}%
           </dd>
         </div>
         <div>
-          <dt>Effort</dt>
+          <dt>
+            Effort{' '}
+            <HelpTip
+              label="About Effort"
+              content="Relative engineering work required to test or build the change. Must be greater than 0."
+            />
+          </dt>
           <dd className="research-mono">{pitch.effort}</dd>
         </div>
         <div className="research-rice-wide">
@@ -515,9 +568,20 @@ function PitchCard({
           ))}
         </div>
         <small className="muted">
-          <Timestamp at={pitch.createdAt} />
+          <Timestamp value={pitch.createdAt} />
         </small>
       </div>
+
+      <TechDetails label="Technical details">
+        <div>
+          Signal key: <code>{pitch.normalizedSignalKey}</code>
+        </div>
+        {pitch.linkedDecisionId && (
+          <div>
+            Linked decision ID: <code>{pitch.linkedDecisionId}</code>
+          </div>
+        )}
+      </TechDetails>
     </article>
   )
 }
@@ -544,8 +608,12 @@ function ScorecardCard({
           </span>
           <span className="research-badge research-badge-lock">
             <LockKeyhole aria-hidden="true" />
-            autoPromotionAllowed: false
+            No auto-promotion
           </span>
+          <HelpTip
+            label="About reviewer scorecards"
+            content="Evaluation metrics are strictly advisory for owner coaching. They never automatically expand reviewer authority or bypass peer-review gates."
+          />
         </div>
       </div>
 
@@ -711,7 +779,7 @@ function ResearchWorkspace({
                 </span>
               )}
               <span className="muted">
-                Snapshot <Timestamp at={data.snapshotAt} />
+                Snapshot <Timestamp value={data.snapshotAt} />
               </span>
             </>
           ) : null}
@@ -742,60 +810,24 @@ function ResearchWorkspace({
         </div>
       </div>
 
-      {error && (
+      {error && error.status !== 401 && (
         <div role="alert" className="research-banner research-banner-danger">
           <AlertOctagon aria-hidden="true" />
           <div>
             <strong>{error.message}</strong>
             {live && (
-              <p>
-                No fixture fallback is shown in live mode. Confirm server
-                connection or owner session and retry.
-              </p>
+              <p>Check your server connection and try again.</p>
             )}
           </div>
         </div>
       )}
 
       {live && error?.status === 401 && (
-        <form
-          className="research-login"
-          autoComplete="off"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (busy) return
-            const input = e.currentTarget.querySelector('input')
-            if (!input) return
-            const secret = input.value
-            input.value = ''
-            if (secret) {
-              void load((signal) => client.session(secret, signal))
-            }
-          }}
-        >
-          <h3>Owner session required</h3>
-          <p className="muted">
-            Enter the Watchhouse owner secret to start a same-origin{' '}
-            <code>HttpOnly</code> session. The secret is never saved in browser
-            storage.
-          </p>
-          <div className="research-line">
-            <label htmlFor="research-owner-secret">
-              Owner secret
-              <input
-                id="research-owner-secret"
-                type="password"
-                autoComplete="off"
-                required
-                disabled={busy}
-                placeholder="Paste owner secret"
-              />
-            </label>
-            <button className="btn primary" disabled={busy}>
-              Start owner session
-            </button>
-          </div>
-        </form>
+        <OwnerAuthPrompt
+          title="Sign in to view live research"
+          description="Enter your local owner secret to inspect feed prechecks, shortlisted pitches, pitch caps, and reviewer scorecards."
+          onSignedIn={() => void load()}
+        />
       )}
 
       {view && (
@@ -829,6 +861,10 @@ function ResearchWorkspace({
               <h2>
                 <Gauge aria-hidden="true" />
                 Hybrid budget usage &amp; pitch caps
+                <HelpTip
+                  label="About open and weekly pitch caps"
+                  content="Each project defaults to 20 open and 20 weekly pitches. Once a cap is reached, new pitches wait in backlog overflow instead of starting delivery."
+                />
               </h2>
               <span className="muted">
                 Default max 20 open &amp; 20 weekly pitches per project
@@ -867,9 +903,13 @@ function ResearchWorkspace({
               <h2>
                 <Radio aria-hidden="true" />
                 Feed precheck status
+                <HelpTip
+                  label="About quiet-source prechecks"
+                  content="Before running research, Watchhouse checks whether a source changed since the last check. Unchanged sources are marked quiet and submit 0 new runs to save budget."
+                />
               </h2>
               <span className="muted">
-                L1 on-demand · L4 scheduled · Unchanged hash submits 0 runs
+                Unchanged sources skip new runs to avoid duplicate work
               </span>
             </div>
             {view.feeds.length === 0 ? (
@@ -897,9 +937,18 @@ function ResearchWorkspace({
               <h2>
                 <FlaskConical aria-hidden="true" />
                 RICE-scored shortlist &amp; backlog
+                <HelpTip
+                  label="About RICE scoring and Planning Rooms"
+                  content={
+                    <div>
+                      <p style={{ margin: '0 0 6px' }}>{riceFormulaHelp}</p>
+                      <p style={{ margin: 0 }}>{planningRoomHelp}</p>
+                    </div>
+                  }
+                />
               </h2>
               <span className="muted">
-                Sorted by (Reach × Impact × Confidence) / Effort · Effort &gt; 0
+                Shortlisted pitches enter Planning Rooms before any build starts
               </span>
             </div>
             {view.pitches.length === 0 ? (
@@ -1001,7 +1050,7 @@ export function Research({
       onScenario={(next) => setScenario(next as ResearchFixtureName)}
       subtitle={
         live
-          ? 'Quiet-source prechecks, RICE-scored shortlist, caps, and advisory-only scorecards synced from /api/v1/research.'
+          ? 'Quiet-source prechecks, RICE-scored shortlist, pitch caps, and advisory-only reviewer scorecards.'
           : 'Preview all five bounded research scenarios offline. External signals remain untrusted and planning-only.'
       }
     >
