@@ -555,6 +555,10 @@ function RoomDetail({
     { tab: 'inbox', projectId: room.projectId },
     window.location.search,
   )}`
+  const officeHref = `${window.location.pathname}${serializeNavSearch(
+    { tab: 'office', projectId: room.projectId },
+    window.location.search,
+  )}`
 
   return (
     <article className="rooms-detail" aria-labelledby={`room-title-${room.id}`}>
@@ -864,6 +868,33 @@ function RoomDetail({
                   intents={room.issueIntents}
                   agentNames={agentNames}
                 />
+                {room.kind === 'planning' &&
+                  room.decision.outcome === 'accept' && (
+                    <div className="rooms-next-step-banner" role="status">
+                      <div className="rooms-next-step-copy">
+                        <CheckCircle2 aria-hidden="true" />
+                        <div>
+                          <strong>Next step</strong>
+                          <p>
+                            Plan accepted — click + Draft spec at the top to
+                            draft an OpenSpec change, or open Office → Manager
+                            to run automated cycles.
+                          </p>
+                        </div>
+                      </div>
+                      <a
+                        href={officeHref}
+                        className="btn rooms-next-step-btn"
+                        onClick={(e) => {
+                          e.preventDefault()
+                          window.history.pushState(null, '', officeHref)
+                          window.dispatchEvent(new PopStateEvent('popstate'))
+                        }}
+                      >
+                        Open Office → Manager
+                      </a>
+                    </div>
+                  )}
               </>
             )}
           </div>
@@ -1617,6 +1648,7 @@ function RoomsWorkspace({
                   !isBlindRound(activeRoom) && (
                     <section className="rooms-card">
                       <form
+                        className="rooms-decision-form"
                         onSubmit={(e) => {
                           e.preventDefault()
                           const form = new FormData(e.currentTarget)
@@ -1676,11 +1708,25 @@ function RoomsWorkspace({
                           })
                         }}
                       >
-                        <label>
-                          Decision rationale
-                          <input name="reason" required maxLength={500} />
-                        </label>
-                        <div className="rooms-line">
+                        <div className="rooms-decision-field">
+                          <div className="rooms-decision-label-row">
+                            <label htmlFor={`decision-reason-${activeRoom.id}`}>
+                              Decision rationale
+                            </label>
+                            <HelpTip
+                              label="Decision outcomes help"
+                              content="Accept queues one follow-up issue intent (planning rooms only) and unlocks Draft spec. Request more evidence asks the presenter to revise; Decline closes the pitch; Defer parks it for later. Meeting decisions never approve PRs."
+                            />
+                          </div>
+                          <input
+                            id={`decision-reason-${activeRoom.id}`}
+                            name="reason"
+                            required
+                            maxLength={500}
+                            placeholder="Summarize the rationale for your decision…"
+                          />
+                        </div>
+                        <div className="rooms-line rooms-decision-actions">
                           <button
                             className="btn"
                             disabled={busy}
@@ -1709,10 +1755,6 @@ function RoomsWorkspace({
                               ? 'Defer planning'
                               : 'Defer'}
                           </button>
-                          <HelpTip
-                            label="Decision outcomes help"
-                            content="Accept queues one follow-up issue intent (planning rooms only) and unlocks Draft spec. Request more evidence asks the presenter to revise; Decline closes the pitch; Defer parks it for later. Meeting decisions never approve PRs."
-                          />
                         </div>
                       </form>
                     </section>

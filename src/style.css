@@ -5686,3 +5686,93 @@ header.wh-app-header > .wh-app-controls {
     margin-left: auto;
   }
 }
+
+/* Rooms decision rationale spacing & post-accept Next step banner */
+.rooms-decision-form {
+  display: grid;
+  gap: 14px;
+}
+.rooms-decision-field {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.rooms-decision-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.rooms-decision-label-row label {
+  font-size: 13px;
+  font-weight: 620;
+  color: #e4e8f2;
+}
+.rooms-decision-field input {
+  width: 100%;
+  min-width: 0;
+}
+.rooms-decision-field input:focus-visible {
+  outline-offset: 2px;
+}
+.rooms-decision-actions {
+  margin-top: 2px;
+  gap: 10px;
+}
+.rooms-next-step-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  margin-top: 4px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid #57dfa04d;
+  border-left: 3px solid var(--green);
+  background: #111c19;
+  color: #e6f4ee;
+}
+.rooms-next-step-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+.rooms-next-step-copy > svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  margin-top: 2px;
+  color: var(--green);
+}
+.rooms-next-step-copy strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 680;
+  letter-spacing: 0.01em;
+  color: var(--green);
+  margin-bottom: 2px;
+}
+.rooms-next-step-copy p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.48;
+  color: #dcebe5;
+}
+.rooms-next-step-btn {
+  flex: 0 0 auto;
+  min-height: 34px;
+  padding: 6px 13px;
+  font-size: 12.5px;
+  font-weight: 620;
+  border-color: #57dfa05c;
+  background: #57dfa014;
+  color: #bff5dd;
+  white-space: nowrap;
+}
+.rooms-next-step-btn:hover:not(:disabled) {
+  background: #57dfa024;
+  border-color: #57dfa088;
+  color: #eafff5;
+}

@@ -40,9 +40,11 @@ import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
+import { parseNavState } from '../ui/navigation.ts'
 import {
   canReply,
   canVerify,
+  inboxCounts,
   validateInboxSnapshot,
 } from './validation.ts'
 import { simulateInbox } from './preview.ts'
@@ -268,11 +270,13 @@ type Decision = { request: OwnerInboxRequest; option?: DecisionOption }
 
 export function Inbox({
   back,
+  projectId,
   live: controlledLive,
   onLiveChange,
   onPendingCountChange,
 }: {
   back: () => void
+  projectId?: string
   live?: boolean
   onLiveChange?: (live: boolean) => void
   onPendingCountChange?: (count: number) => void
@@ -304,6 +308,7 @@ export function Inbox({
       <Queue
         key={live ? 'live' : scenario}
         live={live}
+        projectId={projectId}
         fixture={fixtures[scenario]}
         onPendingCountChange={onPendingCountChange}
       />
@@ -313,10 +318,12 @@ export function Inbox({
 
 function Queue({
   live,
+  projectId,
   fixture,
   onPendingCountChange,
 }: {
   live: boolean
+  projectId?: string
   fixture: () => OwnerInboxSnapshot
   onPendingCountChange?: (count: number) => void
 }) {
@@ -330,7 +337,12 @@ function Queue({
   const [dialogNote, setDialogNote] = useState('')
   const [draftNotes, setDraftNotes] = useState<Record<string, string>>({})
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
-  const [projectFilter, setProjectFilter] = useState('')
+  const [projectFilter, setProjectFilter] = useState(() => {
+    if (!live) return ''
+    return projectId !== undefined
+      ? projectId
+      : parseNavState(window.location.search).projectId
+  })
   const [priorityFilter, setPriorityFilter] = useState<
     OwnerInboxRequest['priority'] | 'all'
   >('all')
@@ -338,10 +350,37 @@ function Queue({
   const [mobileShowDetail, setMobileShowDetail] = useState(false)
   const current = useRef<AbortController | null>(null)
   const retryKeys = useRef(new Map<string, string>())
+  const prevPropProjectId = useRef<string | undefined>(projectId)
   const [focus, setFocus] = useState('')
   const [agentNames, setAgentNames] = useState<Map<string, string>>(
     () => new Map(),
   )
+
+  const strictlyScoped = live && Boolean(projectId)
+  const activeProjectId = strictlyScoped ? projectId! : projectFilter
+
+  useEffect(() => {
+    if (!live || projectId === undefined) return
+    if (prevPropProjectId.current === projectId) return
+    prevPropProjectId.current = projectId
+    setProjectFilter(projectId)
+    setSelectedId('')
+    setMobileShowDetail(false)
+    setDecision(null)
+    setDialogNote('')
+  }, [live, projectId])
+
+  useEffect(() => {
+    if (!live || projectId !== undefined) return
+    const handlePop = () => {
+      const next = parseNavState(window.location.search).projectId
+      setProjectFilter(next)
+      setSelectedId('')
+      setMobileShowDetail(false)
+    }
+    window.addEventListener('popstate', handlePop)
+    return () => window.removeEventListener('popstate', handlePop)
+  }, [live, projectId])
 
   useEffect(() => {
     if (focus) {
@@ -377,11 +416,22 @@ function Queue({
     return () => controller.abort()
   }, [live, authRequired])
 
-  function notifyCount(snapshot: OwnerInboxSnapshot) {
+  function notifyCount(snapshot: OwnerInboxSnapshot, filterProjectId = activeProjectId) {
     if (live && onPendingCountChange) {
-      onPendingCountChange(countPendingForBadge(snapshot.requests))
+      const relevant = filterProjectId
+        ? snapshot.requests.filter((r) => r.projectId === filterProjectId)
+        : snapshot.requests
+      onPendingCountChange(countPendingForBadge(relevant))
     }
   }
+
+  useEffect(() => {
+    if (!live || !data || !onPendingCountChange) return
+    const relevant = activeProjectId
+      ? data.requests.filter((r) => r.projectId === activeProjectId)
+      : data.requests
+    onPendingCountChange(countPendingForBadge(relevant))
+  }, [live, data, activeProjectId, onPendingCountChange])
 
   function openDecision(next: Decision) {
     setDialogNote(next.option ? (draftNotes[next.request.id] ?? '') : '')
@@ -507,17 +557,44 @@ function Queue({
     [data],
   )
 
-  const filteredRequests = useMemo(() => {
+  const scopedRequests = useMemo(() => {
     if (!data) return []
+    return activeProjectId
+      ? data.requests.filter((r) => r.projectId === activeProjectId)
+      : data.requests
+  }, [data, activeProjectId])
+
+  const scopedRequestIds = useMemo(
+    () => new Set(scopedRequests.map((r) => r.id)),
+    [scopedRequests],
+  )
+
+  const scopedReceipts = useMemo(() => {
+    if (!data) return []
+    return activeProjectId
+      ? data.receipts.filter((rec) => scopedRequestIds.has(rec.requestId))
+      : data.receipts
+  }, [data, activeProjectId, scopedRequestIds])
+
+  const scopedDigest = useMemo<OwnerInboxSnapshot['digest'] | null>(() => {
+    if (!data) return null
+    if (!activeProjectId) return data.digest
+    const counts = inboxCounts(scopedRequests)
+    return {
+      ...counts,
+      ordinaryBlockedCount: 0,
+    }
+  }, [data, activeProjectId, scopedRequests])
+
+  const filteredRequests = useMemo(() => {
     return sortRequests(
-      data.requests.filter(
+      scopedRequests.filter(
         (r) =>
           matchesStatusFilter(r.status, statusFilter) &&
-          (!projectFilter || r.projectId === projectFilter) &&
           (priorityFilter === 'all' || r.priority === priorityFilter),
       ),
     )
-  }, [data, statusFilter, projectFilter, priorityFilter])
+  }, [scopedRequests, statusFilter, priorityFilter])
 
   const actionableItems = useMemo(
     () => filteredRequests.filter((r) => isActionableStatus(r.status)),
@@ -546,11 +623,14 @@ function Queue({
   const selectedRequest =
     filteredRequests.find((r) => r.id === selectedId) ?? null
   const hasFilters = Boolean(
-    statusFilter !== 'all' || projectFilter || priorityFilter !== 'all',
+    statusFilter !== 'all' ||
+      (!strictlyScoped && projectFilter) ||
+      priorityFilter !== 'all',
   )
-  const requestById = data
-    ? new Map(data.requests.map((r) => [r.id, r]))
-    : new Map<string, OwnerInboxRequest>()
+  const requestById = useMemo(
+    () => new Map(scopedRequests.map((r) => [r.id, r])),
+    [scopedRequests],
+  )
 
   function handleSelectRow(id: string) {
     setSelectedId(id)
@@ -627,11 +707,11 @@ function Queue({
         />
       )}
 
-      {data && (
+      {data && scopedDigest && (
         <>
-          <Digest digest={data.digest} />
+          <Digest digest={scopedDigest} scoped={Boolean(activeProjectId)} />
 
-          {data.requests.length > 0 && (
+          {scopedRequests.length > 0 && (
             <div className="inbox-filterbar">
               <div
                 className="rooms-kind-filters"
@@ -639,10 +719,9 @@ function Queue({
                 aria-label="Filter requests by status"
               >
                 {STATUS_FILTERS.map((f) => {
-                  const count = data.requests.filter(
+                  const count = scopedRequests.filter(
                     (r) =>
                       matchesStatusFilter(r.status, f.id) &&
-                      (!projectFilter || r.projectId === projectFilter) &&
                       (priorityFilter === 'all' ||
                         r.priority === priorityFilter),
                   ).length
@@ -661,7 +740,7 @@ function Queue({
               </div>
 
               <div className="inbox-filter-selects">
-                {projectOptions.length > 0 && (
+                {!strictlyScoped && projectOptions.length > 0 && (
                   <select
                     aria-label="Filter requests by project"
                     value={projectFilter}
@@ -700,7 +779,7 @@ function Queue({
                     className="btn"
                     onClick={() => {
                       setStatusFilter('all')
-                      setProjectFilter('')
+                      if (!strictlyScoped) setProjectFilter('')
                       setPriorityFilter('all')
                       setMobileShowDetail(false)
                     }}
@@ -712,10 +791,14 @@ function Queue({
             </div>
           )}
 
-          {data.requests.length === 0 && (
-            <p className="empty">No owner requests.</p>
+          {scopedRequests.length === 0 && (
+            <p className="empty">
+              {activeProjectId
+                ? 'No owner requests for this project.'
+                : 'No owner requests.'}
+            </p>
           )}
-          {data.requests.length > 0 && filteredRequests.length === 0 && (
+          {scopedRequests.length > 0 && filteredRequests.length === 0 && (
             <p className="empty">No owner requests match the current filters.</p>
           )}
 
@@ -808,7 +891,7 @@ function Queue({
                     choose={openDecision}
                     busy={busy}
                     agentNames={agentNames}
-                    receipts={data.receipts.filter(
+                    receipts={scopedReceipts.filter(
                       (rec) => rec.requestId === selectedRequest.id,
                     )}
                     note={draftNotes[selectedRequest.id] ?? ''}
@@ -829,14 +912,14 @@ function Queue({
             </div>
           )}
 
-          {data.receipts.length > 0 && (
+          {scopedReceipts.length > 0 && (
             <details className="inbox-card inbox-receipts-drawer">
               <summary className="inbox-receipts-summary">
                 <ReceiptText aria-hidden="true" />
-                <span>Resolved receipts ({data.receipts.length})</span>
+                <span>Resolved receipts ({scopedReceipts.length})</span>
               </summary>
               <div className="inbox-receipts-grid">
-                {data.receipts.map((rec) => {
+                {scopedReceipts.map((rec) => {
                   const req = requestById.get(rec.requestId)
                   const optionLabel = req?.options.find(
                     (o) => o.id === rec.optionId,
@@ -935,7 +1018,13 @@ function Queue({
   )
 }
 
-function Digest({ digest: d }: { digest: OwnerInboxSnapshot['digest'] }) {
+function Digest({
+  digest: d,
+  scoped = false,
+}: {
+  digest: OwnerInboxSnapshot['digest']
+  scoped?: boolean
+}) {
   return (
     <div className="inbox-digest" aria-live="polite">
       <div>
@@ -962,7 +1051,13 @@ function Digest({ digest: d }: { digest: OwnerInboxSnapshot['digest'] }) {
       <div>
         <h2>Ordinary blocked</h2>
         <span>
-          <b>{d.ordinaryBlockedCount}</b>No owner action
+          {scoped ? (
+            <>Scoped to project</>
+          ) : (
+            <>
+              <b>{d.ordinaryBlockedCount}</b>No owner action
+            </>
+          )}
         </span>
       </div>
     </div>
