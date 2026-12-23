@@ -89,6 +89,7 @@ export type BobRunProvider = RunProviderAdapter & {
   getObservedSessions(agentId: string): RawDamSession[]
   hasSession(sessionId: string): boolean
   isAllowedAgent(agentId: string): boolean
+  registerAgent(agentId: string): void
 }
 
 const MAX_STDIO_BYTES = 5 * 1024 * 1024
@@ -977,6 +978,10 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
     isAllowedAgent(agentId: string): boolean {
       if (typeof agentId !== 'string') return false
       return allowedAgentIds.has(agentId.trim())
+    },
+
+    registerAgent(agentId: string): void {
+      allowedAgentIds.add(validateAgentId(agentId))
     },
   }
 }

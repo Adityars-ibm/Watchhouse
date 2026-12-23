@@ -15,7 +15,11 @@ import {
   type SessionManager,
 } from './auth.ts'
 import { loadStartupBindings } from './dam/bindings-loader.ts'
-import { createDamCliAdapter, type DamAdapterLogEvent } from './dam/cli-adapter.ts'
+import {
+  createDamCliAdapter,
+  type DamAdapterLogEvent,
+  validateAgentId,
+} from './dam/cli-adapter.ts'
 import { createBobCliAdapter } from './dam/bob-cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
 import { createRuntimeController, type RuntimeProvider } from './runtime-provider.ts'
@@ -2045,6 +2049,17 @@ async function main(): Promise<void> {
   function refreshMappings(entries: ReturnType<typeof mappings>) {
     for (const id of Object.keys(bindingToAgentId)) delete bindingToAgentId[id]
     for (const b of entries) bindingToAgentId[b.bindingId] = b.damAgentId ?? b.bindingId
+    if (bobAvailable) {
+      for (const b of registryStore.getSnapshot([]).bindings) {
+        if (
+          b.status === 'active' &&
+          b.isolation.workspaceType === 'sandbox' &&
+          b.damAgentId.startsWith('bob-')
+        ) {
+          bobRunProvider.registerAgent(b.damAgentId)
+        }
+      }
+    }
     poller.replaceBindings?.(entries)
   }
   refreshMappings(mappings())
@@ -2080,8 +2095,24 @@ async function main(): Promise<void> {
             throw new RegistryPolicyError('New reviewers must start in shadow mode')
           }
           const agent = snap.discoveredAgents.find((a) => a.damAgentId === b.damAgentId)
-          if (!agent || agent.disabled || agent.overBudget)
-            throw new RegistryPolicyError('DAM agent is unavailable')
+          if (agent) {
+            if (agent.disabled || agent.overBudget)
+              throw new RegistryPolicyError('DAM agent is unavailable')
+          } else {
+            const isDynamicLocalBob =
+              bobAvailable &&
+              runtimeController.getState().provider === 'bob' &&
+              b.isolation.workspaceType === 'sandbox' &&
+              b.damAgentId.startsWith('bob-')
+            if (!isDynamicLocalBob) {
+              throw new RegistryPolicyError('DAM agent is unavailable')
+            }
+            try {
+              validateAgentId(b.damAgentId)
+            } catch {
+              throw new RegistryPolicyError('DAM agent is unavailable')
+            }
+          }
         }
         return result
       }),
@@ -2283,7 +2314,7 @@ async function main(): Promise<void> {
     enforced: () => runtime() === 'bob' || enforceBudgetLimits,
     participant: (binding, project, agent) => {
       if (bindingToAgentId[binding] !== agent) return undefined
-      if (runtime() === 'bob') return bobAgents.includes(agent) ? agent : undefined
+      if (runtime() === 'bob') return bobRunProvider.isAllowedAgent(agent) ? agent : undefined
       if (!sandboxAgents.includes(agent)) return undefined
       return mcpTokens.find((t) => t.bindingId === binding && t.projectId === project)?.participantId ?? agent
     },

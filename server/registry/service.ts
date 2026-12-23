@@ -424,7 +424,15 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
 
       if (!before) {
         const discovered = discoveredById.get(binding.damAgentId)
-        const missingInDiscovery = discoveredAgents.length > 0 && !discovered
+        const isBobRuntime =
+          discoveredAgents.length > 0 &&
+          discoveredAgents.every((a) => a.damAgentId.startsWith('bob-'))
+        const isDynamicLocalBob =
+          isBobRuntime &&
+          binding.isolation.workspaceType === 'sandbox' &&
+          binding.damAgentId.startsWith('bob-')
+        const missingInDiscovery =
+          discoveredAgents.length > 0 && !discovered && !isDynamicLocalBob
         items.push({
           kind: 'binding',
           id: binding.bindingId,

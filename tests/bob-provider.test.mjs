@@ -1002,3 +1002,70 @@ test('defaultBobProcessStarter ignores stdin so child processes receive immediat
   assert.equal(exit.signal, null)
   assert.equal(stdout, 'EOF:0')
 })
+
+test('BobRunProvider registerAgent validates IDs, enables discovery and execution, and preserves static allowlist', async (t) => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'bob-provider-register-'))
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }))
+
+  const provider = createBobRunProvider({
+    allowedAgentIds: ['bob-manager'],
+    workspaceRoot,
+    starter: () => createMockProcess().handle,
+  })
+
+  // Unregistered agents remain rejected
+  assert.equal(provider.isAllowedAgent('bob-ui-abc123'), false)
+  assert.equal(provider.isAllowedAgent('bob-unregistered'), false)
+  await assert.rejects(
+    () =>
+      provider.submit(
+        makeSubmitInput({
+          runId: 'r-before-register',
+          bindingId: 'bob-ui-abc123',
+          damAgentId: 'bob-ui-abc123',
+        }),
+      ),
+    (err) => err instanceof DamAdapterError && err.code === 'forbidden',
+  )
+
+  // Invalid IDs are rejected by validateAgentId
+  for (const badId of ['', '   ', '-flag', 'bob bad', 'bob\nnewline']) {
+    assert.throws(
+      () => provider.registerAgent(badId),
+      (err) => err instanceof DamAdapterError && err.code === 'invalid_input',
+    )
+  }
+
+  // Registering a trimmed valid ID makes it discoverable and runnable
+  provider.registerAgent('  bob-ui-abc123  ')
+  assert.equal(provider.isAllowedAgent('bob-ui-abc123'), true)
+  const observedIds = provider.getObservedAgents().map((a) => a.id)
+  assert.deepEqual(observedIds, ['bob-manager', 'bob-ui-abc123'])
+  const uiAgent = provider.getObservedAgents().find((a) => a.id === 'bob-ui-abc123')
+  assert.equal(uiAgent?.name, 'Bob UI Abc123')
+  assert.equal(uiAgent?.state, 'idle')
+
+  const submitted = await provider.submit(
+    makeSubmitInput({
+      runId: 'r-after-register',
+      bindingId: 'bob-ui-abc123',
+      damAgentId: 'bob-ui-abc123',
+    }),
+  )
+  assert.equal(submitted.accepted, true)
+  assert.equal(submitted.damSessionId, 'bob-r-after-register')
+
+  // Unregistered agents remain rejected after registering another agent
+  assert.equal(provider.isAllowedAgent('bob-still-blocked'), false)
+  await assert.rejects(
+    () =>
+      provider.submit(
+        makeSubmitInput({
+          runId: 'r-still-blocked',
+          bindingId: 'bob-still-blocked',
+          damAgentId: 'bob-still-blocked',
+        }),
+      ),
+    (err) => err instanceof DamAdapterError && err.code === 'forbidden',
+  )
+})
