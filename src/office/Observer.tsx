@@ -1,4 +1,9 @@
-import { onboardingClient, SetupError } from '../onboarding/client.ts'
+import {
+  onboardingClient,
+  SetupError,
+  type ArchivedProject,
+} from '../onboarding/client.ts'
+import { ProjectActionsModal } from '../onboarding/ProjectActionsModal.tsx'
 import {
   ProjectHome,
   Setup,
@@ -138,6 +143,11 @@ export function Observer({
   const [sessionEpoch, setSessionEpoch] = useState(0)
   const [runtimeBusy, setRuntimeBusy] = useState(false)
   const [runtimeError, setRuntimeError] = useState('')
+  const [manageOpen, setManageOpen] = useState(false)
+  const [archivedProjects, setArchivedProjects] = useState<ArchivedProject[]>([])
+  const [archivedGeneration, setArchivedGeneration] = useState(0)
+  const [restoreBusyId, setRestoreBusyId] = useState('')
+  const [archivedError, setArchivedError] = useState('')
   useEffect(() => {
     const timer = setInterval(() => clock(Date.now()), 1000)
     return () => clearInterval(timer)
@@ -167,6 +177,10 @@ export function Observer({
     pending.current = ''
     setPortfolio(null)
     setSetup(null)
+    setManageOpen(false)
+    setArchivedProjects([])
+    setRestoreBusyId('')
+    setArchivedError('')
     setRuntimeBusy(false)
     setRuntimeError('')
     filter('')
@@ -204,6 +218,36 @@ export function Observer({
       })
     return () => controller.abort()
   }, [mode, status, generation, receipt?.receivedAtMs])
+  useEffect(() => {
+    if (
+      mode !== 'live' ||
+      project ||
+      status === 'denied' ||
+      status === 'loading'
+    )
+      return
+    const controller = new AbortController()
+    onboardingClient(controller.signal)
+      .listArchivedProjects()
+      .then((data) => {
+        if (controller.signal.aborted || revoked.current) return
+        setArchivedProjects(data.projects)
+        setArchivedError('')
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || revoked.current) return
+        if (
+          error instanceof SetupError &&
+          (error.status === 401 || error.status === 403)
+        ) {
+          deny()
+          return
+        }
+        // Gracefully ignore 404/unsupported servers and transient errors.
+        setArchivedProjects([])
+      })
+    return () => controller.abort()
+  }, [mode, status, project, generation, archivedGeneration])
   const observed = receipt?.snapshot.projects ?? []
   const homes = portfolio?.projects ?? []
   const available = [
@@ -227,6 +271,53 @@ export function Observer({
       officeClientRef.current.setVisible(true)
     }
     if (!id) requestAnimationFrame(() => picker.current?.focus())
+  }
+  function handleProjectLifecycleDone() {
+    setManageOpen(false)
+    pending.current = ''
+    select(null)
+    filter('')
+    reload()
+    setArchivedGeneration((n) => n + 1)
+    if (mode === 'live' && !document.hidden && officeClientRef.current) {
+      officeClientRef.current.setVisible(false)
+      officeClientRef.current.setVisible(true)
+    }
+    requestAnimationFrame(() => picker.current?.focus())
+  }
+  async function handleRestoreProject(projectId: string) {
+    if (restoreBusyId) return
+    setRestoreBusyId(projectId)
+    setArchivedError('')
+    try {
+      await onboardingClient(AbortSignal.timeout(15000)).restoreProject(
+        projectId,
+      )
+      if (revoked.current) return
+      setArchivedProjects((prev) => prev.filter((p) => p.id !== projectId))
+      reload()
+      setArchivedGeneration((n) => n + 1)
+      if (mode === 'live' && !document.hidden && officeClientRef.current) {
+        officeClientRef.current.setVisible(false)
+        officeClientRef.current.setVisible(true)
+      }
+    } catch (error) {
+      if (revoked.current) return
+      if (
+        error instanceof SetupError &&
+        (error.status === 401 || error.status === 403)
+      ) {
+        deny()
+        return
+      }
+      setArchivedError(
+        error instanceof SetupError
+          ? error.message
+          : 'Unable to restore project. Try again.',
+      )
+    } finally {
+      setRestoreBusyId('')
+    }
   }
   async function handleSelectRuntime(provider: RuntimeProvider) {
     if (runtimeBusy || !portfolio || portfolio.runtime.provider === provider)
@@ -283,6 +374,7 @@ export function Observer({
   )
   useEffect(() => {
     if (shouldResetProject) {
+      setManageOpen(false)
       filter('')
       select(null)
     } else if (shouldResetSelection) {
@@ -406,6 +498,11 @@ export function Observer({
                 Add project
               </button>
             )}
+            {portfolio && home && (
+              <button className="btn" onClick={() => setManageOpen(true)}>
+                Manage / Remove
+              </button>
+            )}
           </div>
           {view && (
             <div className="row totals">
@@ -507,6 +604,47 @@ export function Observer({
               ))}
             </div>
           </div>
+        )}
+        {mode === 'live' &&
+          !project &&
+          status !== 'denied' &&
+          archivedProjects.length > 0 && (
+            <details className="intake intake-archived">
+              <summary>Archived projects ({archivedProjects.length})</summary>
+              {archivedError && (
+                <p role="alert" className="intake-archived-error">
+                  {archivedError}
+                </p>
+              )}
+              <ul className="intake-archived-list">
+                {archivedProjects.map((p) => (
+                  <li key={p.id} className="intake-archived-row">
+                    <div className="intake-archived-meta">
+                      <b>{p.name}</b>
+                      <small>
+                        Archived <Timestamp value={p.archivedAt} />
+                      </small>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={restoreBusyId !== ''}
+                      onClick={() => handleRestoreProject(p.id)}
+                    >
+                      {restoreBusyId === p.id ? 'Restoring…' : 'Restore'}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        {manageOpen && portfolio && home && (
+          <ProjectActionsModal
+            project={{ id: home.id, name: home.name }}
+            close={() => setManageOpen(false)}
+            onDone={handleProjectLifecycleDone}
+            denied={deny}
+          />
         )}
         {setup && portfolio && (!attach || home) && (
           <Setup
