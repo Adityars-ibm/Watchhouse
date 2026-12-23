@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { formatLogError, logInfo, logWarn } from '../logger.ts'
 import {
   DeliveryConflictError,
   DeliveryForbiddenError,
@@ -568,6 +569,11 @@ export function createWatchhouseMcpHandler(
     }
 
     const toolName = params.name
+    logInfo('mcp_tool_called', {
+      tool: toolName,
+      bindingId: principal.bindingId,
+      projectId: principal.projectId,
+    })
     if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
       sendJsonRpcError(
         res,
@@ -782,6 +788,11 @@ export function createWatchhouseMcpHandler(
         return
       }
 
+      logWarn('mcp_tool_unknown', {
+        tool: toolName,
+        bindingId: principal.bindingId,
+        projectId: principal.projectId,
+      })
       sendJsonRpcError(
         res,
         404,
@@ -791,6 +802,13 @@ export function createWatchhouseMcpHandler(
       )
     } catch (err) {
       const mapped = mapDomainError(err)
+      logWarn('mcp_tool_failed', {
+        tool: toolName,
+        bindingId: principal.bindingId,
+        projectId: principal.projectId,
+        status: mapped.statusCode,
+        error: formatLogError(err),
+      })
       sendJsonRpcError(res, mapped.statusCode, id, mapped.code, mapped.message)
     }
   }
@@ -806,6 +824,7 @@ export function createWatchhouseMcpHandler(
 
     const principal = authenticateRequest(req)
     if (!principal) {
+      logWarn('mcp_auth_failed', { reason: 'invalid_token' })
       sendJsonRpcError(res, 401, null, JSON_RPC_UNAUTHORIZED, 'Unauthorized')
       return
     }
@@ -815,9 +834,11 @@ export function createWatchhouseMcpHandler(
       rawBody = await readJsonBody(req)
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
+        logWarn('mcp_request_rejected', { status: 413, reason: 'payload_too_large' })
         sendJsonRpcError(res, 413, null, JSON_RPC_INVALID_REQUEST, 'Payload too large')
         return
       }
+      logWarn('mcp_request_rejected', { status: 400, reason: 'parse_error' })
       if (err instanceof MalformedJsonError) {
         sendJsonRpcError(res, 400, null, JSON_RPC_PARSE_ERROR, 'Parse error')
         return
@@ -828,6 +849,7 @@ export function createWatchhouseMcpHandler(
 
     const rpc = parseJsonRpcRequest(rawBody)
     if (!rpc) {
+      logWarn('mcp_request_rejected', { status: 400, reason: 'invalid_jsonrpc' })
       sendJsonRpcError(res, 400, null, JSON_RPC_INVALID_REQUEST, 'Invalid Request')
       return
     }

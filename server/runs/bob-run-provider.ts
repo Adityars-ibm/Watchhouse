@@ -13,6 +13,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
+import { formatLogError, logError, logInfo, logWarn } from '../logger.ts'
 import type { ControlRunState } from '../../contracts/run-control-v2.ts'
 import {
   DamAdapterError,
@@ -214,13 +215,55 @@ export function sweepStaleGoalWorkspaces(
       try {
         rmSync(childPath, { recursive: true, force: true, maxRetries: 3 })
         removed += 1
-      } catch {
-        console.warn('Could not sweep stale managed Bob workspace')
+      } catch (err) {
+        logWarn('bob_workspace_sweep_failed', { error: formatLogError(err) })
       }
     }
   }
 
   return removed
+}
+
+const MAX_STDERR_DIAGNOSTIC_BYTES = 4096
+
+function extractDiagnosticStderr(chunks: string[]): string | null {
+  const raw = chunks.join('')
+  if (!raw.trim()) return null
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^\(node:\d+\)\s+ExperimentalWarning:/i.test(line) &&
+        !/^\(Use `node --trace-warnings/i.test(line),
+    )
+  if (lines.length === 0) return null
+  return formatLogError(lines.join(' | '), 320)
+}
+
+function classifyKnownBobStderr(chunks: string[]): string | null {
+  const raw = chunks.join('')
+  if (!raw) return null
+  if (/BOB_API_KEY|Bob API key is required/i.test(raw)) {
+    return 'BOB_API_KEY is required (set BOB_API_KEY in .env and restart Watchhouse)'
+  }
+  if (/--accept-license|license agreement/i.test(raw)) {
+    return 'Bob license not accepted (run "bob --accept-license")'
+  }
+  if (/--team-id|team id.*required/i.test(raw)) {
+    return 'Bob team ID required (--team-id)'
+  }
+  if (/ENOENT|command not found|not recognized as an internal/i.test(raw)) {
+    return 'bob CLI binary not found on PATH'
+  }
+  if (/unauthorized|authentication|not logged in|invalid api key|\b401\b/i.test(raw)) {
+    return 'Bob authentication failed — check BOB_API_KEY'
+  }
+  if (/rate limit|\b429\b|quota/i.test(raw)) {
+    return 'Bob rate limit or quota exceeded'
+  }
+  return null
 }
 
 type BobRunState = {
@@ -239,6 +282,8 @@ type BobRunState = {
   stdoutExceeded: boolean
   stdoutChunks: string[]
   stdoutBytes: number
+  stderrChunks: string[]
+  stderrDiagnosticBytes: number
   stderrBytes: number
   timeoutTimer?: ReturnType<typeof setTimeout>
   killTimer?: ReturnType<typeof setTimeout>
@@ -504,8 +549,8 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       const tmpPath = `${sessionsFilePath}.tmp-${process.pid}-${clock()}`
       writeFileSync(tmpPath, JSON.stringify(records), { mode: 0o600 })
       renameSync(tmpPath, sessionsFilePath)
-    } catch {
-      console.warn('Could not persist Bob session metadata')
+    } catch (err) {
+      logWarn('bob_session_persist_failed', { error: formatLogError(err) })
     }
   }
 
@@ -565,14 +610,16 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           stdoutExceeded: false,
           stdoutChunks: [],
           stdoutBytes: 0,
+          stderrChunks: [],
+          stderrDiagnosticBytes: 0,
           stderrBytes: 0,
         })
       }
       if (dirty) {
         persistSessionsToDisk()
       }
-    } catch {
-      console.warn('Could not load persisted Bob session metadata')
+    } catch (err) {
+      logWarn('bob_session_load_failed', { error: formatLogError(err) })
     }
   }
 
@@ -761,6 +808,8 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         stdoutExceeded: false,
         stdoutChunks: [],
         stdoutBytes: 0,
+        stderrChunks: [],
+        stderrDiagnosticBytes: 0,
         stderrBytes: 0,
       }
       sessions.set(sessionId, state)
@@ -773,13 +822,35 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           args,
           spawnEnvOverrides ? { cwd: agentWorkspace, env: spawnEnvOverrides } : { cwd: agentWorkspace },
         )
-      } catch {
+      } catch (err) {
         state.state = 'failed'
         state.updatedAt = new Date(clock()).toISOString()
         state.summary = 'Failed to start local Bob Shell process'
+        logError(
+          'bob_run_spawn_failed',
+          {
+            runId: input.runId,
+            sessionId,
+            agentId: safeAgentId,
+            projectId: input.projectId,
+            error: formatLogError(err),
+          },
+          clock,
+        )
         persistSessionsToDisk()
         throw new DamAdapterError('cli_error', 'Failed to start local Bob Shell process')
       }
+
+      logInfo(
+        'bob_run_started',
+        {
+          runId: input.runId,
+          sessionId,
+          agentId: safeAgentId,
+          projectId: input.projectId,
+        },
+        clock,
+      )
 
       state.handle = handle
 
@@ -807,6 +878,10 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       handle.onStderr((chunk: string) => {
         const bytes = Buffer.byteLength(chunk, 'utf8')
         state.stderrBytes += bytes
+        if (state.stderrDiagnosticBytes < MAX_STDERR_DIAGNOSTIC_BYTES) {
+          state.stderrChunks.push(chunk)
+          state.stderrDiagnosticBytes += bytes
+        }
         if (state.stderrBytes > MAX_STDIO_BYTES) {
           stopProcess(state)
         }
@@ -816,10 +891,23 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         clearTimers(state)
         state.handle = null
         state.updatedAt = new Date(clock()).toISOString()
+        const diagnosticStderr = extractDiagnosticStderr(state.stderrChunks)
+        const knownCause = classifyKnownBobStderr(state.stderrChunks)
+        state.stderrChunks = []
+        state.stderrDiagnosticBytes = 0
 
         if (state.cancelled) {
           state.state = 'cancelled'
           state.summary = 'Bob run cancelled'
+          logInfo(
+            'bob_run_cancelled',
+            {
+              runId: state.runId,
+              sessionId: state.sessionId,
+              agentId: state.agentId,
+            },
+            clock,
+          )
           notifyStateChange(state)
           return
         }
@@ -827,6 +915,19 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         if (state.timedOut) {
           state.state = 'failed'
           state.summary = 'Bob run timed out'
+          logError(
+            'bob_run_failed',
+            {
+              runId: state.runId,
+              sessionId: state.sessionId,
+              agentId: state.agentId,
+              exitCode,
+              signal: signal ?? undefined,
+              summary: state.summary,
+              stderr: diagnosticStderr ?? undefined,
+            },
+            clock,
+          )
           notifyStateChange(state)
           return
         }
@@ -834,6 +935,19 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         if (state.stdoutExceeded) {
           state.state = 'failed'
           state.summary = 'Bob run stdout exceeded size cap'
+          logError(
+            'bob_run_failed',
+            {
+              runId: state.runId,
+              sessionId: state.sessionId,
+              agentId: state.agentId,
+              exitCode,
+              signal: signal ?? undefined,
+              summary: state.summary,
+              stderr: diagnosticStderr ?? undefined,
+            },
+            clock,
+          )
           notifyStateChange(state)
           return
         }
@@ -856,6 +970,16 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
             `Bob run stopped before completing (${stopReason})${excerpt}`,
             160,
           )
+          logWarn(
+            'bob_run_blocked',
+            {
+              runId: state.runId,
+              sessionId: state.sessionId,
+              agentId: state.agentId,
+              summary: state.summary,
+            },
+            clock,
+          )
           notifyStateChange(state)
           return
         }
@@ -870,6 +994,18 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           if (!trimmedMessage) {
             state.state = 'failed'
             state.summary = 'Bob run returned empty output'
+            logError(
+              'bob_run_failed',
+              {
+                runId: state.runId,
+                sessionId: state.sessionId,
+                agentId: state.agentId,
+                exitCode,
+                summary: state.summary,
+                stderr: diagnosticStderr ?? undefined,
+              },
+              clock,
+            )
             notifyStateChange(state)
             return
           }
@@ -878,6 +1014,16 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
             state.state = 'blocked'
             state.finalText = result.last_message
             state.summary = blockedSummary
+            logWarn(
+              'bob_run_blocked',
+              {
+                runId: state.runId,
+                sessionId: state.sessionId,
+                agentId: state.agentId,
+                summary: state.summary,
+              },
+              clock,
+            )
             notifyStateChange(state)
             return
           }
@@ -886,6 +1032,18 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           state.summary = input.planning?.managerId
             ? 'Managed Bob run completed'
             : sanitizeSummary(trimmedMessage, 160) || 'Bob run completed'
+          logInfo(
+            'bob_run_completed',
+            {
+              runId: state.runId,
+              sessionId: state.sessionId,
+              agentId: state.agentId,
+              durationMs: Math.max(0, clock() - Date.parse(state.startedAt)),
+              costMicros: state.usage?.costMicros,
+              tokensUsed: state.usage?.tokensUsed,
+            },
+            clock,
+          )
           notifyStateChange(state)
           return
         }
@@ -893,7 +1051,9 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         state.state = 'failed'
         if (exitCode !== 0) {
           const reason = exitCode !== null ? `exit ${exitCode}` : `signal ${signal ?? 'unknown'}`
-          state.summary = `Bob run failed (${reason})`
+          state.summary = knownCause
+            ? sanitizeSummary(`Bob run failed (${reason}): ${knownCause}`, 180)
+            : `Bob run failed (${reason})`
         } else if (result === null) {
           state.summary = 'Bob run returned malformed output'
         } else if (stopReason) {
@@ -904,6 +1064,19 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         } else {
           state.summary = 'Bob run result missing last_message'
         }
+        logError(
+          'bob_run_failed',
+          {
+            runId: state.runId,
+            sessionId: state.sessionId,
+            agentId: state.agentId,
+            exitCode,
+            signal: signal ?? undefined,
+            summary: state.summary,
+            stderr: diagnosticStderr ?? undefined,
+          },
+          clock,
+        )
         notifyStateChange(state)
       })
 

@@ -10,6 +10,7 @@ import {
 import { createDamPoller } from '../server/dam/poller.ts'
 import { createOfficeServer, parseBobTimeoutMs } from '../server/index.ts'
 import { runMigrations } from '../server/store/migrations.ts'
+import { formatLogError, logInfo } from '../server/logger.ts'
 import { buildStartupPlan } from '../scripts/dev-all.mjs'
 
 const SECRET = 'test-bootstrap-secret-1234567890'
@@ -543,4 +544,193 @@ test('dev-all leaves WATCHHOUSE_OWNER_SECRET unset when not configured so UI set
   assert.equal(plan.secretError, null)
   assert.equal(plan.serverEnv.WATCHHOUSE_OWNER_SECRET, undefined)
   assert.match(plan.ownerSecretDisplay, /manage in UI/i)
+})
+
+test('server logger formats structured JSON and redacts secret-like tokens', () => {
+  const sanitized = formatLogError(
+    new Error('SQLite failed with token=wh-1234567890abcdef and sk-secretkey1234567890'),
+  )
+  assert.ok(!sanitized.includes('wh-1234567890abcdef'))
+  assert.ok(!sanitized.includes('sk-secretkey1234567890'))
+  assert.ok(sanitized.includes('SQLite failed'))
+
+  const originalLog = console.log
+  const captured = []
+  console.log = (line) => captured.push(line)
+  try {
+    logInfo('test_log_event', { path: '/api/v1/test', status: 200 }, () => 1700000000000)
+  } finally {
+    console.log = originalLog
+  }
+  assert.equal(captured.length, 1)
+  assert.deepEqual(JSON.parse(captured[0]), {
+    ts: '2023-11-14T22:13:20.000Z',
+    level: 'info',
+    event: 'test_log_event',
+    path: '/api/v1/test',
+    status: 200,
+  })
+})
+
+test('session manager emits structured secret-safe auth logs for all lifecycle events', () => {
+  const db = new DatabaseSync(':memory:')
+  runMigrations(db)
+  const originalLog = console.log
+  const originalWarn = console.warn
+  const logLines = []
+  const warnLines = []
+  console.log = (line) => logLines.push(String(line))
+  console.warn = (line) => warnLines.push(String(line))
+
+  let nowMs = 1_700_000_000_000
+  const secrets = []
+  const tokens = []
+
+  try {
+    // Env mode: setup rejected
+    const envMgr = createSessionManager({
+      bootstrapSecret: SECRET,
+      clock: () => nowMs,
+    })
+    assert.equal(envMgr.generateAndConfigureSecret({ replace: true }).ok, false)
+
+    // Local mode: full lifecycle
+    const secretStore = createSqliteOwnerSecretStore(db, () => nowMs)
+    const sessionStore = createSqliteOwnerSessionStore(db, () => nowMs)
+    const localMgr = createSessionManager({
+      secretStore,
+      sessionStore,
+      clock: () => nowMs,
+    })
+
+    // Bearer rejection reasons
+    assert.equal(
+      localMgr.verifyBootstrapBearer({ url: '/api/v1/auth/session?token=abc', headers: {} }),
+      false,
+    )
+    assert.equal(
+      localMgr.verifyBootstrapBearer({ url: '/api/v1/auth/session', headers: {} }),
+      false,
+    )
+    assert.equal(
+      localMgr.verifyBootstrapBearer({
+        url: '/api/v1/auth/session',
+        headers: { authorization: `Bearer ${'x'.repeat(300)}` },
+      }),
+      false,
+    )
+    assert.equal(
+      localMgr.verifyBootstrapBearer({
+        url: '/api/v1/auth/session',
+        headers: { authorization: 'Bearer valid-length-before-setup-1234' },
+      }),
+      false,
+    )
+
+    // Setup created, duplicate rejected
+    const created = localMgr.generateAndConfigureSecret()
+    assert.equal(created.ok, true)
+    secrets.push(created.secret)
+    assert.equal(localMgr.generateAndConfigureSecret().ok, false)
+
+    // Invalid secret rejected
+    assert.equal(
+      localMgr.verifyBootstrapBearer({
+        url: '/api/v1/auth/session',
+        headers: { authorization: 'Bearer wrong-owner-secret-00000000' },
+      }),
+      false,
+    )
+
+    // Issue remembered session and revoke via unknown cookie + real cookie
+    const issued = localMgr.issueSessionCookie('local-owner', { remember: true })
+    tokens.push(issued.token)
+    assert.equal(
+      localMgr.authenticateRequest({
+        url: '/api/v1/office',
+        headers: { cookie: 'watchhouse_session=nonexistent-token' },
+      }),
+      null,
+    )
+
+    // Restart restores remembered session
+    const restoredMgr = createSessionManager({
+      secretStore,
+      sessionStore,
+      clock: () => nowMs,
+    })
+    assert.ok(
+      restoredMgr.authenticateRequest({
+        url: '/api/v1/office',
+        headers: { cookie: `watchhouse_session=${issued.token}` },
+      }),
+    )
+
+    // Revoke single session
+    restoredMgr.revokeRequestSession({
+      url: '/api/v1/auth/session',
+      headers: { cookie: `watchhouse_session=${issued.token}` },
+    })
+
+    // Issue another remembered session and expire it
+    const expiring = restoredMgr.issueSessionCookie('local-owner', { remember: true })
+    tokens.push(expiring.token)
+    nowMs += 31 * 24 * 60 * 60 * 1000
+    assert.equal(
+      restoredMgr.authenticateRequest({
+        url: '/api/v1/office',
+        headers: { cookie: `watchhouse_session=${expiring.token}` },
+      }),
+      null,
+    )
+
+    // Rotate secret (triggers revokeAll + auth_secret_rotated)
+    const rotated = restoredMgr.generateAndConfigureSecret({ replace: true })
+    assert.equal(rotated.ok, true)
+    secrets.push(rotated.secret)
+  } finally {
+    console.log = originalLog
+    console.warn = originalWarn
+    db.close()
+  }
+
+  const allRaw = [...logLines, ...warnLines].join('\n')
+  for (const s of [SECRET, ...secrets, ...tokens]) {
+    assert.ok(!allRaw.includes(s), 'auth logs must never contain plaintext secrets or tokens')
+  }
+
+  const logs = logLines.map((l) => JSON.parse(l))
+  const warns = warnLines.map((l) => JSON.parse(l))
+
+  const warnReasons = (event) =>
+    new Set(warns.filter((e) => e.event === event).map((e) => e.reason))
+  const logEvents = new Set(logs.map((e) => e.event))
+
+  assert.deepEqual(
+    warnReasons('auth_bearer_rejected'),
+    new Set([
+      'query_credential',
+      'missing_header',
+      'invalid_length',
+      'setup_required',
+      'invalid_secret',
+    ]),
+  )
+  assert.deepEqual(
+    warnReasons('auth_setup_rejected'),
+    new Set(['managed_by_env', 'already_configured']),
+  )
+  assert.ok(warnReasons('auth_session_invalid').has('unknown_session'))
+
+  for (const expected of [
+    'auth_secret_created',
+    'auth_secret_rotated',
+    'auth_sessions_revoked_all',
+    'auth_session_issued',
+    'auth_session_restored',
+    'auth_session_expired',
+    'auth_session_revoked',
+  ]) {
+    assert.ok(logEvents.has(expected), `expected log event ${expected}`)
+  }
 })

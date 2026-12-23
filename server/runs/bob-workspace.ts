@@ -12,6 +12,7 @@ import {
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DamAdapterError } from '../dam/cli-adapter.ts'
+import { formatLogError, logWarn } from '../logger.ts'
 import type { ProviderMemoryContext } from './provider.ts'
 import { redactSecrets, sanitizeSummary } from './validation.ts'
 
@@ -286,8 +287,8 @@ function tryProvisionGitWorktree(
 
     ensureWorktreeExcludes(targetPath)
     return { workspacePath: targetPath, headSha: repoHeadSha }
-  } catch {
-    console.warn('Could not provision isolated Bob git worktree; falling back to configured workspace')
+  } catch (err) {
+    logWarn('bob_worktree_fallback', { error: formatLogError(err) })
     return null
   }
 }
@@ -499,7 +500,7 @@ function syncGovernedWorkspaceFiles(
 
   for (const skill of input.agentContext?.skills ?? []) {
     if (!skill || typeof skill.id !== 'string' || !isSafeSkillSegment(skill.id)) {
-      console.warn('Skipping invalid skill ID during Bob workspace sync')
+      logWarn('bob_workspace_invalid_skill')
       continue
     }
     const safeSkillId = skill.id.trim()

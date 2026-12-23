@@ -1,4 +1,5 @@
 import type { DamCliAdapter } from './dam/cli-adapter.ts'
+import { logInfo } from './logger.ts'
 import type { BobRunProvider } from './runs/bob-run-provider.ts'
 import type { RunProviderAdapter } from './runs/provider.ts'
 import type { RegistryStore } from './store/sqlite-store.ts'
@@ -91,7 +92,11 @@ export function createRuntimeController(options: RuntimeControllerOptions): Runt
            updated_at = excluded.updated_at`,
       )
       .run(provider, nowIso)
+    const previousProvider = activeProvider
     activeProvider = provider
+    if (previousProvider !== provider) {
+      logInfo('runtime_provider_changed', { from: previousProvider, to: provider }, clock)
+    }
     return getState()
   }
 

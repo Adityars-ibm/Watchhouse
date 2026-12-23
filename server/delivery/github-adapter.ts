@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import type { CheckStatus } from '../../contracts/delivery-v1.ts'
 import { redactSecrets, sanitizeSummary } from '../runs/validation.ts'
+import { logError, logWarn } from '../logger.ts'
 import type {
   ArchiveCommitInput,
   ArchiveCommitResult,
@@ -279,10 +280,16 @@ async function runGhCommand(
 ): Promise<GhRunResult> {
   const res = await runner(args, { timeoutMs })
   if (res.timedOut) {
+    logError('delivery_gh_timeout', { context, timeoutMs })
     throw new Error(`GitHub CLI timed out during ${context} after ${timeoutMs}ms.`)
   }
   if (res.exitCode !== 0) {
     const detail = sanitizeSummary(res.stderr || res.stdout || 'unknown error', 400)
+    logWarn('delivery_gh_failed', {
+      context,
+      exitCode: res.exitCode ?? undefined,
+      error: detail,
+    })
     throw new Error(
       `GitHub CLI failed during ${context} (exit ${res.exitCode ?? 'null'}): ${detail}`,
     )

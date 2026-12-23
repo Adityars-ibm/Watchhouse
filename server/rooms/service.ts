@@ -13,6 +13,7 @@ import type {
   SubmitPositionRequest,
 } from '../../contracts/rooms-v1.ts'
 import { hashRequestPayload } from '../registry/validation.ts'
+import { formatLogError, logWarn } from '../logger.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
 import type { MemoryInboxStore } from '../store/memory-inbox-store.ts'
 import type { RoomsStore, StoredDesignRoom } from '../store/rooms-store.ts'
@@ -231,19 +232,14 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
   function emitRoomEvent(event: RoomMirrorEvent): void {
     if (!onRoomEvent) return
     const warn = (err: unknown) => {
-      const error = sanitizeSummary(
-        err instanceof Error ? err.message : String(err ?? 'unknown error'),
-        400,
-      )
-      console.warn(
-        JSON.stringify({
-          ts: new Date(clock()).toISOString(),
-          level: 'warn',
-          event: 'room_event_mirror_failed',
+      logWarn(
+        'room_event_mirror_failed',
+        {
           roomId: event.room.id,
           type: event.type,
-          error,
-        }),
+          error: formatLogError(err, 400),
+        },
+        clock,
       )
     }
     try {

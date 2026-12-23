@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SessionManager } from '../auth.ts'
+import { formatLogError, logError, logWarn } from '../logger.ts'
 import type {
   GovernanceControlKind,
   GovernanceControlRequest,
@@ -178,9 +179,11 @@ function sendGovernanceError(res: ServerResponse, err: unknown): void {
     return
   }
   if (err instanceof GovernanceUnavailableError) {
+    logError('governance_unavailable', { error: formatLogError(err) })
     sendJson(res, 503, { error: 'unavailable' })
     return
   }
+  logError('governance_unhandled_error', { error: formatLogError(err) })
   sendJson(res, 503, { error: 'unavailable' })
 }
 
@@ -255,6 +258,10 @@ function resolveAuth(req: IncomingMessage, ctx: GovernanceRouteContext): Governa
   if (viewerHeader.present) {
     const grant = ctx.service.authenticateViewerToken(viewerHeader.token)
     if (!grant) {
+      logWarn('governance_viewer_token_rejected', {
+        method: (req.method ?? 'GET').toUpperCase(),
+        path: (req.url ?? '/').split('?')[0],
+      })
       throw new GovernanceForbiddenError('forbidden')
     }
     return { kind: 'viewer', grant }

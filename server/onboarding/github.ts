@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { safeText, type Finding, type Report } from '../../contracts/onboarding-v1.ts'
+import { formatLogError, logWarn } from '../logger.ts'
 
 export class IntakeError extends Error {
   status: number
@@ -140,9 +141,22 @@ export function githubReader(
           headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' },
           signal,
         })
-        if ([401, 403, 404].includes(response.status))
+        if ([401, 403, 404].includes(response.status)) {
+          logWarn('onboarding_github_denied', {
+            repo: repo!.name,
+            path: path || '/',
+            status: response.status,
+          })
           throw new IntakeError(403, 'Repository access denied.')
-        if (!response.ok || !response.body) throw unavailable()
+        }
+        if (!response.ok || !response.body) {
+          logWarn('onboarding_github_http_error', {
+            repo: repo!.name,
+            path: path || '/',
+            status: response.status,
+          })
+          throw unavailable()
+        }
         const reader = response.body.getReader()
         let size = 0
         const chunks: Uint8Array[] = []
@@ -152,6 +166,11 @@ export function githubReader(
           size += value.byteLength
           if (size > limit) {
             await reader.cancel()
+            logWarn('onboarding_github_size_exceeded', {
+              repo: repo!.name,
+              path: path || '/',
+              limit,
+            })
             throw unavailable()
           }
           chunks.push(value)
@@ -159,6 +178,11 @@ export function githubReader(
         return JSON.parse(Buffer.concat(chunks).toString('utf8'))
       } catch (err) {
         if (err instanceof IntakeError) throw err
+        logWarn('onboarding_github_fetch_failed', {
+          repo: repo!.name,
+          path: path || '/',
+          error: formatLogError(err),
+        })
         throw unavailable()
       }
     }
