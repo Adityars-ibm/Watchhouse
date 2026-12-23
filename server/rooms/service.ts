@@ -18,6 +18,10 @@ import type { MemoryInboxStore } from '../store/memory-inbox-store.ts'
 import type { RoomsStore, StoredDesignRoom } from '../store/rooms-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
 import {
+  buildIdempotencyKey,
+  type LedgerService,
+} from '../governance/ledger-service.ts'
+import {
   RoomsConflictError,
   RoomsForbiddenError,
   RoomsNotFoundError,
@@ -136,6 +140,7 @@ export type RoomsServiceOptions = {
   getProjectName?: (projectId: string) => string | null
   /** Optional non-fatal callback invoked strictly outside SQLite transactions. */
   onRoomEvent?: (event: RoomMirrorEvent) => void | Promise<void>
+  ledger?: LedgerService
 }
 
 export type CreateRoomResult = {
@@ -220,6 +225,7 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
     isOwnerAuthorizedForProject = () => true,
     getProjectName,
     onRoomEvent,
+    ledger,
   } = options
 
   function emitRoomEvent(event: RoomMirrorEvent): void {
@@ -572,6 +578,29 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
       store.saveIdempotency(input.idempotencyKey, 'create_room', payloadHash, {
         roomId: room.id,
       })
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: room.projectId,
+          idempotencyKey: buildIdempotencyKey('rooms', 'created', input.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: room.id,
+          source: 'rooms',
+          action: 'rooms.created',
+          eventType: 'handoff',
+          summary: `Created ${room.kind} room ${room.id} for ${room.workRef} (blind round 1 active).`,
+          result: 'recorded',
+          highRisk: false,
+          evidenceRefs: [{ kind: 'room', id: room.id }],
+          payload: {
+            roomId: room.id,
+            kind: room.kind,
+            workRef: room.workRef,
+            requiredRoles: room.requiredRoles,
+            phase: room.phase,
+          },
+        })
+      }
       return { room: buildRoomView(room), noOp: false }
     })
   }
@@ -691,6 +720,69 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
         escalated,
       })
 
+      if (ledger) {
+        const isBlind = input.round === 1 && room.phase === 'blind_round_1'
+        // Blind round-1 invariant: never leak stance, severity, summary, evidence, or proposedAction before reveal.
+        ledger.recordLedgerEvent({
+          projectId: room.projectId,
+          idempotencyKey: buildIdempotencyKey('rooms', 'position_submitted', input.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: position.participantId, actorKind: 'agent' },
+          correlationId: room.id,
+          source: 'rooms',
+          action: isBlind ? 'rooms.blind_submission_recorded' : 'rooms.rebuttal_submitted',
+          eventType: 'review',
+          summary: isBlind
+            ? `Blind round-1 submission recorded by ${position.role} (content masked until reveal).`
+            : `Round-${input.round} position submitted by ${position.participantId} (${position.role}).`,
+          statedRationale: null,
+          result: 'recorded',
+          highRisk: false,
+          evidenceRefs: [{ kind: 'room', id: room.id }],
+          payload: isBlind
+            ? {
+                roomId: room.id,
+                round: 1,
+                participantId: position.participantId,
+                role: position.role,
+                isChallenger: position.isChallenger,
+                blindMasked: true,
+                submittedAt: position.submittedAt,
+              }
+            : {
+                roomId: room.id,
+                round: input.round,
+                participantId: position.participantId,
+                role: position.role,
+                isChallenger: position.isChallenger,
+                stance: position.stance,
+                severity: position.severity,
+                blindMasked: false,
+                submittedAt: position.submittedAt,
+              },
+        })
+        if (escalated) {
+          ledger.recordLedgerEvent({
+            projectId: room.projectId,
+            idempotencyKey: buildIdempotencyKey('rooms', 'deadlock_escalated', room.id, input.idempotencyKey),
+            timestamp: nowIso,
+            actor: { actorId: 'rooms-service', actorKind: 'system' },
+            correlationId: room.id,
+            source: 'rooms',
+            action: 'rooms.deadlock_escalated',
+            eventType: 'incident',
+            summary: `Design room ${room.id} deadlocked on unresolved veto and escalated to owner inbox.`,
+            result: 'blocked',
+            highRisk: false,
+            evidenceRefs: [{ kind: 'room', id: room.id }],
+            payload: {
+              roomId: room.id,
+              escalatedInboxRequestId: updatedRoom.escalatedInboxRequestId,
+            },
+          })
+        }
+      }
+
       return {
         room: buildRoomView(updatedRoom),
         submissionStatus,
@@ -776,6 +868,33 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
       }
     })
     if (!result.noOp) {
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: result.room.projectId,
+          idempotencyKey: buildIdempotencyKey('rooms', 'round_revealed', input.idempotencyKey ?? `${result.room.id}:r1`),
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: result.room.id,
+          source: 'rooms',
+          action: 'rooms.round_revealed',
+          eventType: 'review',
+          summary: `Revealed round 1 for room ${result.room.id} (${result.room.revealedPositions.length} positions, ${result.missingRoles.length} missing roles).`,
+          result: 'succeeded',
+          highRisk: false,
+          evidenceRefs: [{ kind: 'room', id: result.room.id }],
+          payload: {
+            roomId: result.room.id,
+            blindMasked: false,
+            revealedCount: result.room.revealedPositions.length,
+            missingRoles: result.missingRoles,
+            positions: result.room.revealedPositions.map((p) => ({
+              participantId: p.participantId,
+              role: p.role,
+              stance: p.stance,
+              severity: p.severity,
+            })),
+          },
+        })
+      }
       emitRoomEvent({
         type: 'reveal',
         room: result.room,
@@ -899,6 +1018,27 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
           intentId: null,
           escalated: true,
         })
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: room.projectId,
+            idempotencyKey: buildIdempotencyKey('rooms', 'deadlock_escalated', input.idempotencyKey),
+            timestamp: nowIso,
+            actor: { actorId: ownerId, actorKind: 'owner' },
+            correlationId: room.id,
+            source: 'rooms',
+            action: 'rooms.deadlock_escalated',
+            eventType: 'incident',
+            summary: `Design room ${room.id} escalated to owner inbox as deadlocked.`,
+            statedRationale: input.rationale,
+            result: 'blocked',
+            highRisk: false,
+            evidenceRefs: [{ kind: 'room', id: room.id }],
+            payload: {
+              roomId: room.id,
+              escalatedInboxRequestId: escalatedRoom.escalatedInboxRequestId,
+            },
+          })
+        }
         return {
           room: buildRoomView(escalatedRoom),
           decision: null,
@@ -990,6 +1130,65 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
         updatedAt: nowIso,
       }
       store.updateRoom(updatedRoom)
+
+      const isHighRiskAccept = decision.outcome === 'accept' && issueIntent !== null
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: room.projectId,
+          idempotencyKey: buildIdempotencyKey('rooms', 'decision_recorded', input.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: room.id,
+          source: 'rooms',
+          action: 'rooms.decision_recorded',
+          eventType: 'human_intervention',
+          summary: `Recorded ${decision.outcome} decision ${decision.decisionId} for room ${room.id}.`,
+          statedRationale: decision.rationale,
+          result:
+            decision.outcome === 'accept'
+              ? 'allowed'
+              : decision.outcome === 'decline'
+                ? 'denied'
+                : 'recorded',
+          highRisk: isHighRiskAccept,
+          evidenceRefs: [
+            { kind: 'room', id: room.id },
+            { kind: 'decision', id: decision.decisionId },
+          ],
+          payload: {
+            roomId: room.id,
+            decisionId: decision.decisionId,
+            outcome: decision.outcome,
+            dissentCount: decision.dissent.length,
+            prVoteAuthority: false,
+          },
+        })
+        if (issueIntent) {
+          ledger.recordLedgerEvent({
+            projectId: room.projectId,
+            idempotencyKey: buildIdempotencyKey('rooms', 'issue_intent_queued', issueIntent.intentId),
+            timestamp: nowIso,
+            actor: { actorId: ownerId, actorKind: 'owner' },
+            correlationId: room.id,
+            source: 'rooms',
+            action: 'rooms.issue_intent_queued',
+            eventType: 'handoff',
+            summary: `Queued issue intent ${issueIntent.intentId} from planning decision ${decision.decisionId}.`,
+            result: 'recorded',
+            highRisk: false,
+            evidenceRefs: [
+              { kind: 'room', id: room.id },
+              { kind: 'issue_intent', id: issueIntent.intentId },
+            ],
+            payload: {
+              roomId: room.id,
+              decisionId: decision.decisionId,
+              intentId: issueIntent.intentId,
+              status: issueIntent.status,
+            },
+          })
+        }
+      }
 
       store.saveIdempotency(input.idempotencyKey, 'record_decision', payloadHash, {
         roomId: room.id,
@@ -1086,6 +1285,29 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
       }
     })
     if (!result.noOp) {
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: result.room.projectId,
+          idempotencyKey: buildIdempotencyKey('rooms', 'demo_feedback', input.idempotencyKey),
+          actor: { actorId: result.feedback.authorId || ownerId, actorKind: 'agent' },
+          correlationId: result.room.id,
+          source: 'rooms',
+          action: 'rooms.demo_feedback',
+          eventType: 'review',
+          summary: `Demo feedback recorded (${result.feedback.kind}) for room ${result.room.id}${result.feedback.reopensSpecGate ? '; spec gate reopened' : ''}.`,
+          result: result.feedback.reopensSpecGate ? 'blocked' : 'recorded',
+          highRisk: false,
+          evidenceRefs: [{ kind: 'room', id: result.room.id }],
+          payload: {
+            roomId: result.room.id,
+            feedbackId: result.feedback.id,
+            authorId: result.feedback.authorId,
+            role: result.feedback.role,
+            kind: result.feedback.kind,
+            reopensSpecGate: result.feedback.reopensSpecGate,
+          },
+        })
+      }
       emitRoomEvent({
         type: 'demo_feedback',
         room: result.room,
