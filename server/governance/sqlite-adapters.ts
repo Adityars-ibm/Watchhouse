@@ -203,9 +203,47 @@ function rowToActor(row: LedgerProjectionRow): LedgerActor {
       }
 }
 
+type FailedControlOutcome = {
+  status?: GovernanceControlStatus
+  verificationStatus?: GovernanceVerificationStatus
+}
+
+const VALID_CONTROL_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'applied',
+  'denied',
+  'rolled_back',
+])
+const VALID_VERIFICATION_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'verified',
+  'unverified',
+  'failed',
+])
+
+function parseFailedControlOutcome(payloadJson: string | null): FailedControlOutcome {
+  if (!payloadJson) return {}
+  try {
+    const parsed = JSON.parse(payloadJson) as Record<string, unknown>
+    const out: FailedControlOutcome = {}
+    if (typeof parsed.status === 'string' && VALID_CONTROL_STATUSES.has(parsed.status)) {
+      out.status = parsed.status as GovernanceControlStatus
+    }
+    if (
+      typeof parsed.verificationStatus === 'string' &&
+      VALID_VERIFICATION_STATUSES.has(parsed.verificationStatus)
+    ) {
+      out.verificationStatus = parsed.verificationStatus as GovernanceVerificationStatus
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
 function projectControlRow(
   row: LedgerProjectionRow,
-  failedKeys?: ReadonlySet<string>,
+  failedOutcomes?: ReadonlyMap<string, FailedControlOutcome>,
 ): GovernanceControlRecord | null {
   if (!row.payload_json) return null
   let payload: Record<string, unknown>
@@ -224,13 +262,15 @@ function projectControlRow(
   const rawIdempotencyKey = row.idempotency_key.startsWith('control:')
     ? row.idempotency_key.slice('control:'.length)
     : row.idempotency_key
-  const didFail = failedKeys?.has(`control-fail:${rawIdempotencyKey}`) === true
-  const defaultStatus: GovernanceControlStatus = didFail
-    ? 'denied'
+  const failure = failedOutcomes?.get(`control-fail:${rawIdempotencyKey}`)
+  const defaultStatus: GovernanceControlStatus = failure
+    ? (failure.status ?? 'denied')
     : kind === 'rollback'
       ? 'rolled_back'
       : 'applied'
-  const defaultVerification: GovernanceVerificationStatus = didFail ? 'unverified' : 'verified'
+  const defaultVerification: GovernanceVerificationStatus = failure
+    ? (failure.verificationStatus ?? 'unverified')
+    : 'verified'
 
   return {
     id: `ctrl-${row.id}`,
@@ -250,17 +290,24 @@ function projectControlRow(
   }
 }
 
-function loadFailedControlKeys(db: DatabaseSync, projectId: string): Set<string> {
+function loadFailedControlOutcomes(
+  db: DatabaseSync,
+  projectId: string,
+): Map<string, FailedControlOutcome> {
   const rows = db
     .prepare(
-      `SELECT idempotency_key
+      `SELECT idempotency_key, payload_json
        FROM ledger_events
        WHERE project_id = ? AND source = 'governance'
          AND idempotency_key LIKE 'control-fail:%'
          AND action LIKE 'governance.control.%.failed'`,
     )
-    .all(projectId) as Array<{ idempotency_key: string }>
-  return new Set(rows.map((r) => r.idempotency_key))
+    .all(projectId) as Array<{ idempotency_key: string; payload_json: string | null }>
+  const out = new Map<string, FailedControlOutcome>()
+  for (const r of rows) {
+    out.set(r.idempotency_key, parseFailedControlOutcome(r.payload_json))
+  }
+  return out
 }
 
 export function createSqliteGovernanceControlStore(db: DatabaseSync): GovernanceControlStore {
@@ -296,19 +343,23 @@ export function createSqliteGovernanceControlStore(db: DatabaseSync): Governance
       if (!row) return null
       const failRow = db
         .prepare(
-          `SELECT idempotency_key
+          `SELECT idempotency_key, payload_json
            FROM ledger_events
            WHERE project_id = ? AND source = 'governance' AND idempotency_key = ?
              AND action LIKE 'governance.control.%.failed'
            LIMIT 1`,
         )
-        .get(projectId, `control-fail:${idempotencyKey}`) as { idempotency_key: string } | undefined
-      const failedKeys = failRow ? new Set([failRow.idempotency_key]) : undefined
-      return projectControlRow(row, failedKeys)
+        .get(projectId, `control-fail:${idempotencyKey}`) as
+        | { idempotency_key: string; payload_json: string | null }
+        | undefined
+      const failedOutcomes = failRow
+        ? new Map([[failRow.idempotency_key, parseFailedControlOutcome(failRow.payload_json)]])
+        : undefined
+      return projectControlRow(row, failedOutcomes)
     },
 
     listByProject(projectId) {
-      const failedKeys = loadFailedControlKeys(db, projectId)
+      const failedOutcomes = loadFailedControlOutcomes(db, projectId)
       const rows = db
         .prepare(
           `SELECT id, project_id, idempotency_key, timestamp, actor_id, actor_kind,
@@ -329,7 +380,7 @@ export function createSqliteGovernanceControlStore(db: DatabaseSync): Governance
           results.push({ ...cached, actor: { ...cached.actor } })
           continue
         }
-        const projected = projectControlRow(row, failedKeys)
+        const projected = projectControlRow(row, failedOutcomes)
         if (projected) results.push(projected)
       }
       for (const [eventId, rec] of overlayByEventId.entries()) {

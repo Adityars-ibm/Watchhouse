@@ -1458,6 +1458,31 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
           const outcome = await adapter(cleanReq, actor)
           status = outcome.status
           verificationStatus = outcome.verificationStatus
+          if (status === 'denied' || verificationStatus !== 'verified') {
+            ledgerStore.appendEvent({
+              projectId,
+              idempotencyKey: `control-fail:${idempotencyKey}`,
+              timestamp: nowIso(),
+              actor,
+              correlationId,
+              source: 'governance',
+              action: `governance.control.${rawReq.kind}.failed`,
+              eventType: 'incident',
+              summary: `Control ${rawReq.kind} on ${rawReq.targetKind} ${targetId} completed with status=${status}, verificationStatus=${verificationStatus}.`,
+              statedRationale: outcome.detail ?? rationale,
+              result: status === 'denied' ? 'denied' : 'unknown',
+              evidenceRefs: [{ kind: rawReq.targetKind, id: targetId }],
+              highRisk: true,
+              payload: {
+                controlKind: rawReq.kind,
+                targetKind: rawReq.targetKind,
+                targetId,
+                status,
+                verificationStatus,
+                severity: status === 'denied' ? 'high' : 'medium',
+              },
+            })
+          }
         } catch (err) {
           ledgerStore.appendEvent({
             projectId,
@@ -1695,6 +1720,7 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       grantIdRaw: string,
       req: ViewerGrantRevokeRequest,
       actor: LedgerActor,
+      authorizeOwnerForProject?: (ownerId: string, projectId: string) => boolean,
     ): { grant: ViewerGrant; ledgerEventId: string } {
       const grantId = safeId(grantIdRaw, 'grantId')
       const reason = nonEmptyString(req.reason, 'reason', 400)
@@ -1709,6 +1735,9 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       }
       if (actor.actorKind === 'owner') {
         assertOwnerAuthorized(actor.actorId, existing.projectId)
+        if (authorizeOwnerForProject && !authorizeOwnerForProject(actor.actorId, existing.projectId)) {
+          throw new GovernanceForbiddenError('Forbidden')
+        }
       }
 
       if (existing.status === 'revoked') {

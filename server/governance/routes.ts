@@ -713,10 +713,13 @@ export async function handleGovernanceRequest(
         reason: typeof body.reason === 'string' ? body.reason : '',
         idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
       }
-      const revoked = ctx.service.revokeGrant(projectId, grantId, reqBody, actor)
-      if (projectId === null && ctx.isOwnerAuthorizedForProject) {
-        requireOwnerProjectAccess(ownerId, revoked.grant.projectId, ctx)
-      }
+      const revoked = ctx.service.revokeGrant(
+        projectId,
+        grantId,
+        reqBody,
+        actor,
+        ctx.isOwnerAuthorizedForProject,
+      )
       sendJson(res, 200, revoked)
       return true
     }

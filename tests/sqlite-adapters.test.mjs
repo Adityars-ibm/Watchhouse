@@ -5,7 +5,7 @@ import { registryFixture } from '../contracts/registry-fixtures.ts'
 import { createEvaluationsService, EvaluationRequestError } from '../server/evaluations/service.ts'
 import { generateGovernanceExport } from '../server/governance/export.ts'
 import { createLedgerService, LedgerUnavailableError } from '../server/governance/ledger-service.ts'
-import { createGovernanceService } from '../server/governance/service.ts'
+import { createGovernanceService, GovernanceForbiddenError } from '../server/governance/service.ts'
 import {
   createSqliteEvaluationRepository,
   createSqliteGovernanceControlStore,
@@ -448,6 +448,76 @@ test('SQLite viewer grants, control store failed projection, and export store su
     ),
   )
 
+  // Non-throwing control adapter outcomes (`denied` / `unverified`) must also survive restart.
+  const outcomeGov = createGovernanceService({
+    ledgerStore: s1.governanceStore,
+    grantStore: s1.viewerGrantStore,
+    controlStore: s1.governanceControlStore,
+    exportStore: s1.governanceExportStore,
+    clock: () => BASE_TIME + 1000,
+    isOwnerAuthorizedForProject: (_o, p) => p === 'atlas',
+    controlAdapters: {
+      approve() {
+        return { status: 'denied', verificationStatus: 'unverified', detail: 'Not an inbox request' }
+      },
+      pause() {
+        return { status: 'applied', verificationStatus: 'unverified', detail: 'Pending reconciliation' }
+      },
+    },
+  })
+  await outcomeGov.executeControl(
+    {
+      projectId: 'atlas',
+      kind: 'approve',
+      targetKind: 'project',
+      targetId: 'atlas',
+      scope: 'project:atlas',
+      impact: 'Attempt approve',
+      rationale: 'Check denied persistence',
+      idempotencyKey: 'ctrl-denied-return',
+    },
+    OWNER_ACTOR,
+  )
+  await outcomeGov.executeControl(
+    {
+      projectId: 'atlas',
+      kind: 'pause',
+      targetKind: 'project',
+      targetId: 'atlas',
+      scope: 'project:atlas',
+      impact: 'Pause dispatches',
+      rationale: 'Check unverified persistence',
+      idempotencyKey: 'ctrl-unverified-return',
+    },
+    OWNER_ACTOR,
+  )
+
+  // Route-level authorization on revokeGrant when projectId is omitted must reject BEFORE mutating.
+  const noServiceAuthGov = createGovernanceService({
+    ledgerStore: s1.governanceStore,
+    grantStore: s1.viewerGrantStore,
+    controlStore: s1.governanceControlStore,
+    exportStore: s1.governanceExportStore,
+    clock: () => BASE_TIME + 2000,
+  })
+  const ledgerCountBeforeDeniedRevoke = s1.governanceStore.listEvents({ projectId: 'atlas' }).length
+  assert.throws(
+    () =>
+      noServiceAuthGov.revokeGrant(
+        null,
+        issued.grant.id,
+        { reason: 'Should be blocked', idempotencyKey: 'rev-blocked-1' },
+        OWNER_ACTOR,
+        () => false,
+      ),
+    GovernanceForbiddenError,
+  )
+  assert.equal(s1.governanceService.listGrants('atlas')[0].status, 'active')
+  assert.equal(
+    s1.governanceStore.listEvents({ projectId: 'atlas' }).length,
+    ledgerCountBeforeDeniedRevoke,
+  )
+
   // Revoke grant.
   const revoked = s1.governanceService.revokeGrant(
     'atlas',
@@ -464,9 +534,16 @@ test('SQLite viewer grants, control store failed projection, and export store su
   assert.equal(grants[0].status, 'revoked')
 
   const controls = s2.governanceControlStore.listByProject('atlas')
-  assert.equal(controls.length, 1)
-  assert.equal(controls[0].status, 'denied')
-  assert.equal(controls[0].verificationStatus, 'unverified')
+  assert.equal(controls.length, 3)
+  const deniedCtrl = controls.find((c) => c.kind === 'approve')
+  const unverifiedCtrl = controls.find((c) => c.kind === 'pause')
+  const thrownCtrl = controls.find((c) => c.kind === 'freeze')
+  assert.equal(deniedCtrl?.status, 'denied')
+  assert.equal(deniedCtrl?.verificationStatus, 'unverified')
+  assert.equal(unverifiedCtrl?.status, 'applied')
+  assert.equal(unverifiedCtrl?.verificationStatus, 'unverified')
+  assert.equal(thrownCtrl?.status, 'denied')
+  assert.equal(thrownCtrl?.verificationStatus, 'unverified')
 
   const exportsAfterRestart = s2.governanceExportStore.listByProject('atlas')
   assert.equal(exportsAfterRestart.length, 1)
