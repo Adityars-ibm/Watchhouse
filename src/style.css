@@ -7019,6 +7019,14 @@ header.wh-app-header > .wh-app-controls {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rooms-next-step-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px 16px;
   margin-top: 4px;
   padding: 13px 15px;

@@ -100,7 +100,7 @@ const MAX_SETUP_CMD_CHARS = 1_000
 const MAX_TEST_CMD_CHARS = 500
 const MAX_LOG_BYTES = 16 * 1024
 const GIT_TIMEOUT_MS = 60_000
-const BOOTSTRAP_TIMEOUT_MS = 120_000
+const BOOTSTRAP_TIMEOUT_MS = 300_000
 const KILL_GRACE_MS = 1_000
 const VALID_STATUSES = new Set<WorkspaceStatus>([
   'not_cloned',
@@ -901,9 +901,12 @@ export async function bootstrapWorkspace(
 
   const envBaseDir = join(rootResolved, 'envs', safeProjectId, 'base')
   const venvPath = join(envBaseDir, '.venv')
+  const cacheDir = join(envBaseDir, '.cache')
   assertWithinRoot(envBaseDir, rootResolved, 'base env directory')
   assertWithinRoot(venvPath, rootResolved, 'base venv path')
+  assertWithinRoot(cacheDir, rootResolved, 'base cache directory')
   mkdirSync(envBaseDir, { recursive: true, mode: 0o700 })
+  mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
 
   if (existsSync(venvPath)) {
     makeWritableRecursive(venvPath)
@@ -942,6 +945,11 @@ export async function bootstrapWorkspace(
   let args = ['-c', setupCommand]
   const extraEnv: Record<string, string | undefined> = {
     VIRTUAL_ENV: venvPath,
+    UV_PROJECT_ENVIRONMENT: venvPath,
+    XDG_CACHE_HOME: cacheDir,
+    UV_CACHE_DIR: join(cacheDir, 'uv'),
+    PIP_CACHE_DIR: join(cacheDir, 'pip'),
+    npm_config_cache: join(cacheDir, 'npm'),
   }
 
   if (sandboxMode === 'seatbelt') {

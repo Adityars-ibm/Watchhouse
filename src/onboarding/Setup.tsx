@@ -395,7 +395,7 @@ export function Setup({
       await syncAddedRepo(result.repo, 'Added', result.url)
     } catch (e) {
       if (controller.signal.aborted) return
-      if (e instanceof SetupError && (e.status === 401 || e.status === 403)) {
+      if (e instanceof SetupError && e.status === 401) {
         denied()
         return
       }
@@ -432,7 +432,7 @@ export function Setup({
       await syncAddedRepo(result.repo, 'Created', result.url)
     } catch (e) {
       if (controller.signal.aborted) return
-      if (e instanceof SetupError && (e.status === 401 || e.status === 403)) {
+      if (e instanceof SetupError && e.status === 401) {
         denied()
         return
       }
