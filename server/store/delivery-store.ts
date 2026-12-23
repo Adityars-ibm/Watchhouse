@@ -29,6 +29,7 @@ export type DeliveryStore = {
   transaction<T>(fn: () => T): T
   insertTrace(trace: DeliveryTraceRecord): void
   updateTrace(trace: DeliveryTraceRecord): void
+  rebindTraceChangeId?(oldChangeId: string, newChangeId: string, updatedAt: string): void
   getTrace(changeId: string): DeliveryTraceRecord | null
   getTraceByParentIssueId(parentIssueId: string): DeliveryTraceRecord | null
   listTraces(projectId?: string): DeliveryTraceRecord[]
@@ -397,6 +398,23 @@ export function createDeliveryStore(options: DeliveryStoreOptions): DeliveryStor
     getTrace(changeId) {
       const row = getTraceStmt.get(changeId) as TraceRow | undefined
       return row ? mapTrace(row) : null
+    },
+    rebindTraceChangeId(oldChangeId, newChangeId, updatedAt) {
+      transaction(() => {
+        db.prepare('UPDATE delivery_traces SET change_id = ?, updated_at = ? WHERE change_id = ?').run(
+          newChangeId,
+          updatedAt,
+          oldChangeId,
+        )
+        db.prepare('UPDATE delivery_prs SET change_id = ? WHERE change_id = ?').run(
+          newChangeId,
+          oldChangeId,
+        )
+        db.prepare('UPDATE delivery_receipts SET change_id = ? WHERE change_id = ?').run(
+          newChangeId,
+          oldChangeId,
+        )
+      })
     },
     getTraceByParentIssueId(parentIssueId) {
       const row = getTraceByParentStmt.get(parentIssueId) as TraceRow | undefined

@@ -260,6 +260,20 @@ export function createOnboarding(options: {
     if (review) persistReport(memory, id, review)
     return id
   }
+  function activeIntakeRoomId(roomId: string | null): string | null {
+    if (!roomId) return null
+    const row = db
+      .prepare('SELECT outcome FROM room_decisions WHERE room_id = ?')
+      .get(roomId) as { outcome?: string } | undefined
+    if (
+      row?.outcome === 'decline' ||
+      row?.outcome === 'defer' ||
+      row?.outcome === 'revise'
+    ) {
+      return null
+    }
+    return roomId
+  }
   async function handle(owner: string, action: string, body: unknown, sessionValid = () => true) {
     function requireSession() {
       if (!sessionValid()) throw new IntakeError(401, 'Owner session expired.')
@@ -436,7 +450,7 @@ export function createOnboarding(options: {
             goal: row.goal,
             review: parseReview(row),
             level: project.autonomyLevel,
-            meeting: readiness(planning, owner, project, snapshot, row.room_id, runs).view,
+            meeting: readiness(planning, owner, project, snapshot, activeIntakeRoomId(row.room_id), runs).view,
           },
         ]
       })
@@ -551,7 +565,9 @@ export function createOnboarding(options: {
     const roomId = record(() => {
       const row = lookup(owner, body.projectId)
       if (!row) forbidden()
-      if (row.room_id) return row.room_id
+      const activeRoomId = activeIntakeRoomId(row.room_id)
+      if (activeRoomId) return activeRoomId
+      const isFollowUp = Boolean(row.room_id)
       const snapshot = registry.getSnapshot()
       const project = snapshot.projects.find((p) => p.id === row.project_id)
       if (!project || snapshot.revision !== body.revision) stale()
@@ -567,6 +583,11 @@ export function createOnboarding(options: {
           goal,
           parseReview(row),
           'meeting-' + randomUUID(),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          isFollowUp ? 'Follow-up planning meeting' : undefined,
         )
       } catch (err) {
         if (err instanceof IntakeError) throw err

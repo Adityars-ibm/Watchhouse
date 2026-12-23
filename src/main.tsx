@@ -10,6 +10,7 @@ import { Delivery } from './delivery/Delivery.tsx'
 import { Governance } from './governance/Governance.tsx'
 import { Research } from './research/Research.tsx'
 import { AppHeader, ShellContext } from './ui/AppHeader.tsx'
+import { AppFooter } from './ui/AppFooter.tsx'
 import {
   OwnerAuthPrompt,
   fixturesEnabled,
@@ -21,6 +22,7 @@ import {
   parseNavState,
   serializeNavSearch,
   type AppTab,
+  type NavAttentionCounts,
 } from './ui/navigation.ts'
 import '@fontsource-variable/inter/index.css'
 import './style.css'
@@ -63,6 +65,7 @@ function App() {
   const [inboxCountsByProject, setInboxCountsByProject] = useState<
     Record<string, number>
   >({})
+  const [tabCounts, setTabCounts] = useState<NavAttentionCounts>({})
   const [inboxRefreshEpoch, setInboxRefreshEpoch] = useState(0)
   const lastReportedInboxCountRef = useRef<number | null>(null)
 
@@ -106,37 +109,79 @@ function App() {
     if (!live || authStatus !== 'signed_in') {
       setInboxPendingCount(0)
       setInboxCountsByProject({})
+      setTabCounts({})
       return
     }
-    const controller = new AbortController()
-    fetch('/api/v1/inbox', {
-      signal: controller.signal,
-      cache: 'no-store',
-    })
-      .then(async (res) => {
-        if (controller.signal.aborted) return
-        if (res.status === 401 || res.status === 403) {
-          setInboxPendingCount(0)
-          setInboxCountsByProject({})
-          setAuthStatus('signed_out')
-          return
-        }
-        if (!res.ok) return
-        const payload: unknown = await res.json().catch(() => null)
-        if (controller.signal.aborted || !payload || typeof payload !== 'object')
-          return
-        const requests = (
-          payload as { requests?: { projectId?: unknown; status: string }[] }
-        ).requests
-        const { total, byProject } = computeInboxCounts(requests)
-        setInboxPendingCount(total)
-        setInboxCountsByProject(byProject)
+    let activeController: AbortController | null = null
+    const fetchAttention = () => {
+      activeController?.abort()
+      const controller = new AbortController()
+      activeController = controller
+      const qs = projectId
+        ? `?projectId=${encodeURIComponent(projectId)}`
+        : ''
+      fetch(`/api/v1/nav/attention${qs}`, {
+        signal: controller.signal,
+        cache: 'no-store',
       })
-      .catch(() => {
-        // Non-fatal badge fetch.
-      })
-    return () => controller.abort()
-  }, [live, authStatus, sessionEpoch, activeTab, inboxRefreshEpoch])
+        .then(async (res) => {
+          if (controller.signal.aborted) return
+          if (res.status === 401 || res.status === 403) {
+            setInboxPendingCount(0)
+            setInboxCountsByProject({})
+            setTabCounts({})
+            setAuthStatus('signed_out')
+            return
+          }
+          if (!res.ok) return
+          const payload: unknown = await res.json().catch(() => null)
+          if (
+            controller.signal.aborted ||
+            !payload ||
+            typeof payload !== 'object'
+          ) {
+            return
+          }
+          const parsed = payload as {
+            counts?: Partial<Record<AppTab, unknown>>
+            inboxByProject?: Record<string, unknown>
+          }
+          const nextCounts: NavAttentionCounts = {}
+          if (parsed.counts && typeof parsed.counts === 'object') {
+            for (const [k, v] of Object.entries(parsed.counts)) {
+              if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+                nextCounts[k as AppTab] = Math.floor(v)
+              }
+            }
+          }
+          const nextByProject: Record<string, number> = {}
+          if (
+            parsed.inboxByProject &&
+            typeof parsed.inboxByProject === 'object'
+          ) {
+            for (const [k, v] of Object.entries(parsed.inboxByProject)) {
+              if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+                nextByProject[k] = Math.floor(v)
+              }
+            }
+          }
+          setTabCounts(nextCounts)
+          setInboxCountsByProject(nextByProject)
+          setInboxPendingCount(
+            Object.values(nextByProject).reduce((sum, n) => sum + n, 0),
+          )
+        })
+        .catch(() => {
+          // Non-fatal badge fetch.
+        })
+    }
+    fetchAttention()
+    const timer = window.setInterval(fetchAttention, 10_000)
+    return () => {
+      window.clearInterval(timer)
+      activeController?.abort()
+    }
+  }, [live, authStatus, sessionEpoch, activeTab, projectId, inboxRefreshEpoch])
 
   const handleInboxPendingCountChange = useCallback(
     (count: number) => {
@@ -365,6 +410,7 @@ function App() {
         showFixtureSwitcher={allowFixtures}
         inboxPendingCount={displayedInboxPendingCount}
         inboxCountsByProject={live ? inboxCountsByProject : undefined}
+        tabCounts={live ? tabCounts : undefined}
         authStatus={authStatus}
         sessionEpoch={sessionEpoch}
         onAuthStatusChange={handleAuthStatusChange}
@@ -375,6 +421,7 @@ function App() {
       <div className="wh-shell" data-wh-shell="true">
         {content}
       </div>
+      <AppFooter />
     </ShellContext.Provider>
   )
 }

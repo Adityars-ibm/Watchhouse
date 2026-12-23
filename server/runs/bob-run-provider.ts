@@ -293,6 +293,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function looksLikeJsonObject(text: string): boolean {
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?\s*\n/i, '')
+    .replace(/\n```$/, '')
+    .trim()
+  if (!cleaned.startsWith('{')) return false
+  try {
+    return isRecord(JSON.parse(cleaned))
+  } catch {
+    return false
+  }
+}
+
 function readNonNegativeNumber(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     return null
@@ -1003,6 +1017,43 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
                 exitCode,
                 summary: state.summary,
                 stderr: diagnosticStderr ?? undefined,
+              },
+              clock,
+            )
+            notifyStateChange(state)
+            return
+          }
+          const maxCostUsd = input.maxCostUsd
+          const hitMaxCost = Boolean(
+            maxCostUsd &&
+              maxCostUsd > 0 &&
+              Number.isFinite(maxCostUsd) &&
+              state.usage &&
+              state.usage.costMicros >= Math.round(maxCostUsd * 1_000_000),
+          )
+          const expectsJsonStage =
+            input.planning?.stage === 'manage' ||
+            input.planning?.stage === 'spec' ||
+            input.planning?.stage === 'implement' ||
+            input.planning?.stage === 'issue_revision' ||
+            input.planning?.stage === 'pr_review'
+          const truncatedToolOutput =
+            /^Contents of file\b/i.test(trimmedMessage) ||
+            (expectsJsonStage && !looksLikeJsonObject(trimmedMessage))
+          if (hitMaxCost && truncatedToolOutput) {
+            state.state = 'failed'
+            state.finalText = result.last_message
+            state.summary = `Bob run hit per-run cost limit ($${maxCostUsd!.toFixed(2)}) before finishing — raise Spend per run in Configure manager.`
+            logError(
+              'bob_run_failed',
+              {
+                runId: state.runId,
+                sessionId: state.sessionId,
+                agentId: state.agentId,
+                exitCode,
+                maxCostUsd,
+                costMicros: state.usage?.costMicros,
+                summary: state.summary,
               },
               clock,
             )

@@ -55,7 +55,13 @@ import { createBobCliAdapter } from './dam/bob-cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
 import { createRuntimeController, type RuntimeProvider } from './runtime-provider.ts'
 import { createGitHubDeliveryAdapter } from './delivery/github-adapter.ts'
+import {
+  completeAgentPrReview,
+  requestAgentPrReviews,
+  type RequestAgentPrReviewsResult,
+} from './delivery/pr-review.ts'
 import { createDeliveryService, type DeliveryService } from './delivery/service.ts'
+import { collectNavAttention } from './nav-attention.ts'
 import {
   DeliveryConflictError,
   DeliveryForbiddenError,
@@ -208,6 +214,7 @@ export type OfficeServerOptions = {
   inboxService?: OwnerInboxService
   rooms?: RoomsService
   delivery?: DeliveryService
+  requestAgentPrReviews?: (prId: string, ownerId: string) => RequestAgentPrReviewsResult
   research?: ResearchService
   governanceService?: GovernanceService
   evaluationsService?: EvaluationsService
@@ -273,6 +280,8 @@ const ROOMS_DEMO_FEEDBACK_RE = /^\/api\/v1\/rooms\/([^/]+)\/demo-feedback$/
 const DELIVERY_PR_VERDICTS_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/verdicts$/
 const DELIVERY_PR_QUEUE_MERGE_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/queue-merge$/
 const DELIVERY_PR_SYNC_CI_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/sync-ci$/
+const DELIVERY_PR_REQUEST_REVIEWS_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/request-agent-reviews$/
+const DELIVERY_TRACE_SYNC_ISSUE_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/sync-issue$/
 const DELIVERY_TRACE_ARCHIVE_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/archive$/
 const DELIVERY_TRACE_ROLLBACK_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/rollback$/
 const RESEARCH_FEED_PRECHECK_RE = /^\/api\/v1\/research\/feeds\/([^/]+)\/precheck$/
@@ -1565,6 +1574,43 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (pathname === '/api/v1/nav/attention') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      try {
+        const params = getSearchParams(req)
+        const projectId = params.get('projectId')?.trim() || undefined
+        const result = collectNavAttention(
+          {
+            poller: options.poller,
+            manager: options.manager,
+            registry: options.registry,
+            runSupervisor: options.runSupervisor,
+            memoryService: options.memoryService,
+            inboxService: options.inboxService,
+            rooms: options.rooms,
+            delivery: options.delivery,
+            research: options.research,
+            governanceService: options.governanceService,
+            evaluationsService: options.evaluationsService,
+          },
+          session.ownerId,
+          projectId,
+        )
+        sendJson(res, 200, result)
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
     if (pathname === '/api/v1/inbox') {
       if (method !== 'GET') {
         sendJson(res, 405, { error: 'method_not_allowed' })
@@ -1905,6 +1951,54 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       try {
         const prId = decodePathParam(deliverySyncCiMatch[1], 'prId')
         sendJson(res, 200, await options.delivery.syncPrCi(prId, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const deliveryRequestReviewsMatch = DELIVERY_PR_REQUEST_REVIEWS_RE.exec(pathname)
+    if (deliveryRequestReviewsMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery || !options.requestAgentPrReviews) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const prId = decodePathParam(deliveryRequestReviewsMatch[1], 'prId')
+        sendJson(res, 200, options.requestAgentPrReviews(prId, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const deliverySyncIssueMatch = DELIVERY_TRACE_SYNC_ISSUE_RE.exec(pathname)
+    if (deliverySyncIssueMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const changeId = decodePathParam(deliverySyncIssueMatch[1], 'changeId')
+        sendJson(res, 200, await options.delivery.syncIssueStatus(changeId, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -2648,10 +2742,24 @@ async function main(): Promise<void> {
     provider: runProvider,
     runtime,
     allowManagerClaim: (project, run, ctx) => manager?.claim(project, run, ctx) ?? false,
-    onTeamResult: (run, context, text) =>
-      context.managerId && context.stage
-        ? manager?.result(run.projectId, context.managerId, run.runId, text)
-        : completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore),
+    onTeamResult: (run, context, text) => {
+      if (context.stage === 'pr_review' && context.prReview && deliveryRef) {
+        void completeAgentPrReview({
+          delivery: deliveryRef,
+          registryStore,
+          run,
+          context,
+          text,
+          ownerId,
+        })
+        return
+      }
+      if (context.managerId && context.stage) {
+        manager?.result(run.projectId, context.managerId, run.runId, text)
+        return
+      }
+      completeTeamWork(registryStore, rooms, ownerId, run, context, text, memoryInboxStore)
+    },
     getMemoryContext: runMemoryHooks.getMemoryContext,
     onPrivateNote: runMemoryHooks.onPrivateNote,
     capabilities: () =>
@@ -2867,6 +2975,12 @@ async function main(): Promise<void> {
           resolveManagerWorkspace(t.repo).merged(t, number, head, baseSha),
         archive: (t, parent, implementation) =>
           resolveManagerWorkspace(t.repo).archive(t, parent, implementation),
+        updateIssue: (t, issueNumber, guard, revisionKey) =>
+          resolveManagerWorkspace(t.repo).updateIssue(t, issueNumber, guard, revisionKey),
+        replaceIssue: (t, oldIssueNumber, feedback, guard, revisionKey) =>
+          resolveManagerWorkspace(t.repo).replaceIssue(t, oldIssueNumber, feedback, guard, revisionKey),
+        closePr: (t, prNumber, reason, guard, redoKey) =>
+          resolveManagerWorkspace(t.repo).closePr(t, prNumber, reason, guard, redoKey),
       }
     : undefined
   if (managerEnabled)
@@ -2883,6 +2997,18 @@ async function main(): Promise<void> {
       research,
       ownerId,
       ledger: ledgerService,
+      onPrPublished: ({ prId, authorBindingId, evidence }) => {
+        if (!activeRuntimeEnabled()) return
+        requestAgentPrReviews({
+          prId,
+          deliveryStore,
+          registryStore,
+          supervisor: runSupervisor,
+          ownerId,
+          authorBindingId,
+          extraEvidence: evidence,
+        })
+      },
     })
   const onboarding = createOnboarding({
     ownerId,
@@ -3037,6 +3163,18 @@ async function main(): Promise<void> {
     inboxService,
     rooms,
     delivery,
+    requestAgentPrReviews: (prId, reqOwnerId) => {
+      if (!activeRuntimeEnabled()) {
+        throw new DeliveryPolicyError('No active agent runtime configured to run PR reviews.')
+      }
+      return requestAgentPrReviews({
+        prId,
+        deliveryStore,
+        registryStore,
+        supervisor: runSupervisor,
+        ownerId: reqOwnerId,
+      })
+    },
     research,
     governanceService,
     evaluationsService,
@@ -3150,6 +3288,11 @@ async function main(): Promise<void> {
   if (runtime() === 'bob' && bobAvailable && !process.env.BOB_API_KEY?.trim()) {
     logWarn('bob_api_key_missing', {
       hint: 'BOB_API_KEY is not set; headless Bob Shell runs will fail until BOB_API_KEY is set in .env or the environment.',
+    })
+  }
+  if (managerEnabled && !managerGithubToken) {
+    logWarn('manager_github_token_missing', {
+      hint: 'WATCHHOUSE_MANAGER_GITHUB_TOKEN is not set; Manager GitHub publish/verify actions (issues, PRs, archive) are disabled until it is set in .env or the environment.',
     })
   }
 

@@ -7,6 +7,7 @@ import type {
   ArchiveCommitResult,
   DeliveryRepoAdapter,
   FetchCheckStatusResult,
+  FetchIssueStatusResult,
   PublishCheckInput,
   PublishCheckResult,
   PublishPrCommentInput,
@@ -84,6 +85,20 @@ const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i
 const PR_ID_RE = /^(?:#|pr-)?(\d+)$/i
 const UNSAFE_BODY_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
+export function buildGhEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const token =
+    baseEnv.WATCHHOUSE_MANAGER_GITHUB_TOKEN?.trim() ||
+    baseEnv.WATCHHOUSE_IMPORT_TOKEN?.trim()
+  if (token) {
+    return {
+      ...baseEnv,
+      GH_TOKEN: token,
+      GH_HOST: baseEnv.WATCHHOUSE_GITHUB_HOST?.trim() || 'github.com',
+    }
+  }
+  return baseEnv
+}
+
 export function defaultGhRunner(args: string[], options?: GhRunOptions): Promise<GhRunResult> {
   const timeoutMs = resolveTimeoutMs(options?.timeoutMs)
   return new Promise((resolve) => {
@@ -102,6 +117,7 @@ export function defaultGhRunner(args: string[], options?: GhRunOptions): Promise
     const child = spawn('gh', args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
+      env: buildGhEnv(),
     })
 
     const timer = setTimeout(() => {
@@ -652,6 +668,26 @@ export function createGitHubDeliveryAdapter(
         checkCount: runs.length,
         recordedAt,
       }
+    },
+
+    async fetchIssueStatus(parentIssueId: string): Promise<FetchIssueStatusResult> {
+      const issueNumber = parsePrNumber(parentIssueId)
+      const recordedAt = new Date(clock()).toISOString()
+      const res = await runGhCommand(
+        runner,
+        ['api', `repos/${repo}/issues/${issueNumber}`],
+        defaultTimeoutMs,
+        'fetchIssueStatus',
+      )
+      const payload = parseJsonObject(res.stdout, 'fetchIssueStatus')
+      const rawState = typeof payload.state === 'string' ? payload.state.toLowerCase() : ''
+      if (rawState === 'closed') {
+        return { parentIssueId, open: false, state: 'closed', recordedAt }
+      }
+      if (rawState === 'open') {
+        return { parentIssueId, open: true, state: 'open', recordedAt }
+      }
+      return { parentIssueId, open: true, state: 'unknown', recordedAt }
     },
 
     async queueMerge(input: QueueMergeInput): Promise<QueueMergeResult> {

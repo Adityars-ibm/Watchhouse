@@ -21,6 +21,30 @@ export type SyncPrCiResponse = {
   changed: boolean
 }
 
+export type SyncIssueStatusResponse = {
+  trace: DeliveryTraceRecord
+  sync: {
+    parentIssueId: string
+    open: boolean
+    state: 'open' | 'closed' | 'unknown'
+    recordedAt: string
+  }
+  changed: boolean
+  warning?: string
+}
+
+export type RequestAgentReviewsResponse = {
+  dispatched: Array<{
+    bindingId: string
+    reviewerId: string
+    displayName: string
+    reviewRole: string
+    runId: string
+  }>
+  alreadySatisfied: boolean
+  message: string
+}
+
 export class DeliveryApiError extends Error {
   readonly status: number
   constructor(status: number, detail?: string) {
@@ -89,13 +113,14 @@ export function createDeliveryClient(fetchImpl: typeof fetch = fetch) {
       ) {
         try {
           const payload = (await response.json()) as unknown
-          if (
-            typeof payload === 'object' &&
-            payload !== null &&
-            'message' in payload &&
-            typeof (payload as { message?: unknown }).message === 'string'
-          ) {
-            const msg = (payload as { message: string }).message.trim()
+          if (typeof payload === 'object' && payload !== null) {
+            const raw =
+              'message' in payload && typeof (payload as { message?: unknown }).message === 'string'
+                ? (payload as { message: string }).message
+                : 'error' in payload && typeof (payload as { error?: unknown }).error === 'string'
+                  ? (payload as { error: string }).error
+                  : ''
+            const msg = raw.trim()
             if (msg.length > 0) detail = msg.slice(0, 300)
           }
         } catch {
@@ -189,6 +214,32 @@ export function createDeliveryClient(fetchImpl: typeof fetch = fetch) {
       )
     },
 
+    async syncIssue(
+      changeId: string,
+      signal: AbortSignal,
+    ): Promise<SyncIssueStatusResponse> {
+      return (await json(
+        await send(
+          `/api/v1/delivery/traces/${encodeURIComponent(changeId)}/sync-issue`,
+          signal,
+          { method: 'POST' },
+        ),
+      )) as SyncIssueStatusResponse
+    },
+
+    async requestAgentReviews(
+      prId: string,
+      signal: AbortSignal,
+    ): Promise<RequestAgentReviewsResponse> {
+      return (await json(
+        await send(
+          `/api/v1/delivery/prs/${encodeURIComponent(prId)}/request-agent-reviews`,
+          signal,
+          { method: 'POST' },
+        ),
+      )) as RequestAgentReviewsResponse
+    },
+
     async archiveTrace(
       changeId: string,
       body: Record<string, unknown>,
@@ -220,6 +271,54 @@ export function createDeliveryClient(fetchImpl: typeof fetch = fetch) {
     async session(secret: string, signal: AbortSignal): Promise<void> {
       await send('/api/v1/auth/session', signal, {
         authorization: `Bearer ${secret}`,
+      })
+    },
+
+    async verifyHumanMerge(
+      projectId: string,
+      changeId: string,
+      signal: AbortSignal,
+    ): Promise<void> {
+      const view = await json(
+        await send('/api/v1/onboarding/manager', signal, {
+          body: { action: 'status', projectId },
+        }),
+      )
+      const parsed =
+        view && typeof view === 'object'
+          ? (view as {
+              provider?: unknown
+              revision?: unknown
+              registry?: unknown
+              goal?: { id?: unknown } | null
+            })
+          : null
+      const expectedGoalId = changeId.replace(/^goal-/, '')
+      const goalId =
+        parsed?.goal && typeof parsed.goal === 'object' && typeof parsed.goal.id === 'string'
+          ? parsed.goal.id
+          : null
+      if (!parsed || !goalId || goalId !== expectedGoalId) {
+        throw new DeliveryApiError(
+          409,
+          'This delivery trace does not match the active Manager goal.',
+        )
+      }
+      const key =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : 'verify-' + Date.now()
+      await send('/api/v1/onboarding/manager', signal, {
+        body: {
+          action: 'publish',
+          stage: 'verify',
+          projectId,
+          provider: parsed.provider,
+          revision: parsed.revision,
+          registry: parsed.registry,
+          goal: goalId,
+          key,
+        },
       })
     },
   }

@@ -50,7 +50,13 @@ import {
   type Profile,
   type Observation,
 } from './projection.ts'
-import { Dialog, OfficeFloor, Pixel, rooms } from './presentation.tsx'
+import {
+  assignLoungeSpots,
+  Dialog,
+  OfficeFloor,
+  Pixel,
+  rooms,
+} from './presentation.tsx'
 
 const modes = {
   live: 'Live office',
@@ -105,6 +111,14 @@ function preview(scenario: Scenario): OfficeState {
 }
 type Selection =
   { kind: 'profile'; id: string } | { kind: 'room'; index: number } | null
+type FloorFeedItem = {
+  id: string
+  at: string
+  agentId: string
+  agentName: string
+  text: string
+  tone: 'running' | 'blocked' | 'idle' | 'stale'
+}
 
 export function Observer({
   mode,
@@ -148,6 +162,8 @@ export function Observer({
   const [archivedGeneration, setArchivedGeneration] = useState(0)
   const [restoreBusyId, setRestoreBusyId] = useState('')
   const [archivedError, setArchivedError] = useState('')
+  const [floorFeed, setFloorFeed] = useState<FloorFeedItem[]>([])
+  const prevLocationsRef = useRef<Map<string, string>>(new Map())
   useEffect(() => {
     const timer = setInterval(() => clock(Date.now()), 1000)
     return () => clearInterval(timer)
@@ -185,6 +201,8 @@ export function Observer({
     setRuntimeError('')
     filter('')
     select(null)
+    prevLocationsRef.current.clear()
+    setFloorFeed([])
     update({ status: 'denied', receipt: null })
   }
   useEffect(() => {
@@ -389,6 +407,96 @@ export function Observer({
   const close = () => select(null)
   const onFloor = profiles.filter((p) => p.room !== null)
   const unlocated = profiles.filter((p) => p.room === null)
+  const loungeMap = assignLoungeSpots(
+    unlocated.map((p) => ({ id: p.profileId, name: p.name })),
+  )
+  const floorAgents = profiles.map((p) => {
+    const spot = p.room === null ? loungeMap.get(p.profileId) : undefined
+    const state = p.primary?.run.state ?? 'idle'
+    const loungeDesc = spot
+      ? spot.talkingWith.length > 0
+        ? `Chatting on ${spot.label} with ${spot.talkingWith.join(', ')}`
+        : spot.seated
+          ? `Seated on ${spot.label}`
+          : `At ${spot.label}`
+      : 'Standby'
+    return {
+      id: p.profileId,
+      name: p.name,
+      look: look(p),
+      room: roomIndex(p.room),
+      title: p.room === null ? loungeDesc : summary(p),
+      dot: isStale(p) ? 'stale' : p.room === null ? 'idle' : state,
+      stale: isStale(p),
+      state,
+      task: p.primary?.run.task ?? null,
+    }
+  })
+
+  useEffect(() => {
+    prevLocationsRef.current.clear()
+    setFloorFeed([])
+  }, [project, mode])
+
+  const locationSignature = profiles
+    .map((p) => {
+      const spot = p.room === null ? loungeMap.get(p.profileId) : undefined
+      const state = p.primary?.run.state ?? 'idle'
+      const task = p.primary?.run.task ?? ''
+      return `${p.profileId}|${p.room ?? 'lounge'}|${spot?.label ?? ''}|${spot?.talkingWith.join(',') ?? ''}|${state}|${task}|${isStale(p) ? 's' : 'f'}`
+    })
+    .join(';')
+
+  useEffect(() => {
+    if (!profiles.length) return
+    const prev = prevLocationsRef.current
+    const updates: FloorFeedItem[] = []
+    const at = new Date().toISOString()
+    for (const p of profiles) {
+      const spot = p.room === null ? loungeMap.get(p.profileId) : undefined
+      const state = p.primary?.run.state ?? 'idle'
+      const stale = isStale(p)
+      let text: string
+      let tone: FloorFeedItem['tone']
+      if (p.room !== null) {
+        const roomName = place(p.room)
+        if (state === 'blocked') {
+          text = `Blocked in ${roomName}${p.primary?.run.blocker ? ` · ${p.primary.run.blocker}` : ''}`
+          tone = 'blocked'
+        } else {
+          text = `Working in ${roomName}${p.primary?.run.task ? ` · ${p.primary.run.task}` : ''}`
+          tone = stale ? 'stale' : 'running'
+        }
+      } else if (spot && spot.talkingWith.length > 0) {
+        text = `Chatting on ${spot.label} with ${spot.talkingWith.join(', ')}`
+        tone = stale ? 'stale' : 'idle'
+      } else if (spot && spot.seated) {
+        text = `Seated on ${spot.label}`
+        tone = stale ? 'stale' : 'idle'
+      } else if (spot) {
+        text = `At ${spot.label}`
+        tone = stale ? 'stale' : 'idle'
+      } else {
+        text = 'On standby'
+        tone = stale ? 'stale' : 'idle'
+      }
+      const key = `${text}|${tone}`
+      if (prev.get(p.profileId) !== key) {
+        prev.set(p.profileId, key)
+        updates.push({
+          id: `${p.profileId}-${Date.now()}-${updates.length}`,
+          at,
+          agentId: p.profileId,
+          agentName: p.name,
+          text,
+          tone,
+        })
+      }
+    }
+    if (updates.length > 0) {
+      setFloorFeed((existing) => [...updates, ...existing].slice(0, 12))
+    }
+  }, [locationSignature])
   const autonomyLevels = ['Observe', 'Suggest', 'Develop', 'Deliver', 'Operate']
   const autonomyPill = home
     ? `${autonomyLevels[home.level] ?? 'Observe'} · L${home.level}`
@@ -685,6 +793,120 @@ export function Observer({
             )
           ) : (
             <div className="office-control-panels">
+              <section
+                className={'office-floor-live' + (offline ? ' stopped' : '')}
+                aria-label="Live office floor"
+              >
+                <div className="office-floor-header">
+                  <span className="office-live-badge">
+                    <span className="office-live-dot" aria-hidden="true" />
+                    <span>Live office floor</span>
+                  </span>
+                  <div className="office-floor-counts">
+                    <span className="office-floor-chip">
+                      {onFloor.length} working
+                    </span>
+                    <span className="office-floor-chip">
+                      {unlocated.length} lounging
+                    </span>
+                  </div>
+                </div>
+                <div className="office-floor-layout">
+                  <div className="office-floor-canvas-wrap">
+                    <OfficeFloor
+                      agents={floorAgents}
+                      openAgent={inspect}
+                      openRoom={(index) => select({ kind: 'room', index })}
+                      paused={offline}
+                      legend={
+                        <span className="legend">
+                          <span>
+                            <i className="dot" />
+                            Running
+                          </span>
+                          <span>
+                            <i className="dot blocked" />
+                            Blocked
+                          </span>
+                          <span>
+                            <i className="dot idle" />
+                            Lounging
+                          </span>
+                          <span>
+                            <i className="dot stale" />
+                            Stale
+                          </span>
+                        </span>
+                      }
+                    />
+                  </div>
+                  <aside className="office-floor-feed" aria-label="Live floor feed">
+                    <div className="office-feed-section">
+                      <h3>
+                        <Radio aria-hidden="true" />
+                        On the floor now
+                      </h3>
+                      {profiles.length === 0 ? (
+                        <p className="empty">No agents on the floor yet.</p>
+                      ) : (
+                        <div className="office-feed-list">
+                          {floorAgents.map((agent) => {
+                            const profile = profiles.find(
+                              (pr) => pr.profileId === agent.id,
+                            )!
+                            return (
+                              <button
+                                key={agent.id}
+                                type="button"
+                                className="office-feed-row"
+                                onClick={() => inspect(agent.id)}
+                              >
+                                <span className="office-feed-avatar">
+                                  <Pixel look={look(profile)} />
+                                </span>
+                                <span className="office-feed-meta">
+                                  <span className="office-feed-top">
+                                    <b>{agent.name}</b>
+                                    <i
+                                      className={'dot ' + agent.dot}
+                                      aria-hidden="true"
+                                    />
+                                  </span>
+                                  <small>{agent.title}</small>
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                    {floorFeed.length > 0 && (
+                      <div className="office-feed-section">
+                        <h3>
+                          <Activity aria-hidden="true" />
+                          Live activity
+                        </h3>
+                        <ul className="office-feed-events">
+                          {floorFeed.map((item) => (
+                            <li key={item.id} className="office-feed-event">
+                              <i
+                                className={'dot ' + item.tone}
+                                aria-hidden="true"
+                              />
+                              <span className="office-feed-event-text">
+                                <b>{item.agentName}</b> — {item.text}
+                              </span>
+                              <small>
+                                <Timestamp value={item.at} />
+                              </small>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </aside>
+                </div>
+              </section>
               <div className="office-panels-grid">
                 <section className="office-panel">
                   <h2>
@@ -695,7 +917,7 @@ export function Observer({
                   {!!unlocated.length && (
                     <h3>
                       <Clock3 />
-                      Standby · {unlocated.length}
+                      Lounging · {unlocated.length}
                     </h3>
                   )}
                   <Roster list={unlocated} inspect={inspect} />
@@ -716,55 +938,6 @@ export function Observer({
                   ))}
                 </section>
               </div>
-              <details className="office-floor-collapse">
-                <summary className="office-floor-summary">
-                  <span className="office-floor-summary-label">
-                    <LayoutGrid aria-hidden="true" />
-                    <span>
-                      Pixel office view · {onFloor.length} active on floor
-                    </span>
-                    {unlocated.length > 0 && (
-                      <small>{unlocated.length} on standby</small>
-                    )}
-                  </span>
-                  <span className="office-floor-summary-cta" aria-hidden="true">
-                    <span>Map</span>
-                    <ChevronDown />
-                  </span>
-                </summary>
-                <div className="office-floor-body">
-                  <OfficeFloor
-                    agents={onFloor.map((p) => ({
-                      id: p.profileId,
-                      name: p.name,
-                      look: look(p),
-                      room: roomIndex(p.room),
-                      title: summary(p),
-                      dot: isStale(p) ? 'stale' : (p.primary?.run.state ?? 'gray'),
-                      stale: isStale(p),
-                    }))}
-                    openAgent={inspect}
-                    openRoom={(index) => select({ kind: 'room', index })}
-                    paused={offline}
-                    legend={
-                      <span className="legend">
-                        <span>
-                          <i className="dot" />
-                          Running
-                        </span>
-                        <span>
-                          <i className="dot blocked" />
-                          Blocked
-                        </span>
-                        <span>
-                          <i className="dot stale" />
-                          Stale
-                        </span>
-                      </span>
-                    }
-                  />
-                </div>
-              </details>
             </div>
           ))}
         {inspected && (
@@ -773,11 +946,20 @@ export function Observer({
           </Dialog>
         )}
         {view && selection?.kind === 'room' && (
-          <Dialog title={rooms[selection.index]} close={close}>
+          <Dialog
+            title={
+              selection.index < 0
+                ? 'Lounge & Hallway'
+                : rooms[selection.index]
+            }
+            close={close}
+          >
             <Roster
-              list={onFloor.filter(
-                (p) => roomIndex(p.room) === selection.index,
-              )}
+              list={
+                selection.index < 0
+                  ? unlocated
+                  : onFloor.filter((p) => roomIndex(p.room) === selection.index)
+              }
               inspect={inspect}
               empty
             />

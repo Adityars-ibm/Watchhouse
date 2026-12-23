@@ -37,6 +37,7 @@ import type {
   RevealedPosition,
 } from '../../contracts/rooms-v1.ts'
 import { Panel } from '../memory/Panel.tsx'
+import { onboardingClient, SetupError } from '../onboarding/client.ts'
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
@@ -1182,6 +1183,113 @@ function DemoFeedbackForm({
   )
 }
 
+function NewPlanningRoomCard({
+  room,
+  disabled,
+  onCreated,
+}: {
+  room: DesignRoomView
+  disabled: boolean
+  onCreated: (newRoomId: string) => void
+}) {
+  const [goal, setGoal] = useState(room.question)
+  const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState('')
+  const abortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort()
+    }
+  }, [])
+
+  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    if (disabled || submitting) return
+    const trimmed = goal.trim()
+    if (!trimmed) {
+      setSubmitError('Enter a goal for the new planning room.')
+      return
+    }
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    setSubmitting(true)
+    setSubmitError('')
+    try {
+      const oc = onboardingClient(controller.signal)
+      const portfolio = await oc.portfolio()
+      if (controller.signal.aborted) return
+      const started = await oc.meeting({
+        projectId: room.projectId,
+        revision: portfolio.revision,
+        goal: trimmed,
+        idempotencyKey: crypto.randomUUID(),
+        confirmed: true,
+      })
+      if (controller.signal.aborted) return
+      onCreated(started.roomId)
+    } catch (err) {
+      if (controller.signal.aborted) return
+      if (err instanceof DOMException && err.name === 'AbortError') return
+      setSubmitError(
+        err instanceof SetupError || err instanceof Error
+          ? err.message
+          : 'Could not start a new planning room.',
+      )
+    } finally {
+      if (!controller.signal.aborted) {
+        abortRef.current = null
+        setSubmitting(false)
+      }
+    }
+  }
+
+  return (
+    <section className="rooms-section" aria-label="Start a new planning room">
+      <div className="rooms-line spread">
+        <h3>
+          <Plus aria-hidden="true" />
+          Start a new planning room
+        </h3>
+      </div>
+      <p className="muted">
+        This room is closed ({room.decision?.outcome}) and remains in history.
+        Start a new planning room to dispatch fresh independent responses.
+      </p>
+      <form className="rooms-decision-form" onSubmit={handleSubmit}>
+        <div className="rooms-field">
+          <label htmlFor={`new-room-goal-${room.id}`}>Planning goal</label>
+          <input
+            id={`new-room-goal-${room.id}`}
+            value={goal}
+            onChange={(e) => setGoal(e.target.value)}
+            required
+            maxLength={500}
+            disabled={disabled || submitting}
+            placeholder="Describe what the agents should plan next…"
+          />
+        </div>
+        {submitError && (
+          <p className="rooms-error" role="alert">
+            {submitError}
+          </p>
+        )}
+        <div className="rooms-line rooms-decision-actions">
+          <button
+            type="submit"
+            className="btn primary"
+            disabled={disabled || submitting}
+          >
+            <Plus aria-hidden="true" />
+            {submitting ? 'Starting…' : 'Start new planning room'}
+          </button>
+        </div>
+      </form>
+    </section>
+  )
+}
+
 function RoomsWorkspace({
   initialRoom,
   projectId,
@@ -1640,6 +1748,20 @@ function RoomsWorkspace({
                         })
                       }
                       onCloseModal={() => setDraftModal(null)}
+                    />
+                  )}
+                {live &&
+                  activeRoom.kind === 'planning' &&
+                  activeRoom.decision &&
+                  activeRoom.decision.outcome !== 'accept' && (
+                    <NewPlanningRoomCard
+                      key={`new-room-${activeRoom.id}`}
+                      room={activeRoom}
+                      disabled={busy}
+                      onCreated={(newRoomId) => {
+                        setSelectedId(newRoomId)
+                        void load(undefined, projectFilter)
+                      }}
                     />
                   )}
                 {live &&

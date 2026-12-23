@@ -17,6 +17,13 @@ export type NavState = {
   projectId: string
 }
 
+export type NavAttentionCounts = Partial<Record<AppTab, number>>
+
+export function formatNavBadgeCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return ''
+  return count > 99 ? '99+' : String(Math.floor(count))
+}
+
 const APP_TAB_SET = new Set<string>(APP_TABS.map((t) => t.id))
 const MAX_PROJECT_ID_LENGTH = 200
 

@@ -280,6 +280,9 @@ export function inspectRepoSetup(repoPath: string): RepoSetupInspection {
   const pyprojectContent = readRegularRepoFile(repoPath, 'pyproject.toml')
   const hasRequirements = fileExistsInRepo(repoPath, 'requirements.txt')
   const hasPnpmLock = fileExistsInRepo(repoPath, 'pnpm-lock.yaml')
+  const hasNpmLock =
+    fileExistsInRepo(repoPath, 'package-lock.json') ||
+    fileExistsInRepo(repoPath, 'npm-shrinkwrap.json')
   const packageJsonContent = readRegularRepoFile(repoPath, 'package.json')
   const makefileContent = readRegularRepoFile(repoPath, 'Makefile')
   const readmeContent = readRegularRepoFile(repoPath, 'README.md')
@@ -313,7 +316,7 @@ export function inspectRepoSetup(repoPath: string): RepoSetupInspection {
     testCmd = pkgInfo.hasTestScript ? 'pnpm test' : hasMakeTest ? 'make test' : null
   } else if (packageJsonContent !== null) {
     detectedStack = 'Node (npm)'
-    proposedSetupCmd = 'npm ci --ignore-scripts'
+    proposedSetupCmd = hasNpmLock ? 'npm ci --ignore-scripts' : 'npm install --ignore-scripts'
     testCmd = pkgInfo.hasTestScript ? 'npm test' : hasMakeTest ? 'make test' : null
   } else if (makefileContent !== null) {
     detectedStack = 'Make'

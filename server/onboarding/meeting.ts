@@ -147,6 +147,7 @@ export function startPlanning(
   managerId?: string,
   meetingRuns?: string[],
   reservation?: {spend:number,tokens:number},
+  title?: string,
 ) {
   const { members, view } = readiness(config, owner, project, registry, null)
   if (view.blockers.length) throw new IntakeError(422, view.blockers.join(' '))
@@ -186,12 +187,13 @@ export function startPlanning(
       evidence.push({ kind: 'research', label: label.slice(0, 240), uri: null })
     }
   }
+  const roomTitle = pitch?.title ?? title ?? 'First planning meeting'
   const { room } = config.rooms.createRoom(
     {
       projectId: project.id,
       workRef: pitch?.pitchId ?? managerId ?? 'intake-' + project.id,
       kind: 'planning',
-      title: pitch?.title ?? 'First planning meeting',
+      title: roomTitle,
       question: goal,
       presenterId: members[0].identity,
       challengerId: members[1].identity,
@@ -208,10 +210,7 @@ export function startPlanning(
       {
         projectId: project.id,
         bindingId: b.bindingId,
-        taskLabel:
-          (pitch?.title ?? 'First planning meeting').slice(0, 120) +
-          ' · ' +
-          b.role,
+        taskLabel: roomTitle.slice(0, 120) + ' · ' + b.role,
         room: 'management',
         estimatedSpendUsd: reservation?.spend ?? view.spend,
         estimatedTokens: reservation?.tokens ?? view.tokens,

@@ -21,8 +21,12 @@ const publishGuidance =
 
 const publishNotices: Record<string, string> = {
   issue: 'Published GitHub issue — view in Delivery.',
+  issue_modify: 'Updated GitHub issue.',
+  issue_replace: 'Closed previous issue and opened a replacement on GitHub.',
   spec: 'Opened draft Spec PR — view in Delivery.',
   implementation: 'Opened draft Implementation PR — view in Delivery.',
+  redo_spec: 'Closed old Spec PR and queued a fresh OpenSpec revision.',
+  redo_implementation: 'Closed old Implementation PR and queued a fresh implementation revision.',
   verify: 'Verified human merge on GitHub — view in Delivery.',
   archive: 'Verified archive and parent issue closure — view in Delivery.',
 }
@@ -184,16 +188,28 @@ export function Manager({
   const [configOpen, setConfigOpen] = useState(false)
   const [pendingConfirm, setPendingConfirm] = useState<ConfirmRequest | null>(null)
   const [retryingStep, setRetryingStep] = useState('')
+  const [issueReviseOpen, setIssueReviseOpen] = useState(false)
+  const [issueFeedback, setIssueFeedback] = useState('')
+  const [issueMode, setIssueMode] = useState<'modify' | 'replace'>('modify')
+  const [prRedoOpen, setPrRedoOpen] = useState(false)
+  const [prRedoStage, setPrRedoStage] = useState<'spec' | 'implementation'>('spec')
+  const [prRedoFeedback, setPrRedoFeedback] = useState('')
   const [tickNow, setTickNow] = useState(Date.now)
   const stepTimerRef = useRef<{ key: string; startedAt: number } | null>(null)
   const generation = useRef(0)
   const base = useRef(0)
-  async function send(action: string, quiet = false, stage?: string, retry?: string) {
+  async function send(
+    action: string,
+    quiet = false,
+    stage?: string,
+    retry?: string,
+    extra?: Record<string, unknown>,
+  ) {
     const req = ++generation.current
     if (action === 'retry' && retry) setRetryingStep(retry)
     if (!quiet) {
       setFeedbackTarget(
-        action === 'publish'
+        action === 'publish' || action === 'issue_satisfy' || action === 'issue_revise'
           ? 'publish'
           : action === 'start'
             ? 'start'
@@ -222,6 +238,7 @@ export function Manager({
           title,
           policy: draft ?? view?.policy,
           ...scope,
+          ...extra,
         }),
       })
       if (response.status === 404) {
@@ -247,6 +264,22 @@ export function Manager({
         }
         if (action === 'publish' && stage) {
           setNotice(publishNotices[stage] ?? 'Published to GitHub — view in Delivery.')
+          if (stage === 'issue_modify' || stage === 'issue_replace') {
+            setIssueReviseOpen(false)
+            setIssueFeedback('')
+          }
+          if (stage === 'redo_spec' || stage === 'redo_implementation') {
+            setPrRedoOpen(false)
+            setPrRedoFeedback('')
+          }
+        }
+        if (action === 'issue_satisfy') {
+          setNotice('Issue marked as satisfied.')
+          setIssueReviseOpen(false)
+        }
+        if (action === 'issue_revise') {
+          setNotice('Manager agent is drafting a revised issue.')
+          setIssueReviseOpen(false)
         }
       }
     } catch (e) {
@@ -324,6 +357,23 @@ export function Manager({
     (t) => t.id === retryingStep || (g.status === 'active' && t.run && !t.output),
   )
   const isRetrying = Boolean(retryingStep && g?.status === 'paused')
+  const finishedWithoutOutputStep =
+    g?.status === 'paused'
+      ? g.steps.find(
+          (t) =>
+            Boolean(t.run) &&
+            !t.output &&
+            (t.runState === 'failed' ||
+              t.runState === 'cancelled' ||
+              t.runState === 'completed'),
+        )
+      : undefined
+  const retryableStep =
+    finishedWithoutOutputStep &&
+    retryingStep !== finishedWithoutOutputStep.id &&
+    (finishedWithoutOutputStep.attempt ?? 0) < 2
+      ? finishedWithoutOutputStep
+      : undefined
   const hasDiagnosticReason = /invalid manager plan|publication restricted|error|failed|restricted|stale/i.test(
     g?.reason ?? '',
   )
@@ -342,6 +392,7 @@ export function Manager({
     preview?.effective.find((a) => a.action === 'publish')?.rule === 'disabled'
   const publishDisabledInView =
     view.effective.find((a) => a.action === 'publish')?.rule === 'disabled'
+  const githubMissing = view.githubConfigured === false
   const isPublishError = /publication restricted/i.test(error)
   const isPublishReason = /publication restricted/i.test(g?.reason ?? '')
   const issueUrl = safeExternalUrl(g?.links?.issueUrl)
@@ -351,23 +402,80 @@ export function Manager({
   const isIssuePublished = Boolean(issueUrl || g?.links?.issueNumber)
   const isSpecPrOpen = Boolean(specPrUrl || g?.links?.specPrNumber)
   const isImplPrOpen = Boolean(implPrUrl || g?.links?.implPrNumber)
-  const getPublishButtonState = (stage: string): { label: string; disabled: boolean } => {
+  const hasSpecOutput = Boolean(g?.steps.find((t) => t.action === 'spec')?.output)
+  const implSteps = g?.steps.filter((t) => t.action === 'implement') ?? []
+  const hasImplOutput = implSteps.length > 0 && implSteps.every((t) => Boolean(t.output))
+  const getPublishButtonState = (
+    stage: string,
+  ): { label: string; disabled: boolean; done?: boolean; reason?: string } => {
     if (stage === 'issue' && isIssuePublished) {
       return {
         label: g?.links?.issueNumber ? `Issue #${g.links.issueNumber} ✓` : 'Issue published ✓',
         disabled: true,
+        done: true,
+        reason: 'Already created on GitHub',
       }
     }
-    if (stage === 'spec' && isSpecPrOpen) {
-      return {
-        label: g?.links?.specPrNumber ? `Spec PR #${g.links.specPrNumber} ✓` : 'Spec PR open ✓',
-        disabled: true,
+    if (stage === 'spec') {
+      if (isSpecPrOpen) {
+        return {
+          label: g?.links?.specPrNumber ? `Spec PR #${g.links.specPrNumber} ✓` : 'Spec PR open ✓',
+          disabled: true,
+          done: true,
+          reason: 'Already created on GitHub',
+        }
+      }
+      if (!isIssuePublished) {
+        return {
+          label: publishLabels[stage] ?? stage,
+          disabled: true,
+          reason: 'Publish the parent issue first',
+        }
+      }
+      if (!hasSpecOutput) {
+        return {
+          label: publishLabels[stage] ?? stage,
+          disabled: true,
+          reason: 'Waiting for the spec step to finish',
+        }
       }
     }
-    if (stage === 'implementation' && isImplPrOpen) {
+    if (stage === 'implementation') {
+      if (isImplPrOpen) {
+        return {
+          label: g?.links?.implPrNumber ? `Impl PR #${g.links.implPrNumber} ✓` : 'Impl PR open ✓',
+          disabled: true,
+          done: true,
+          reason: 'Already created on GitHub',
+        }
+      }
+      if (!isSpecPrOpen) {
+        return {
+          label: publishLabels[stage] ?? stage,
+          disabled: true,
+          reason: 'Open and merge the Spec PR first',
+        }
+      }
+      if (!hasImplOutput) {
+        return {
+          label: publishLabels[stage] ?? stage,
+          disabled: true,
+          reason: 'Waiting for implementation steps to finish',
+        }
+      }
+    }
+    if (stage === 'verify' && !isSpecPrOpen && !isImplPrOpen) {
       return {
-        label: g?.links?.implPrNumber ? `Impl PR #${g.links.implPrNumber} ✓` : 'Impl PR open ✓',
+        label: publishLabels[stage] ?? stage,
         disabled: true,
+        reason: 'Open a Spec or Implementation PR first',
+      }
+    }
+    if (stage === 'archive' && !isImplPrOpen) {
+      return {
+        label: publishLabels[stage] ?? stage,
+        disabled: true,
+        reason: 'Open and merge the Implementation PR first',
       }
     }
     return {
@@ -534,6 +642,11 @@ export function Manager({
               or reapply the policy for this runtime.
             </p>
           )}
+          {githubMissing && (
+            <p role="status" className="notice">
+              GitHub publishing is disabled because <code>WATCHHOUSE_MANAGER_GITHUB_TOKEN</code> is not set. Add a scoped write token to <code>.env</code> and restart Watchhouse to publish issues, PRs, and archive transitions.
+            </p>
+          )}
           {g && (
             <div className="wh-control-deck">
               <div className="wh-goal-header">
@@ -628,11 +741,14 @@ export function Manager({
                       return (
                         <button
                           type="button"
-                          className={publishState.disabled ? 'btn wh-publish-done' : 'btn'}
+                          className={publishState.done ? 'btn wh-publish-done' : 'btn'}
                           key={stage}
-                          disabled={busy || publishState.disabled}
+                          disabled={busy || publishState.disabled || githubMissing}
                           title={
-                            publishState.disabled ? 'Already created on GitHub' : undefined
+                            publishState.reason ??
+                            (githubMissing
+                              ? 'Set WATCHHOUSE_MANAGER_GITHUB_TOKEN in .env and restart Watchhouse'
+                              : undefined)
                           }
                           onClick={() =>
                             requestConfirm({
@@ -654,6 +770,338 @@ export function Manager({
                     })}
                     {renderInlineFeedback('publish')}
                   </div>
+                  {isIssuePublished && g?.links?.issueNumber && (
+                    <div className="wh-issue-review">
+                      <div className="wh-issue-review-head">
+                        <span className="wh-section-label">
+                          {g.issueReview?.status === 'satisfied' &&
+                          g.issueReview.issueNumber === g.links.issueNumber
+                            ? `Issue #${g.links.issueNumber} · Satisfied ✓`
+                            : g.issueReview?.status === 'revised' &&
+                                g.issueReview.issueNumber === g.links.issueNumber
+                              ? `Issue #${g.links.issueNumber} · Revised`
+                              : g.issueReview?.status === 'replaced' &&
+                                  g.issueReview.issueNumber === g.links.issueNumber
+                                ? `Issue #${g.links.issueNumber}${g.issueReview.previousIssueNumber ? ` (replaced #${g.issueReview.previousIssueNumber})` : ''}`
+                                : `Are you satisfied with Issue #${g.links.issueNumber}?`}
+                        </span>
+                        <div className="wh-issue-review-actions">
+                          {!(
+                            g.issueReview?.status === 'satisfied' &&
+                            g.issueReview.issueNumber === g.links.issueNumber
+                          ) && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={busy}
+                              onClick={() => void send('issue_satisfy')}
+                            >
+                              Satisfied
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={busy || g.issueRevision?.status === 'drafting'}
+                            onClick={() => setIssueReviseOpen((prev) => !prev)}
+                          >
+                            {issueReviseOpen ? 'Cancel' : 'Dissatisfied / Revise'}
+                          </button>
+                        </div>
+                      </div>
+                      {g.issueRevision?.status === 'drafting' && (
+                        <p aria-live="polite" className="wh-running-banner">
+                          <InlineSpinner /> Manager agent is drafting a revised issue…
+                        </p>
+                      )}
+                      {g.issueRevision?.status === 'failed' && g.issueRevision.error && (
+                        <p role="alert" className="notice">
+                          {g.issueRevision.error}
+                        </p>
+                      )}
+                      {g.issueRevision?.status === 'ready' && g.issueRevision.draft && (
+                        <div className="wh-issue-draft">
+                          <strong>Drafted issue revision</strong>
+                          <p>
+                            <span className="muted">Title:</span> {g.issueRevision.draft.title}
+                          </p>
+                          <p>
+                            <span className="muted">Summary:</span> {g.issueRevision.draft.summary}
+                          </p>
+                          {g.issueRevision.draft.details && (
+                            <pre className="wh-issue-draft-details">
+                              {g.issueRevision.draft.details}
+                            </pre>
+                          )}
+                          <div className="wh-action-row">
+                            <button
+                              type="button"
+                              className="btn primary"
+                              disabled={busy || githubMissing}
+                              title={
+                                githubMissing
+                                  ? 'Set WATCHHOUSE_MANAGER_GITHUB_TOKEN in .env and restart Watchhouse'
+                                  : undefined
+                              }
+                              onClick={() => {
+                                const stage =
+                                  g.issueRevision?.mode === 'replace'
+                                    ? 'issue_replace'
+                                    : 'issue_modify'
+                                const label =
+                                  stage === 'issue_replace'
+                                    ? `Close #${g.links?.issueNumber} & open new issue`
+                                    : `Modify Issue #${g.links?.issueNumber}`
+                                requestConfirm({
+                                  title: label,
+                                  message:
+                                    stage === 'issue_replace'
+                                      ? 'Create a new issue with the revised draft, comment on the old issue, and close it?'
+                                      : 'Update the existing GitHub issue with this revised draft?',
+                                  details: [
+                                    { label: 'Title', value: g.issueRevision!.draft!.title },
+                                  ],
+                                  confirmLabel: label,
+                                  onConfirm: () =>
+                                    void send('publish', false, stage, undefined, {
+                                      useDraft: true,
+                                    }),
+                                })
+                              }}
+                            >
+                              {g.issueRevision.mode === 'replace'
+                                ? `Close #${g.links.issueNumber} & open new issue`
+                                : `Modify Issue #${g.links.issueNumber}`}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={busy || githubMissing}
+                              title={
+                                githubMissing
+                                  ? 'Set WATCHHOUSE_MANAGER_GITHUB_TOKEN in .env and restart Watchhouse'
+                                  : undefined
+                              }
+                              onClick={() => {
+                                const altStage =
+                                  g.issueRevision?.mode === 'replace'
+                                    ? 'issue_modify'
+                                    : 'issue_replace'
+                                const label =
+                                  altStage === 'issue_replace'
+                                    ? `Close #${g.links?.issueNumber} & open new issue`
+                                    : `Modify Issue #${g.links?.issueNumber}`
+                                requestConfirm({
+                                  title: label,
+                                  message:
+                                    altStage === 'issue_replace'
+                                      ? 'Create a new issue with the revised draft, comment on the old issue, and close it?'
+                                      : 'Update the existing GitHub issue with this revised draft?',
+                                  details: [
+                                    { label: 'Title', value: g.issueRevision!.draft!.title },
+                                  ],
+                                  confirmLabel: label,
+                                  onConfirm: () =>
+                                    void send('publish', false, altStage, undefined, {
+                                      useDraft: true,
+                                    }),
+                                })
+                              }}
+                            >
+                              {g.issueRevision.mode === 'replace'
+                                ? `Modify Issue #${g.links.issueNumber}`
+                                : `Close #${g.links.issueNumber} & open new issue`}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {issueReviseOpen && (
+                        <div className="wh-issue-draft">
+                          <label>
+                            What should change in Issue #{g.links.issueNumber}?
+                            <textarea
+                              maxLength={1000}
+                              rows={3}
+                              value={issueFeedback}
+                              onChange={(e) => setIssueFeedback(e.target.value)}
+                              placeholder="Describe missing details, wrong scope, or what the replacement issue should cover…"
+                            />
+                          </label>
+                          <div className="wh-issue-mode-row">
+                            <label>
+                              <input
+                                type="radio"
+                                name={`issue-mode-${g.id}`}
+                                checked={issueMode === 'modify'}
+                                onChange={() => setIssueMode('modify')}
+                              />{' '}
+                              Modify existing issue (#{g.links.issueNumber})
+                            </label>
+                            <label>
+                              <input
+                                type="radio"
+                                name={`issue-mode-${g.id}`}
+                                checked={issueMode === 'replace'}
+                                onChange={() => setIssueMode('replace')}
+                              />{' '}
+                              Close #{g.links.issueNumber} and open a new issue
+                            </label>
+                          </div>
+                          <div className="wh-action-row">
+                            <button
+                              type="button"
+                              className="btn primary"
+                              disabled={busy || !issueFeedback.trim()}
+                              onClick={() =>
+                                void send('issue_revise', false, undefined, undefined, {
+                                  mode: issueMode,
+                                  feedback: issueFeedback.trim(),
+                                })
+                              }
+                            >
+                              Have agent revise
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={busy || githubMissing}
+                              title={
+                                githubMissing
+                                  ? 'Set WATCHHOUSE_MANAGER_GITHUB_TOKEN in .env and restart Watchhouse'
+                                  : undefined
+                              }
+                              onClick={() => {
+                                const stage =
+                                  issueMode === 'replace' ? 'issue_replace' : 'issue_modify'
+                                const label =
+                                  stage === 'issue_replace'
+                                    ? `Close #${g.links?.issueNumber} & open new issue`
+                                    : `Modify Issue #${g.links?.issueNumber}`
+                                requestConfirm({
+                                  title: label,
+                                  message:
+                                    stage === 'issue_replace'
+                                      ? 'Close the current issue and open a new one directly from current research & room findings?'
+                                      : 'Update the existing issue directly with current research & room findings?',
+                                  details: issueFeedback.trim()
+                                    ? [{ label: 'Feedback', value: truncatePreview(issueFeedback) }]
+                                    : [],
+                                  confirmLabel: label,
+                                  onConfirm: () =>
+                                    void send('publish', false, stage, undefined, {
+                                      useDraft: false,
+                                      feedback: issueFeedback.trim(),
+                                    }),
+                                })
+                              }}
+                            >
+                              Apply directly to GitHub
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {(isSpecPrOpen || isImplPrOpen) && (
+                    <div className="wh-issue-review">
+                      <div className="wh-issue-review-head">
+                        <span className="wh-section-label">Redo PR</span>
+                        <div className="wh-issue-review-actions">
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={busy}
+                            onClick={() => {
+                              setPrRedoOpen((prev) => {
+                                const next = !prev
+                                if (next) {
+                                  setPrRedoStage(isImplPrOpen ? 'implementation' : 'spec')
+                                }
+                                return next
+                              })
+                            }}
+                          >
+                            {prRedoOpen ? 'Cancel' : 'Redo PR'}
+                          </button>
+                        </div>
+                      </div>
+                      {prRedoOpen && (
+                        <div className="wh-issue-draft">
+                          <div className="wh-issue-mode-row">
+                            {isSpecPrOpen && (
+                              <label>
+                                <input
+                                  type="radio"
+                                  name={`pr-redo-${g.id}`}
+                                  checked={prRedoStage === 'spec'}
+                                  onChange={() => setPrRedoStage('spec')}
+                                />{' '}
+                                Redo Spec PR
+                                {g.links?.specPrNumber ? ` (#${g.links.specPrNumber})` : ''}
+                              </label>
+                            )}
+                            {isImplPrOpen && (
+                              <label>
+                                <input
+                                  type="radio"
+                                  name={`pr-redo-${g.id}`}
+                                  checked={prRedoStage === 'implementation'}
+                                  onChange={() => setPrRedoStage('implementation')}
+                                />{' '}
+                                Redo Implementation PR
+                                {g.links?.implPrNumber ? ` (#${g.links.implPrNumber})` : ''}
+                              </label>
+                            )}
+                          </div>
+                          <label>
+                            What went wrong or should change in the new PR? (optional)
+                            <textarea
+                              maxLength={1000}
+                              rows={3}
+                              value={prRedoFeedback}
+                              onChange={(e) => setPrRedoFeedback(e.target.value)}
+                              placeholder="Describe what to fix or improve in the replacement PR…"
+                            />
+                          </label>
+                          <div className="wh-action-row">
+                            <button
+                              type="button"
+                              className="btn primary"
+                              disabled={busy || githubMissing}
+                              title={
+                                githubMissing
+                                  ? 'Set WATCHHOUSE_MANAGER_GITHUB_TOKEN in .env and restart Watchhouse'
+                                  : undefined
+                              }
+                              onClick={() => {
+                                const effectiveStage =
+                                  prRedoStage === 'implementation' && isImplPrOpen
+                                    ? 'redo_implementation'
+                                    : 'redo_spec'
+                                const isSpec = effectiveStage === 'redo_spec'
+                                requestConfirm({
+                                  title: isSpec ? 'Close & redo Spec PR' : 'Close & redo Implementation PR',
+                                  message: isSpec
+                                    ? 'Close the current Spec PR (and any open Implementation PR), reset the spec step with your feedback, and draft a fresh OpenSpec PR?'
+                                    : 'Close the current Implementation PR, keep the merged spec intact, and re-run implementation with your feedback?',
+                                  details: prRedoFeedback.trim()
+                                    ? [{ label: 'Feedback', value: truncatePreview(prRedoFeedback) }]
+                                    : [],
+                                  confirmLabel: 'Close & redo PR',
+                                  onConfirm: () =>
+                                    void send('publish', false, effectiveStage, undefined, {
+                                      feedback: prRedoFeedback.trim(),
+                                    }),
+                                })
+                              }}
+                            >
+                              Close &amp; redo PR
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -681,7 +1129,36 @@ export function Manager({
                     Review {g.pending} in Needs You.
                   </span>
                 )}
-                {g.status === 'paused' ? button('Resume', 'resume') : button('Pause', 'pause')}
+                {g.status === 'paused' ? (
+                  retryableStep ? (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() =>
+                        requestConfirm({
+                          title: `Retry ${retryableStep.id}`,
+                          message: 'Retry this finished run with a new reservation?',
+                          details: [
+                            { label: 'Step', value: retryableStep.id },
+                            { label: 'Agent', value: formatAgent(retryableStep.binding) },
+                          ],
+                          confirmLabel: `Retry ${retryableStep.id}`,
+                          onConfirm: () => void send('retry', false, undefined, retryableStep.id),
+                        })
+                      }
+                    >
+                      Retry {retryableStep.id}
+                    </button>
+                  ) : finishedWithoutOutputStep ? (
+                    <span className="wh-pending-note">
+                      Max retries reached for {finishedWithoutOutputStep.id} — cancel and start a new goal.
+                    </span>
+                  ) : (
+                    button('Resume', 'resume')
+                  )
+                ) : (
+                  button('Pause', 'pause')
+                )}
                 {view.amendmentRequested &&
                   g.steps.some((t) => t.action === 'spec' && t.output) &&
                   button('Amend spec after demo', 'amend', true)}
@@ -713,11 +1190,17 @@ export function Manager({
                     ? 'Returned'
                     : t.id === retryingStep
                       ? 'Retrying'
-                      : t.run
-                        ? g.status === 'active'
-                          ? 'Running'
-                          : 'Submitted'
-                        : 'Waiting'
+                      : t.runState === 'failed'
+                        ? 'Failed'
+                        : t.runState === 'cancelled'
+                          ? 'Cancelled'
+                          : t.runState === 'blocked'
+                            ? 'Blocked'
+                            : t.run
+                              ? g.status === 'active'
+                                ? 'Running'
+                                : 'Submitted'
+                              : 'Waiting'
                   const prettyJson = t.output ? tryFormatJson(t.output) : null
                   return (
                     <details key={t.id} className={isStepActive ? 'is-active' : undefined}>
@@ -731,6 +1214,11 @@ export function Manager({
                       <p className="muted">Agent · {formatAgent(t.binding)}</p>
                       <p>Check · {t.check}</p>
                       {t.run && <p className="muted">Run · {t.run}</p>}
+                      {t.error && (
+                        <p role="alert" className="notice">
+                          {t.error}
+                        </p>
+                      )}
                       {t.run &&
                         !t.output &&
                         g.status === 'paused' &&
