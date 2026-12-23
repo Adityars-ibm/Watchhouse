@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { GitCompareArrows, Layers3 } from 'lucide-react'
 import type {
   EffectivePolicyPreview,
+  PlanDiffItem,
   RegistryPlanRequest,
   RegistryPlanDiff,
 } from '../../contracts/registry-v1.ts'
@@ -9,6 +10,63 @@ import { applyEnabled } from './validation.ts'
 import { title } from './Editors.tsx'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
+
+function buildNameLookup(draft?: RegistryPlanRequest) {
+  const projects = new Map<string, string>()
+  const profiles = new Map<string, string>()
+  const bindings = new Map<string, string>()
+  if (draft) {
+    for (const p of draft.projects) projects.set(p.id, p.name)
+    for (const p of draft.profiles) profiles.set(p.id, p.name)
+    for (const b of draft.bindings) {
+      const profileName = profiles.get(b.profileId) ?? b.profileId
+      const projectName = projects.get(b.projectId) ?? b.projectId
+      bindings.set(b.bindingId, `${profileName} · ${projectName} (${title(b.role)})`)
+    }
+  }
+  const projectName = (id: string) => projects.get(id) ?? id
+  const profileName = (id: string) => profiles.get(id) ?? id
+  const bindingName = (id: string) => bindings.get(id) ?? id
+  const entityName = (kind: PlanDiffItem['kind'], id: string) => {
+    if (kind === 'project') return projectName(id)
+    if (kind === 'profile') return profileName(id)
+    return bindingName(id)
+  }
+  const humanize = (text: string) => {
+    let out = text
+    for (const [id, label] of bindings) {
+      if (out.includes(id)) out = out.replaceAll(id, label)
+    }
+    for (const [id, label] of projects) {
+      if (out.includes(id)) out = out.replaceAll(id, label)
+    }
+    for (const [id, label] of profiles) {
+      if (out.includes(id)) out = out.replaceAll(id, label)
+    }
+    return out
+  }
+  return { projectName, profileName, bindingName, entityName, humanize }
+}
+
+function arrayDelta(before: unknown, after: unknown): string | null {
+  if (
+    !Array.isArray(before) ||
+    !Array.isArray(after) ||
+    !before.every((v) => typeof v === 'string') ||
+    !after.every((v) => typeof v === 'string')
+  ) {
+    return null
+  }
+  const beforeSet = new Set(before)
+  const afterSet = new Set(after)
+  const added = after.filter((v) => !beforeSet.has(v))
+  const removed = before.filter((v) => !afterSet.has(v))
+  if (added.length === 0 && removed.length === 0) return null
+  const parts: string[] = []
+  if (added.length > 0) parts.push(`added: ${added.join(', ')}`)
+  if (removed.length > 0) parts.push(`removed: ${removed.join(', ')}`)
+  return parts.join('; ')
+}
 
 function summarizeValue(value: unknown): string {
   if (value == null) return '—'
@@ -28,7 +86,10 @@ function summarizeValue(value: unknown): string {
       .map(([k, v]) => {
         const label = k.replace(/[A-Z]/g, (c) => ' ' + c.toLowerCase())
         if (v && typeof v === 'object') {
-          return `${label}: ${Array.isArray(v) ? v.length + ' items' : 'updated'}`
+          if (Array.isArray(v)) {
+            return `${label}: ${summarizeValue(v)}`
+          }
+          return `${label}: updated`
         }
         return `${label}: ${summarizeValue(v)}`
       })
@@ -37,11 +98,55 @@ function summarizeValue(value: unknown): string {
   return String(value)
 }
 
-function CellValue({ value }: { value: unknown }) {
+function summarizeObjectWithDelta(
+  value: Record<string, unknown>,
+  other: Record<string, unknown> | null | undefined,
+): string {
+  const entries = Object.entries(value)
+  if (entries.length === 0) return 'None'
+  return entries
+    .map(([k, v]) => {
+      const label = k.replace(/[A-Z]/g, (c) => ' ' + c.toLowerCase())
+      if (other && typeof other === 'object') {
+        const delta = arrayDelta(other[k], v)
+        if (delta) return `${label}: ${delta}`
+      }
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        return `${label}: updated`
+      }
+      return `${label}: ${summarizeValue(v)}`
+    })
+    .join(' · ')
+}
+
+function CellValue({
+  value,
+  compareTo,
+}: {
+  value: unknown
+  compareTo?: unknown
+}) {
   if (value !== null && typeof value === 'object') {
+    const delta = !Array.isArray(value)
+      ? null
+      : compareTo !== undefined
+        ? arrayDelta(compareTo, value)
+        : null
+    const summary =
+      !Array.isArray(value) &&
+      compareTo !== null &&
+      typeof compareTo === 'object' &&
+      !Array.isArray(compareTo)
+        ? summarizeObjectWithDelta(
+            value as Record<string, unknown>,
+            compareTo as Record<string, unknown>,
+          )
+        : delta
+          ? `${summarizeValue(value)} (${delta})`
+          : summarizeValue(value)
     return (
       <>
-        <span>{summarizeValue(value)}</span>
+        <span>{summary}</span>
         <TechDetails label="Raw JSON diff">
           <pre>{JSON.stringify(value, null, 2)}</pre>
         </TechDetails>
@@ -50,18 +155,83 @@ function CellValue({ value }: { value: unknown }) {
   }
   return <>{summarizeValue(value)}</>
 }
+
+function PlanItem({
+  row,
+  names,
+}: {
+  row: PlanDiffItem
+  names: ReturnType<typeof buildNameLookup>
+}) {
+  const keys = [
+    ...new Set([
+      ...Object.keys(row.before ?? {}),
+      ...Object.keys(row.after ?? {}),
+    ]),
+  ]
+  const displayName = names.entityName(row.kind, row.id)
+  return (
+    <details open={row.classification !== 'unchanged'}>
+      <summary title={displayName !== row.id ? row.id : undefined}>
+        <span className={'rg-tag ' + row.classification}>
+          {title(row.classification)}
+        </span>{' '}
+        {title(row.kind)} · {displayName}
+      </summary>
+      <p>{names.humanize(row.summary)}</p>
+      {!!keys.length && (
+        <table>
+          <thead>
+            <tr>
+              <th>Field</th>
+              <th>Before</th>
+              <th>After</th>
+            </tr>
+          </thead>
+          <tbody>
+            {keys.map((k) => {
+              const beforeVal = row.before?.[k]
+              const afterVal = row.after?.[k]
+              return (
+                <tr key={k}>
+                  <th scope="row">
+                    {k.replace(/[A-Z]/g, (c) => ' ' + c.toLowerCase())}
+                  </th>
+                  <td>
+                    <CellValue value={beforeVal} />
+                  </td>
+                  <td>
+                    <CellValue value={afterVal} compareTo={beforeVal} />
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      )}
+    </details>
+  )
+}
+
 export function Comparison({
+  draft,
   plan,
   busy,
   dryRun,
   apply,
 }: {
+  draft?: RegistryPlanRequest
   plan: RegistryPlanDiff | null
   busy: boolean
   dryRun: () => void
   apply: () => void
 }) {
   const allowed = applyEnabled(plan)
+  const names = buildNameLookup(draft)
+  const changedItems =
+    plan?.items.filter((item) => item.classification !== 'unchanged') ?? []
+  const unchangedItems =
+    plan?.items.filter((item) => item.classification === 'unchanged') ?? []
   return (
     <section className="rg-box rg-plan">
       <div className="rg-heading">
@@ -106,56 +276,30 @@ export function Comparison({
               Revision {plan.baseRevision} → {plan.targetRevision}
             </small>
           </div>
-          {plan.violations.map((v, i) => (
-            <div className="rg-violation" key={i}>
-              <b>{title(v.code)}</b> · {v.bindingId ?? v.projectId}
-              <p>{v.message}</p>
-            </div>
-          ))}
-          {plan.items.map((row, i) => {
-            const keys = [
-              ...new Set([
-                ...Object.keys(row.before ?? {}),
-                ...Object.keys(row.after ?? {}),
-              ]),
-            ]
+          {plan.violations.map((v, i) => {
+            const target = v.bindingId
+              ? names.bindingName(v.bindingId)
+              : v.projectId
+                ? names.projectName(v.projectId)
+                : 'Registry'
             return (
-              <details
-                key={row.id + i}
-                open={row.classification !== 'unchanged'}
-              >
-                <summary>
-                  <span className={'rg-tag ' + row.classification}>
-                    {title(row.classification)}
-                  </span>{' '}
-                  {row.kind} · {row.id}
-                </summary>
-                <p>{row.summary}</p>
-                {!!keys.length && (
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Field</th>
-                        <th>Before</th>
-                        <th>After</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {keys.map((k) => (
-                        <tr key={k}>
-                          <th scope="row">
-                            {k.replace(/[A-Z]/g, (c) => ' ' + c.toLowerCase())}
-                          </th>
-                          <td><CellValue value={row.before?.[k]} /></td>
-                          <td><CellValue value={row.after?.[k]} /></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-              </details>
+              <div className="rg-violation" key={i}>
+                <b>{title(v.code)}</b> · {target}
+                <p>{names.humanize(v.message)}</p>
+              </div>
             )
           })}
+          {changedItems.map((row, i) => (
+            <PlanItem key={row.id + i} row={row} names={names} />
+          ))}
+          {unchangedItems.length > 0 && (
+            <details>
+              <summary>Unchanged items ({unchangedItems.length})</summary>
+              {unchangedItems.map((row, i) => (
+                <PlanItem key={row.id + i} row={row} names={names} />
+              ))}
+            </details>
+          )}
         </>
       )}
     </section>
@@ -206,17 +350,18 @@ export function Policies({
         {visible.map((v) => {
           const b = draft.bindings.find((x) => x.bindingId === v.bindingId)
           const project = draft.projects.find((x) => x.id === v.projectId)
+          const profile = draft.profiles.find((x) => x.id === v.profileId)
           const pinned = v.pinnedVersions,
             limits = v.effectiveLimits
           return (
-            <article key={v.bindingId}>
+            <article key={v.bindingId} title={v.bindingId}>
               <h3>
                 {project?.name ?? v.projectId}{' '}
                 <span className="rg-tag">
-                  {b?.flavour.label ?? v.bindingId}
+                  {b ? title(b.flavour.label) : v.bindingId}
                 </span>
               </h3>
-              <small>{v.bindingId}</small>
+              <small>{profile?.name ?? v.profileId}</small>
               <dl>
                 <dt>Role</dt>
                 <dd>

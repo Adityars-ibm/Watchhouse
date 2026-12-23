@@ -48,11 +48,75 @@ export function completeTeamWork(
       clean,
     )
   if (context.stage) {
-    const updated = store.db
-      .prepare(
-        'UPDATE team_work SET output=? WHERE run_id=? AND project_id=? AND room_id=? AND output IS NULL',
-      )
-      .run(safe ? clean + '\n' : null, runId, projectId, context.roomId)
+    const retryOfRunId =
+      typeof (context as PlanningContext & { retryOfRunId?: unknown }).retryOfRunId === 'string'
+        ? (context as PlanningContext & { retryOfRunId: string }).retryOfRunId.trim()
+        : ''
+    const nextOutput = safe ? clean + '\n' : null
+    let updated: { changes: number | bigint }
+    if (retryOfRunId && retryOfRunId !== runId) {
+      let nextAgentId: string | null = null
+      let nextProfileId: string | null = null
+      try {
+        const binding = store
+          .getSnapshot([])
+          .bindings.find(
+            (b) => b.projectId === projectId && b.bindingId === run.bindingId,
+          )
+        if (binding) {
+          nextAgentId = binding.damAgentId
+          nextProfileId = binding.profileId
+        }
+      } catch {
+        /* keep existing agent_id/profile_id when snapshot is unavailable */
+      }
+      if (context.stage === 'review' && nextAgentId && nextProfileId) {
+        const existing = store.db
+          .prepare(
+            'SELECT source_run FROM team_work WHERE run_id=? AND project_id=? AND room_id=? AND stage=? AND output IS NULL',
+          )
+          .get(retryOfRunId, projectId, context.roomId, context.stage) as
+          | { source_run: string | null }
+          | undefined
+        if (existing?.source_run) {
+          const source = store.db
+            .prepare('SELECT agent_id, profile_id FROM team_work WHERE run_id=? AND project_id=?')
+            .get(existing.source_run, projectId) as
+            | { agent_id: string; profile_id: string }
+            | undefined
+          if (source && (source.agent_id === nextAgentId || source.profile_id === nextProfileId)) {
+            return
+          }
+        }
+      }
+      updated = store.db
+        .prepare(
+          `UPDATE team_work
+           SET run_id=?,
+               output=?,
+               agent_id=COALESCE(?, agent_id),
+               profile_id=COALESCE(?, profile_id)
+           WHERE run_id=? AND project_id=? AND room_id=? AND stage=? AND output IS NULL
+             AND NOT EXISTS (SELECT 1 FROM team_work WHERE run_id=?)`,
+        )
+        .run(
+          runId,
+          nextOutput,
+          nextAgentId,
+          nextProfileId,
+          retryOfRunId,
+          projectId,
+          context.roomId,
+          context.stage,
+          runId,
+        )
+    } else {
+      updated = store.db
+        .prepare(
+          'UPDATE team_work SET output=? WHERE run_id=? AND project_id=? AND room_id=? AND output IS NULL',
+        )
+        .run(nextOutput, runId, projectId, context.roomId)
+    }
     if (safe && memoryStore && Number(updated.changes) > 0) {
       const nowIso = new Date().toISOString()
       const byteSize = Buffer.byteLength(clean + '\n', 'utf8')

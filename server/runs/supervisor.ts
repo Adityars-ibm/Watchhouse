@@ -367,6 +367,155 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     }
   }
 
+  function isTeamWorkStage(
+    stage: PlanningContext['stage'],
+  ): stage is 'spec' | 'prototype' | 'review' {
+    return stage === 'spec' || stage === 'prototype' || stage === 'review'
+  }
+
+  function getTeamWorkRowForRetry(
+    runId: string,
+    projectId: string,
+    roomId: string,
+    stage: 'spec' | 'prototype' | 'review',
+  ): { run_id: string; source_run: string | null; output: string | null } | undefined {
+    const db = (
+      registryStore as {
+        db?: { prepare?: (sql: string) => { get: (...args: unknown[]) => unknown } }
+      }
+    ).db
+    if (!db || typeof db.prepare !== 'function') return undefined
+    try {
+      return db
+        .prepare(
+          'SELECT run_id, source_run, output FROM team_work WHERE run_id=? AND project_id=? AND room_id=? AND stage=? AND output IS NULL',
+        )
+        .get(runId, projectId, roomId, stage) as
+        | { run_id: string; source_run: string | null; output: string | null }
+        | undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  function isIndependentReviewer(
+    sourceRunId: string | null,
+    projectId: string,
+    binding: ProjectBindingConfig,
+  ): boolean {
+    if (!sourceRunId) return false
+    const db = (
+      registryStore as {
+        db?: { prepare?: (sql: string) => { get: (...args: unknown[]) => unknown } }
+      }
+    ).db
+    if (!db || typeof db.prepare !== 'function') return false
+    try {
+      const source = db
+        .prepare('SELECT agent_id, profile_id FROM team_work WHERE run_id=? AND project_id=?')
+        .get(sourceRunId, projectId) as { agent_id: string; profile_id: string } | undefined
+      return Boolean(
+        source &&
+          source.agent_id !== binding.damAgentId &&
+          source.profile_id !== binding.profileId,
+      )
+    } catch {
+      return false
+    }
+  }
+
+  function resolveRetriedTeamWork(
+    project: {
+      id: string
+      autonomyLevel: number
+      limits: { allowedActions: string[] }
+    },
+    binding: ProjectBindingConfig,
+    request: DispatchRunRequest,
+  ): { retryOfRunId: string; planning: PlanningContext } | undefined {
+    const targetRoom = request.room ?? null
+    const targetIsReview = Boolean(request.isReviewTask)
+    const normalizedLabel = sanitizeSummary(request.taskLabel, 160)
+    const candidates = runStore
+      .listRuns({ projectId: project.id, states: ['failed', 'cancelled'] })
+      .filter(
+        (r) =>
+          r.room === targetRoom &&
+          r.isReviewTask === targetIsReview &&
+          sanitizeSummary(r.taskLabel, 160) === normalizedLabel,
+      )
+    if (candidates.length === 0) return undefined
+    // Prefer same bindingId first to avoid cross-agent ambiguity.
+    const ordered = [
+      ...candidates.filter((r) => r.bindingId === binding.bindingId),
+      ...candidates.filter((r) => r.bindingId !== binding.bindingId),
+    ]
+    for (const candidate of ordered) {
+      const outbox = runStore.getOutboxForRun(candidate.runId, 'submit_run')
+      const prevPlanning = outbox?.payload.planning as PlanningContext | undefined
+      if (
+        !prevPlanning ||
+        prevPlanning.managerId ||
+        !prevPlanning.roomId ||
+        !isTeamWorkStage(prevPlanning.stage)
+      ) {
+        continue
+      }
+      const rootRunId =
+        typeof outbox?.payload.retryOfRunId === 'string' && outbox.payload.retryOfRunId.trim()
+          ? outbox.payload.retryOfRunId.trim()
+          : candidate.runId
+      const workRow = getTeamWorkRowForRetry(
+        rootRunId,
+        project.id,
+        prevPlanning.roomId,
+        prevPlanning.stage,
+      )
+      if (!workRow) continue
+      const requiredAction =
+        prevPlanning.stage === 'spec'
+          ? 'plan'
+          : prevPlanning.stage === 'prototype'
+            ? 'implement'
+            : 'review'
+      if (
+        project.autonomyLevel < (prevPlanning.stage === 'spec' ? 1 : 2) ||
+        !project.limits.allowedActions.includes(requiredAction) ||
+        (binding.flavour.restrictActionsTo &&
+          !binding.flavour.restrictActionsTo.includes(requiredAction))
+      ) {
+        continue
+      }
+      if (
+        prevPlanning.stage === 'review' &&
+        !isIndependentReviewer(workRow.source_run, project.id, binding)
+      ) {
+        continue
+      }
+      return {
+        retryOfRunId: rootRunId,
+        planning: {
+          ...prevPlanning,
+          role: binding.role,
+        },
+      }
+    }
+    return undefined
+  }
+
+  function buildTeamResultContext(payload: Record<string, unknown>): PlanningContext | null {
+    const base = payload.planning as PlanningContext | undefined
+    if (!base) return null
+    const retryOfRunId =
+      typeof payload.retryOfRunId === 'string' && payload.retryOfRunId.trim()
+        ? payload.retryOfRunId.trim()
+        : undefined
+    if (retryOfRunId && !base.managerId) {
+      return { ...base, retryOfRunId } as PlanningContext
+    }
+    return base
+  }
+
   function ensureOwnerAccess(ownerId: string, projectId: string): void {
     if (!isOwnerAuthorizedForProject(ownerId, projectId)) {
       throw new RunControlForbiddenError('Owner is not authorized for project')
@@ -596,6 +745,10 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       }
 
       if (planning && blocker) throw new RunControlPolicyError(blocker)
+      const retriedTeamWork = planning
+        ? undefined
+        : resolveRetriedTeamWork(project, binding, request)
+      const effectivePlanning = planning ?? retriedTeamWork?.planning
       const bindingSpendCap = Math.min(
         project.limits.maxSpendUsd,
         binding.flavour.maxSpendUsd ?? project.limits.maxSpendUsd,
@@ -658,8 +811,9 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         outboxKind: 'submit_run',
         outboxPayload: {
           runtime: options.runtime?.(),
-          ...(planning?.managerId && estSpend > 0 ? { maxCostUsd: estSpend } : {}),
-          ...(planning ? { planning } : {}),
+          ...(effectivePlanning?.managerId && estSpend > 0 ? { maxCostUsd: estSpend } : {}),
+          ...(effectivePlanning ? { planning: effectivePlanning } : {}),
+          ...(retriedTeamWork ? { retryOfRunId: retriedTeamWork.retryOfRunId } : {}),
           runId,
           assignmentId,
           projectId: project.id,
@@ -1981,10 +2135,11 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       }
 
       const outbox = runStore.getOutboxForRun(runId, 'submit_run')
-      if (outbox?.payload.planning && nextState === 'completed' &&
+      const teamContext = outbox ? buildTeamResultContext(outbox.payload) : null
+      if (teamContext && nextState === 'completed' &&
           !TERMINAL_STATES.has(current.state) && current.damSessionId &&
           current.damSessionId === reconcileResult.damSessionId) {
-        options.onTeamResult?.(current, outbox.payload.planning as PlanningContext, reconcileResult.finalText ?? '')
+        options.onTeamResult?.(current, teamContext, reconcileResult.finalText ?? '')
       }
       if (
         nextState === 'completed' &&
@@ -2244,8 +2399,9 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       }
 
       const outbox = runStore.getOutboxForRun(runId, 'submit_run')
+      const teamContext = outbox ? buildTeamResultContext(outbox.payload) : null
       if (
-        outbox?.payload.planning &&
+        teamContext &&
         nextState === 'completed' &&
         !TERMINAL_STATES.has(current.state) &&
         current.damSessionId &&
@@ -2253,7 +2409,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       ) {
         options.onTeamResult?.(
           current,
-          outbox.payload.planning as PlanningContext,
+          teamContext,
           reconcileResult.finalText ?? '',
         )
       }

@@ -9,9 +9,16 @@ import { createMemoryInboxStore } from '../server/store/memory-inbox-store.ts'
 import { createMemoryService } from '../server/memory/service.ts'
 import { createRunControlStore } from '../server/store/run-control-store.ts'
 import { createRunSupervisor, fullRunControlCapabilities } from '../server/runs/supervisor.ts'
-import { createManager } from '../server/manager/service.ts'
-import { parsePlan, validate, occurrence } from '../server/manager/plan.ts'
-import { githubWorkspace, documents } from '../server/manager/github.ts'
+import { createManager, defaultPolicyForProject } from '../server/manager/service.ts'
+import { clean, parsePlan, shortenTitle, validate, occurrence } from '../server/manager/plan.ts'
+import {
+  githubWorkspace,
+  documents,
+  formatCommitMessage,
+  formatIssueBody,
+  formatPrBody,
+  formatPrTitle,
+} from '../server/manager/github.ts'
 import { verified } from '../server/manager/delivery.ts'
 const plan = {
   rationale: 'Investigate first',
@@ -694,11 +701,39 @@ test('invalid manager results are isolated and retries are bounded', async (t) =
   assert.throws(() => h.cmd('retry', { step: 'manager' }))
   assert.equal(h.submitted.length, 3)
 })
-import { checkSpec } from '../server/manager/spec.ts'
+import { checkSpec, formatSpecDiagnostic } from '../server/manager/spec.ts'
 test('strict OpenSpec validation runs on isolated Markdown before publication', async () => {
   const change = 'goal-fixture'
   const path = 'openspec/changes/' + change + '/specs/mail/spec.md'
-  await assert.rejects(checkSpec(change, [{ path, content: 'empty' }]))
+  await assert.rejects(
+    checkSpec(change, [{ path, content: 'empty' }]),
+    (err) => {
+      assert.ok(err.message.startsWith('Strict validation failed: '), err.message)
+      assert.match(err.message, /\[ERROR\]/)
+      assert.ok(!err.message.includes('Next steps:'), err.message)
+      assert.ok(!err.message.includes('watchhouse-spec-'), err.message)
+      assert.ok(err.message.length <= 340, err.message)
+      return true
+    },
+  )
+  await assert.rejects(
+    checkSpec(change, [
+      {
+        path,
+        content:
+          '# Mail\n\n## Purpose\nEnsure owners receive only a single copy.\n\n## ADDED Requirements\n\n### Requirement: Mail\n' +
+          'Mail SHALL arrive once. '.repeat(25) +
+          '\n\n#### Scenario: Normal\n- **WHEN** sent\n- **THEN** mail arrives once\n',
+      },
+    ]),
+    (err) => {
+      assert.ok(err.message.startsWith('Strict validation failed: '), err.message)
+      assert.match(err.message, /\[WARNING\].*>500 characters/)
+      assert.ok(!err.message.includes('Next steps:'), err.message)
+      assert.ok(!err.message.includes('watchhouse-spec-'), err.message)
+      return true
+    },
+  )
   await checkSpec(change, [
     {
       path,
@@ -706,6 +741,34 @@ test('strict OpenSpec validation runs on isolated Markdown before publication', 
         '# Mail\n\n## Purpose\nEnsure owners receive only a single copy of each notification they request.\n\n## ADDED Requirements\n\n### Requirement: Mail\nMail SHALL arrive once.\n\n#### Scenario: Normal\n- **WHEN** sent\n- **THEN** mail arrives once\n',
     },
   ])
+})
+
+test('formatSpecDiagnostic strips ANSI codes, temp cwd, and Next steps noise and caps length', () => {
+  const cwd = '/var/folders/ab/watchhouse-spec-xyz'
+  const detail = formatSpecDiagnostic(
+    {
+      stderr: [
+        "Change 'goal-1' has issues",
+        `\u001b[31m✗ [ERROR]\u001b[0m /private${cwd}/openspec/changes/goal-1/specs/a/spec.md: Missing scenario`,
+        `\u001b[33m⚠ [WARNING]\u001b[0m ${cwd}/specs/b/spec.md: Very long requirement`,
+        'Next steps:',
+        '  - Ignore this help noise',
+      ].join('\n'),
+    },
+    cwd,
+  )
+  assert.ok(detail.includes('[ERROR] openspec/changes/goal-1/specs/a/spec.md: Missing scenario'))
+  assert.ok(detail.includes('[WARNING] specs/b/spec.md: Very long requirement'))
+  assert.ok(!detail.includes('\u001b['))
+  assert.ok(!detail.includes('watchhouse-spec-xyz'))
+  assert.ok(!detail.includes('Next steps'))
+  assert.ok(!detail.includes('Ignore this help noise'))
+
+  const capped = formatSpecDiagnostic({ stderr: '[ERROR] ' + 'x'.repeat(500) }, cwd)
+  assert.ok(capped.length <= 300)
+  assert.ok(capped.endsWith('…'))
+
+  assert.equal(formatSpecDiagnostic({ stderr: '', stdout: '' }, cwd), '')
 })
 test('all 20 autonomy and initiative combinations respect existing grants', (t) => {
   const h = fixture(t)
@@ -845,6 +908,7 @@ test('dynamic flags, stale provider commands and unattended runtime changes fail
   h.options.runtime = () => selected
   h.options.planning.enabled = () => false
   h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
   assert.throws(() => h.cmd('start', { title: 'Blocked' }), /Bob Shell/)
   h.options.planning.enabled = () => true
   h.options.planning.enforced = () => false
@@ -1026,4 +1090,248 @@ test('githubWorkspace validates replay sha and bounds issue recovery pagination'
     /Uncertain GitHub operation/,
   )
   assert.equal(pagesFetched, 10)
+})
+
+test('shortenTitle truncates cleanly on word boundaries and clean includes field labels', () => {
+  assert.equal(shortenTitle('Short goal title', 120), 'Short goal title')
+  const longGoal =
+    'Build a comprehensive automated backup restoration verification dashboard that periodically checks snapshot integrity across all staging and production environments and reports actionable alerts'
+  const shortened = shortenTitle(longGoal, 120)
+  assert.ok(shortened.length <= 120)
+  assert.ok(shortened.endsWith('…'))
+  const withoutEllipsis = shortened.slice(0, -1)
+  assert.ok(longGoal.startsWith(withoutEllipsis))
+  assert.equal(longGoal[withoutEllipsis.length], ' ')
+  assert.equal(shortenTitle('a'.repeat(150), 120).length, 120)
+  assert.ok(shortenTitle('a'.repeat(150), 120).endsWith('…'))
+  assert.throws(() => clean('x'.repeat(501), 500, 'Goal title'), /Goal title exceeds 500/)
+  assert.throws(() => clean('', 500, 'Issue title'), /Issue title must be non-empty/)
+})
+
+test('GitHub formatting produces readable issues, PRs, and commit messages with intact markers', async (t) => {
+  const longGoal =
+    'Build RestoreProof automated backup verification pilot covering snapshot validation, restore dry runs, timing metrics, and operator sign-off notifications across disposable repositories before rollout'
+  const shortTitle = shortenTitle(longGoal, 120)
+  const target = {
+    repositoryId: '8',
+    repo: 'test/project',
+    change: 'goal-abc123',
+    decision: 'dec-room-planning-1',
+    title: shortTitle,
+    summary: 'Accepted plan for automated verification.',
+    goal: longGoal,
+  }
+  const issueBody = formatIssueBody(target)
+  assert.ok(issueBody.includes('## Summary\n\nAccepted plan for automated verification.'))
+  assert.ok(issueBody.includes('## Goal\n\n' + longGoal))
+  assert.ok(issueBody.includes('## Scope\n\nTracked under OpenSpec change `goal-abc123`.'))
+  assert.equal(issueBody.split('\n').at(-1), '<!-- watchhouse:dec-room-planning-1 -->')
+
+  assert.equal(formatCommitMessage('spec', 7), 'Add OpenSpec proposal for #7')
+  assert.equal(formatCommitMessage('implementation', 7), 'Implement #7')
+
+  const specTitle = formatPrTitle('spec', longGoal)
+  const implTitle = formatPrTitle('implementation', longGoal)
+  assert.ok(specTitle.startsWith('Spec: ') && specTitle.length <= 120)
+  assert.ok(implTitle.startsWith('Implementation: ') && implTitle.length <= 120)
+
+  const manyFiles = Array.from({ length: 23 }, (_, i) => ({ path: `src/file-${i}.ts` }))
+  const prBody = formatPrBody(target, 'implementation', 7, manyFiles)
+  assert.ok(prBody.startsWith('Refs #7\n'))
+  assert.ok(prBody.includes('### Changed files (23 files)'))
+  assert.ok(prBody.includes('- `src/file-19.ts`'))
+  assert.ok(!prBody.includes('- `src/file-20.ts`'))
+  assert.ok(prBody.includes('…and 3 more files'))
+  assert.equal((prBody.match(/^- \[ \] /gm) ?? []).length, 3)
+  assert.ok(
+    prBody.includes(
+      '<details>\n<summary>Watchhouse metadata</summary>\n\n- Decision: `dec-room-planning-1`',
+    ),
+  )
+
+  // End-to-end check: long >180-char goal publishes via createManager without HTTP 422
+  const h = fixture(t, 2)
+  const id = h.project.id
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+  const accepted = {
+    id: 'r-long',
+    projectId: id,
+    kind: 'planning',
+    question: longGoal,
+    decision: { decisionId: 'dec-long', outcome: 'accept', rationale: 'Accepted long goal' },
+    issueIntents: [
+      {
+        projectId: id,
+        title: longGoal,
+        decisionId: 'dec-long',
+        summary: 'Accepted long goal summary',
+      },
+    ],
+  }
+  h.store.db
+    .prepare('UPDATE project_intake SET goal=?,room_id=?,review_json=? WHERE project_id=?')
+    .run(
+      longGoal,
+      'r-long',
+      JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }),
+      id,
+    )
+  h.options.planning.rooms = { getSnapshot: () => ({ rooms: [accepted] }) }
+  const sent = []
+  const remote = githubWorkspace(h.store.db, 'test/project', 'fixture', async (url, req) => {
+    if (req.method === 'POST') {
+      const payload = JSON.parse(req.body)
+      sent.push({ url, payload })
+      return Response.json({ number: 11, sha: 'f'.repeat(40) })
+    }
+    if (url.endsWith('/user')) return Response.json({ id: 7, login: 'owner' })
+    if (url.endsWith('/commits/main'))
+      return Response.json({ sha: 'a'.repeat(40), commit: { tree: { sha: 'b'.repeat(40) } } })
+    return Response.json({ id: 8, full_name: 'test/project', default_branch: 'main' })
+  })
+  h.options.answer = ({ stage }) =>
+    stage === 'manage'
+      ? JSON.stringify({
+          rationale: 'Deliver long goal',
+          steps: ['spec', 'implement'].map((action, i) => ({
+            id: action,
+            action,
+            binding: i ? 'binding-backend' : 'binding-architect',
+            instruction: 'Deliver',
+            check: 'Test',
+            depends: i ? ['spec'] : [],
+          })),
+        })
+      : JSON.stringify({ files: [{ path: 'src/ok.ts', content: 'export const ok = true\n' }] })
+  Object.assign(h.options, { deliveryStore: ds, delivery, github: remote })
+  const m = h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: longGoal })
+  h.tick()
+  await h.run()
+  h.tick()
+  await m.publish(
+    'local-owner',
+    {
+      stage: 'issue',
+      projectId: id,
+      goal: h.status().goal.id,
+      registry: h.status().registry,
+      revision: h.status().revision,
+    },
+    () => true,
+  )
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].payload.title, shortTitle)
+  assert.ok(sent[0].payload.title.length <= 120)
+  assert.ok(sent[0].payload.body.includes('## Goal\n\n' + longGoal))
+  assert.ok(sent[0].payload.body.endsWith('<!-- watchhouse:dec-long -->'))
+
+  // Verify wire commit message, PR title, and PR body via githubWorkspace.publish
+  const wireWrites = []
+  const prRemote = githubWorkspace(h.store.db, 'test/project', 'fixture', async (url, req) => {
+    if (url.endsWith('/user')) return Response.json({ id: 7, login: 'owner' })
+    if (url.endsWith('/commits/main'))
+      return Response.json({ sha: 'a'.repeat(40), commit: { tree: { sha: 'b'.repeat(40) } } })
+    if (req.method === 'POST') {
+      const payload = JSON.parse(req.body)
+      wireWrites.push({ url, payload })
+      return Response.json({ number: 12, sha: 'e'.repeat(40) })
+    }
+    return Response.json({ id: 8, full_name: 'test/project', default_branch: 'main' })
+  })
+  await prRemote.publish(
+    target,
+    'implementation',
+    JSON.stringify({ files: [{ path: 'src/verify.ts', content: 'export const v = 1\n' }] }),
+    11,
+    () => {},
+  )
+  const commitWrite = wireWrites.find((w) => w.url.endsWith('/git/commits'))
+  const prWrite = wireWrites.find((w) => w.url.endsWith('/pulls'))
+  assert.equal(commitWrite.payload.message, 'Implement #11')
+  assert.ok(prWrite.payload.title.startsWith('Implementation: '))
+  assert.ok(prWrite.payload.title.length <= 120)
+  assert.ok(prWrite.payload.body.startsWith('Refs #11\n'))
+  assert.ok(prWrite.payload.body.includes('### Changed files (1 file)\n\n- `src/verify.ts`'))
+  assert.ok(prWrite.payload.body.includes('<summary>Watchhouse metadata</summary>'))
+  assert.ok(prWrite.payload.body.includes('- Decision: `dec-room-planning-1`'))
+})
+
+test('formatIssueBody omits duplicate Goal already in summary and preserves distinct Goal', () => {
+  const base = {
+    repositoryId: '8',
+    repo: 'test/project',
+    change: 'goal-dedupe',
+    decision: 'dec-dedupe-1',
+    title: 'Short issue title',
+    summary:
+      'Build RestoreProof automated backup verification pilot covering snapshot validation and restore dry runs.',
+  }
+  // Substring/prefix of summary with different whitespace -> omit ## Goal
+  const duplicate = formatIssueBody({
+    ...base,
+    goal: 'Build RestoreProof automated\n  backup verification pilot',
+  })
+  assert.ok(!duplicate.includes('## Goal'))
+  assert.equal(duplicate.split('\n').at(-1), '<!-- watchhouse:dec-dedupe-1 -->')
+
+  // Matches title (normalized whitespace) -> omit ## Goal
+  const sameAsTitle = formatIssueBody({
+    ...base,
+    goal: '  Short   issue\ttitle  ',
+  })
+  assert.ok(!sameAsTitle.includes('## Goal'))
+  assert.equal(sameAsTitle.split('\n').at(-1), '<!-- watchhouse:dec-dedupe-1 -->')
+
+  // Adds distinct text not in summary -> emit ## Goal
+  const distinct = formatIssueBody({
+    ...base,
+    goal: 'Build RestoreProof pilot with weekly operator sign-off emails across staging repos.',
+  })
+  assert.ok(
+    distinct.includes(
+      '## Goal\n\nBuild RestoreProof pilot with weekly operator sign-off emails across staging repos.',
+    ),
+  )
+  assert.equal(distinct.split('\n').at(-1), '<!-- watchhouse:dec-dedupe-1 -->')
+})
+
+test('autonomy-based default Manager policies apply only when no saved row exists', (t) => {
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 0, limits: { maxSpendUsd: 0, maxTokens: 0 } }).mode, 'Manual')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 1, limits: { maxSpendUsd: 5, maxTokens: 30000 } }).mode, 'Manual')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 2, limits: { maxSpendUsd: 0, maxTokens: 0 } }).mode, 'Goal-driven')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 3, limits: { maxSpendUsd: 5, maxTokens: 30000 } }).mode, 'Goal-driven')
+  assert.deepEqual(
+    defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 5, maxTokens: 30000 } }),
+    { ...defaults, mode: 'Continuous', maxCycles: 3, cooldownMinutes: 15 },
+  )
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 0, maxTokens: 30000 } }).mode, 'Goal-driven')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 5, maxTokens: 0 } }).mode, 'Goal-driven')
+
+  // Verify through createManager status() with no manager_projects row
+  for (const [level, expectedMode] of [
+    [0, 'Manual'],
+    [1, 'Manual'],
+    [2, 'Goal-driven'],
+    [3, 'Goal-driven'],
+    [4, 'Continuous'],
+  ]) {
+    const h = fixture(t, level)
+    const view = h.status()
+    assert.equal(view.policy.mode, expectedMode, `L${level} default mode`)
+    if (level === 4) {
+      assert.equal(view.policy.maxCycles, 3)
+      assert.equal(view.policy.cooldownMinutes, 15)
+      assert.equal(view.scheduleProvider, 'dam')
+    }
+    // Saving an explicit policy overrides the autonomy default
+    h.cmd('apply', { policy: { ...defaults, mode: 'Manual' } })
+    assert.equal(h.status().policy.mode, 'Manual')
+  }
 })

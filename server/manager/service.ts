@@ -16,7 +16,7 @@ import type { DeliveryService } from '../delivery/service.ts'
 import type { MemoryService } from '../memory/service.ts'
 import { runtimeFlag, startPlanning, type Planning } from '../onboarding/meeting.ts'
 import { IntakeError } from '../onboarding/github.ts'
-import { check, clean, parsePlan, unattended, validate, occurrence } from './plan.ts'
+import { check, clean, parsePlan, shortenTitle, unattended, validate, occurrence } from './plan.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
 import type { PlanningContext } from '../runs/provider.ts'
 import type { githubWorkspace } from './github.ts'
@@ -69,6 +69,28 @@ function parseRefNumber(ref: string | undefined): number | undefined {
   const num = Number(match[1])
   return Number.isSafeInteger(num) && num >= 1 ? num : undefined
 }
+export function defaultPolicyForProject(project?: {
+  autonomyLevel: number
+  limits: { maxSpendUsd: number; maxTokens: number }
+}): Policy {
+  const base = structuredClone(defaults)
+  if (!project) return base
+  if (project.autonomyLevel === 4) {
+    const hasFiniteCaps =
+      Number.isFinite(project.limits.maxSpendUsd) &&
+      project.limits.maxSpendUsd > 0 &&
+      Number.isFinite(project.limits.maxTokens) &&
+      project.limits.maxTokens > 0
+    if (hasFiniteCaps) {
+      return { ...base, mode: 'Continuous', maxCycles: 3, cooldownMinutes: 15 }
+    }
+    return { ...base, mode: 'Goal-driven' }
+  }
+  if (project.autonomyLevel === 2 || project.autonomyLevel === 3) {
+    return { ...base, mode: 'Goal-driven' }
+  }
+  return base
+}
 export function createManager(o: Options) {
   const { store, registry, planning, memory, delivery, research, ownerId, clock = Date.now, ledger } = o
   const runtime = () => o.runtime?.() ?? 'dam'
@@ -96,8 +118,11 @@ export function createManager(o: Options) {
       if (unattended(state.policy)) state.scheduleProvider ??= 'dam'
       return state
     }
+    const regProject = registry.getSnapshot().projects.find((p) => p.id === project)
+    const policy = defaultPolicyForProject(regProject)
     return {
-      policy: structuredClone(defaults),
+      policy,
+      scheduleProvider: unattended(policy) ? runtime() : undefined,
       revision: 0,
       cycles: 0,
       used: [],
@@ -174,7 +199,7 @@ export function createManager(o: Options) {
     s.goal = {
       provider: runtime(),
       id: randomUUID(),
-      title: clean(title),
+      title: clean(title, 500, 'Goal title'),
       mode: s.policy.mode,
       registry: c.reg.revision,
       created: clock(),
@@ -576,7 +601,10 @@ export function createManager(o: Options) {
           .map((r) => r.summary.slice(0, 400)),
       ]
       if (t.action === 'spec') {
-        evidence.push(room()!.decision!.rationale)
+        evidence.push(
+          room()!.decision!.rationale,
+          'OpenSpec requirement rule: keep each requirement description concise (under 400 characters) and place examples, schemas, tables, and edge cases inside #### Scenario: blocks (or design.md) so openspec validate --strict passes with zero >500-char requirement warnings.',
+        )
         if (g.amendment)
           evidence.push(
             'Revise the prior spec using demo feedback',
@@ -952,7 +980,7 @@ export function createManager(o: Options) {
             }
           } else if (action === 'start') {
             check(!unattended(policy), 'Switch to Manual or Goal-driven for owner starts.')
-            begin(c, s, clean(input.title))
+            begin(c, s, clean(input.title, 500, 'Goal title'))
             if (ledger && s.goal) {
               ledger.recordLedgerEvent({
                 projectId: id,
@@ -1154,14 +1182,17 @@ export function createManager(o: Options) {
     )
     const repository = JSON.parse(String(c.intake.review_json)).report.repository
     const change = 'goal-' + g.id
+    const fullTitle = clean(intent.title, 500, 'Issue title')
+    const shortTitle = shortenTitle(fullTitle, 120)
     const target = {
       revision: g.amendment?.revision,
       repo: repository.name,
       repositoryId: repository.id,
       change,
       decision: intent.decisionId,
-      title: clean(intent.title, 180),
-      summary: clean(intent.summary, 1500),
+      title: shortTitle,
+      summary: clean(intent.summary, 1500, 'Issue summary'),
+      ...(shortTitle !== fullTitle ? { goal: fullTitle } : {}),
     }
     function guard() {
       const current = context(id),

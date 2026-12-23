@@ -273,16 +273,27 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
         continue
       }
 
+      const projectActiveBindings = request.bindings.filter(
+        (b) => b.projectId === project.id && b.status !== 'retired',
+      )
+      const isLocalOrSandboxPilot =
+        projectActiveBindings.length === 0 ||
+        projectActiveBindings.every((b) => b.isolation.workspaceType === 'sandbox')
+      const requiresCredentialRefs =
+        !isLocalOrSandboxPilot || Boolean(before && before.credentialRefs.length > 0)
+      const missingCreds = project.credentialRefs.length === 0 && requiresCredentialRefs
+
       if (!before) {
         changedProjectIds.add(project.id)
-        const missingCreds = project.credentialRefs.length === 0
         items.push({
           kind: 'project',
           id: project.id,
           classification: missingCreds ? 'missing_access' : 'create',
           summary: missingCreds
-            ? `Project "${project.name}" has no credentialRefs configured (optional for sandbox/local pilots).`
-            : `Create project "${project.name}" (rev ${project.revision}).`,
+            ? `Project "${project.name}" has no credential references configured.`
+            : project.credentialRefs.length === 0
+              ? `Create project "${project.name}" (rev ${project.revision}). No credential references configured (optional for local/sandbox pilots).`
+              : `Create project "${project.name}" (rev ${project.revision}).`,
           before: null,
           after: projectToDiffSummary(project),
         })
@@ -291,12 +302,12 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
 
       const equal = stableStringify(before) === stableStringify(project)
       if (equal) {
-        if (project.credentialRefs.length === 0) {
+        if (missingCreds) {
           items.push({
             kind: 'project',
             id: project.id,
             classification: 'missing_access',
-            summary: `Project "${project.name}" has no credentialRefs configured (optional for sandbox/local pilots).`,
+            summary: `Project "${project.name}" has no credential references configured.`,
             before: projectToDiffSummary(before),
             after: projectToDiffSummary(project),
           })
@@ -305,7 +316,10 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
             kind: 'project',
             id: project.id,
             classification: 'unchanged',
-            summary: `No changes to ${project.name} (rev ${project.revision}).`,
+            summary:
+              project.credentialRefs.length === 0
+                ? `No changes to ${project.name} (rev ${project.revision}). Credential references are optional for local/sandbox pilots.`
+                : `No changes to ${project.name} (rev ${project.revision}).`,
             before: projectToDiffSummary(before),
             after: projectToDiffSummary(project),
           })
@@ -315,10 +329,11 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
         items.push({
           kind: 'project',
           id: project.id,
-          classification: project.credentialRefs.length === 0 ? 'missing_access' : 'update',
-          summary:
-            project.credentialRefs.length === 0
-              ? `Project "${project.name}" updated without credentialRefs (optional for sandbox/local pilots).`
+          classification: missingCreds ? 'missing_access' : 'update',
+          summary: missingCreds
+            ? `Project "${project.name}" updated without credential references.`
+            : project.credentialRefs.length === 0
+              ? `Update project "${project.name}" (rev ${before.revision} -> ${project.revision}). Credential references are optional for local/sandbox pilots.`
               : `Update project "${project.name}" (rev ${before.revision} -> ${project.revision}).`,
           before: projectToDiffSummary(before),
           after: projectToDiffSummary(project),
@@ -415,7 +430,15 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
 
       if (!before) {
         const discovered = discoveredById.get(binding.damAgentId)
-        const missingInDiscovery = discoveredAgents.length > 0 && !discovered
+        const isBobRuntime =
+          discoveredAgents.length > 0 &&
+          discoveredAgents.every((a) => a.damAgentId.startsWith('bob-'))
+        const isDynamicLocalBob =
+          isBobRuntime &&
+          binding.isolation.workspaceType === 'sandbox' &&
+          binding.damAgentId.startsWith('bob-')
+        const missingInDiscovery =
+          discoveredAgents.length > 0 && !discovered && !isDynamicLocalBob
         items.push({
           kind: 'binding',
           id: binding.bindingId,

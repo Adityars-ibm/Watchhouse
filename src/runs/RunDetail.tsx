@@ -12,6 +12,7 @@ import type { RunDetail, RunDetailHandoff } from '../../contracts/run-control-v2
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { formatUsd, summarizeStructuredJson } from '../ui/format.ts'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { label } from './Controls.tsx'
 import { formatRunDuration, isTerminalRun } from './validation.ts'
@@ -156,11 +157,7 @@ export function extractInjectedContext(
     : null
 }
 
-const money = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  maximumFractionDigits: 6,
-})
+const money = { format: formatUsd }
 const tokens = new Intl.NumberFormat('en-US')
 
 function CopyButton({ text, copyLabel }: { text: string; copyLabel?: string }) {
@@ -200,6 +197,7 @@ function HandoffItem({ h }: { h: RunDetailHandoff }) {
     Object.values(h.details).some((v) =>
       Array.isArray(v) ? v.length > 0 : v != null,
     )
+  const parsedSummary = summarizeStructuredJson(h.summary)
   return (
     <article className="rd-handoff">
       <div className="rc-line">
@@ -208,10 +206,15 @@ function HandoffItem({ h }: { h: RunDetailHandoff }) {
           <Timestamp value={h.createdAt} className="rd-ts" />
         </span>
       </div>
-      <p>{h.summary}</p>
-      {hasDetails && (
+      <p>{parsedSummary.isJson ? parsedSummary.summary : h.summary}</p>
+      {(hasDetails || parsedSummary.isJson) && (
         <TechDetails label="Technical details">
-          <pre className="rd-pre">{JSON.stringify(h.details, null, 2)}</pre>
+          {parsedSummary.isJson && (
+            <pre className="rd-pre">{parsedSummary.pretty ?? h.summary}</pre>
+          )}
+          {hasDetails && (
+            <pre className="rd-pre">{JSON.stringify(h.details, null, 2)}</pre>
+          )}
         </TechDetails>
       )}
     </article>
@@ -301,7 +304,7 @@ function AgentContextSection({
               <small>Memory</small>
               <p style={{ fontSize: 13 }}>
                 {contextSource === 'recorded'
-                  ? `${context.projectMemoryCount} reviewed project, ${context.privateNoteCount} private notes`
+                  ? `${context.projectMemoryCount} reviewed project ${context.projectMemoryCount === 1 ? 'note' : 'notes'}, ${context.privateNoteCount} private ${context.privateNoteCount === 1 ? 'note' : 'notes'}`
                   : 'Not recorded for this run'}
               </p>
             </div>
@@ -562,7 +565,11 @@ export function RunDetailDrawer({
             {/* Timing & Budget */}
             <section className="rd-section">
               <h3>
-                <Clock /> Timing &amp; Budget
+                <Clock /> Timing &amp; Budget{' '}
+                <HelpTip
+                  label="Timing and budget"
+                  content="Duration ticks live while a run is active and locks to the terminal confirmation time once completed, failed, or cancelled. Spend shows reported USD usage; when a runtime reports spend without token counts, Tokens displays Not reported by runtime."
+                />
               </h3>
               <div className="rd-grid2">
                 <div>
@@ -598,6 +605,9 @@ export function RunDetailDrawer({
                   </p>
                 </div>
               </div>
+              <small className="field-hint">
+                Live duration runs until terminal confirmation; token counts depend on runtime reporting.
+              </small>
             </section>
 
             {/* Blocker / note */}
@@ -613,25 +623,59 @@ export function RunDetailDrawer({
             />
 
             {/* Final output */}
-            {detail.finalText && (
-              <section className="rd-section">
-                <div className="rc-line">
-                  <h3><FileText /> Output</h3>
-                  <div className="row">
-                    {detail.outputTruncated && (
-                      <small className="rd-trunc">Truncated at 100 KB</small>
-                    )}
-                    <CopyButton text={detail.finalText} copyLabel="output" />
+            {detail.finalText && (() => {
+              const parsedOutput = summarizeStructuredJson(detail.finalText, 360)
+              return (
+                <section className="rd-section">
+                  <div className="rc-line">
+                    <h3>
+                      <FileText /> Output{' '}
+                      <HelpTip
+                        label="Run output"
+                        content="Final text returned by the runtime for this run (capped at 100 KB). Structured JSON outputs are summarized automatically with expandable formatted JSON below. Use Copy to grab the full raw output."
+                      />
+                    </h3>
+                    <div className="row">
+                      {detail.outputTruncated && (
+                        <small className="rd-trunc">Truncated at 100 KB</small>
+                      )}
+                      <CopyButton text={detail.finalText} copyLabel="output" />
+                    </div>
                   </div>
-                </div>
-                <pre className="rd-pre rd-output">{detail.finalText}</pre>
-              </section>
-            )}
+                  <small className="field-hint">
+                    {parsedOutput.isJson
+                      ? 'Structured JSON is summarized above; expand below for formatted JSON.'
+                      : 'Final text captured from the runtime (up to 100 KB).'}
+                  </small>
+                  {parsedOutput.isJson ? (
+                    <>
+                      <p style={{ marginBottom: 8 }}>{parsedOutput.summary}</p>
+                      <TechDetails label={parsedOutput.pretty ? 'Formatted JSON' : 'Raw output'}>
+                        <pre className="rd-pre rd-output">
+                          {parsedOutput.pretty ?? detail.finalText}
+                        </pre>
+                      </TechDetails>
+                    </>
+                  ) : (
+                    <pre className="rd-pre rd-output">{detail.finalText}</pre>
+                  )}
+                </section>
+              )
+            })()}
 
             {/* MCP Handoffs */}
             {detail.handoffs.length > 0 && (
               <section className="rd-section">
-                <h3><Zap /> MCP Handoffs ({detail.handoffs.length})</h3>
+                <h3>
+                  <Zap /> MCP Handoffs ({detail.handoffs.length}){' '}
+                  <HelpTip
+                    label="MCP handoffs"
+                    content="Structured progress, blocker, and completion reports emitted by the agent via MCP tools during the run. Each handoff is deduplicated by its idempotency key and may carry pinned context or artifacts."
+                  />
+                </h3>
+                <small className="field-hint">
+                  Structured progress and completion notes reported by the agent via MCP.
+                </small>
                 {detail.handoffs.map((h) => (
                   <HandoffItem key={h.idempotencyKey} h={h} />
                 ))}
@@ -641,7 +685,13 @@ export function RunDetailDrawer({
             {/* Input summary */}
             {Object.keys(detail.inputSummary).length > 0 && (
               <section className="rd-section">
-                <h3><Database /> Input Summary</h3>
+                <h3>
+                  <Database /> Input Summary{' '}
+                  <HelpTip
+                    label="Input summary"
+                    content="Sanitized dispatch metadata recorded at run start (such as prompt size or pinned context). Raw secrets are never stored here."
+                  />
+                </h3>
                 <TechDetails label="Technical details">
                   <pre className="rd-pre">{JSON.stringify(detail.inputSummary, null, 2)}</pre>
                 </TechDetails>
@@ -651,16 +701,25 @@ export function RunDetailDrawer({
             {/* Per-run activity */}
             {detail.activityEvents.length > 0 && (
               <section className="rd-section">
-                <h3>Activity Timeline</h3>
-                {detail.activityEvents.map((e) => (
-                  <div key={e.id} className="rd-event">
-                    <div className="rc-line">
-                      <small>{label(e.kind)}</small>
-                      <Timestamp value={e.timestamp} className="rd-ts" />
+                <h3>
+                  Activity Timeline{' '}
+                  <HelpTip
+                    label="Run activity timeline"
+                    content="Chronological lifecycle events recorded strictly for this run."
+                  />
+                </h3>
+                {detail.activityEvents.map((e) => {
+                  const parsed = summarizeStructuredJson(e.summary)
+                  return (
+                    <div key={e.id} className="rd-event">
+                      <div className="rc-line">
+                        <small>{label(e.kind)}</small>
+                        <Timestamp value={e.timestamp} className="rd-ts" />
+                      </div>
+                      <p>{parsed.isJson ? parsed.summary : e.summary}</p>
                     </div>
-                    <p>{e.summary}</p>
-                  </div>
-                ))}
+                  )
+                })}
               </section>
             )}
 

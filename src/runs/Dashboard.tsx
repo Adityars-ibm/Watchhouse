@@ -12,6 +12,7 @@ import {
 import { Dialog, Pixel } from '../office/presentation.tsx'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { formatUsd, summarizeStructuredJson } from '../ui/format.ts'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import type {
   BudgetUsage,
@@ -94,12 +95,14 @@ function canRetryRun(
   )
 }
 
-const money = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  maximumFractionDigits: 6,
-})
+const money = { format: formatUsd }
 const tokens = new Intl.NumberFormat('en-US')
+
+function formatSummaryText(value: string | null | undefined): string | null {
+  if (!value) return null
+  const parsed = summarizeStructuredJson(value, 220)
+  return parsed.isJson ? parsed.summary : value
+}
 
 function Meter({
   name,
@@ -112,7 +115,7 @@ function Meter({
   name: string
   used: number
   cap: number
-  format: Intl.NumberFormat
+  format: { format: (value: number) => string }
   unreported?: boolean
   secondary?: string
 }) {
@@ -137,7 +140,7 @@ function Meter({
         aria-label={name}
         aria-valuetext={
           unreported
-            ? 'Not reported by runtime'
+            ? `${name}: Not reported by runtime`
             : unlimited
               ? format.format(used) + ' (no cap)'
               : format.format(used) + ' of ' + format.format(cap)
@@ -188,7 +191,7 @@ function Budget({
       />
       {showHelp && (
         <small className="rc-zero">
-          0 = no cap{' '}
+          {usage.spendCapUsd <= 0 || usage.tokenCap <= 0 ? '0 = no cap ' : null}
           <HelpTip
             label="Budget bars"
             content="Project bars scale against project caps. Per-run spend bars scale against the run's own reservation/cap, with share of project cap shown below when applicable. When spend is non-zero and tokens are 0, token usage is marked Not reported by runtime."
@@ -210,8 +213,8 @@ function Budget({
     </div>
   )
 }
-function Badge({ state }: { state: string }) {
-  return <span className={'rc-badge ' + state}>{label(state)}</span>
+function Badge({ state, text }: { state: string; text?: string }) {
+  return <span className={'rc-badge ' + state}>{text ?? label(state)}</span>
 }
 function ReadOnly() {
   return (
@@ -248,8 +251,14 @@ function Project({
         <h3>{p.projectName}</h3>
         <Badge state={dispatchState} />
       </div>
-      <small>
-        Autonomy {p.autonomyLevel} · Sequence {p.sequence}
+      <small className="rc-line" style={{ gap: 4 }}>
+        <span>
+          Autonomy {p.autonomyLevel} · Sequence {p.sequence}
+        </span>
+        <HelpTip
+          label="Project limits and sequence"
+          content="Autonomy L0–L4 limits which actions can run on this project (L0 is read-only). Sequence increments monotonically with each confirmed project event."
+        />
       </small>
       <div className="rc-counts">
         <span>
@@ -263,6 +272,11 @@ function Project({
         </span>
       </div>
       <Budget usage={p.budget} showHelp />
+      <small className="field-hint">
+        {p.autonomyLevel === 0
+          ? 'Read-only observer level; dispatch and write controls are disabled.'
+          : `Autonomy L${p.autonomyLevel} governs allowed controls. A cap of 0 means no limit.`}
+      </small>
       {dispatchState === 'paused' && (
         <p>Dispatch paused. Active runs continue.</p>
       )}
@@ -272,31 +286,36 @@ function Project({
       {caps.runControl && p.autonomyLevel === 0 ? (
         <ReadOnly />
       ) : (
-        <div className="rc-actions">
-          {canProjectControl(p, caps, 'dispatch') && (
-            <button
-              className="btn primary"
-              onClick={() =>
-                open({ kind: 'dispatch', projectId, command: 'dispatch' })
-              }
-            >
-              Dispatch
-            </button>
-          )}
-          {commands.map((command) => (
-            <button
-              key={command}
-              className={'btn ' + command}
-              onClick={() => open({ kind: 'project', projectId, command })}
-            >
-              {label(command)}
-            </button>
-          ))}
-          <HelpTip
-            label="Freeze vs Cancel vs Reconcile"
-            content="Pause stops new dispatches while active runs continue. Freeze stops dispatches and writes across the project (requires confirmation). Cancel stops one run. Reconcile checks an unconfirmed run without re-submitting it."
-          />
-        </div>
+        <>
+          <div className="rc-actions">
+            {canProjectControl(p, caps, 'dispatch') && (
+              <button
+                className="btn primary"
+                onClick={() =>
+                  open({ kind: 'dispatch', projectId, command: 'dispatch' })
+                }
+              >
+                Dispatch
+              </button>
+            )}
+            {commands.map((command) => (
+              <button
+                key={command}
+                className={'btn ' + command}
+                onClick={() => open({ kind: 'project', projectId, command })}
+              >
+                {label(command)}
+              </button>
+            ))}
+            <HelpTip
+              label="Dispatch, Pause, Freeze, Cancel, and Reconcile"
+              content="Dispatch queues or starts a bounded task. Pause stops new dispatches while active runs continue. Freeze stops dispatches and writes across the project (requires confirmation). Cancel stops one run. Reconcile checks an unconfirmed run without re-submitting it."
+            />
+          </div>
+          <small className="field-hint">
+            Dispatch starts a run immediately or queues it when the assigned agent is at capacity.
+          </small>
+        </>
       )}
     </article>
   )
@@ -361,7 +380,7 @@ function Run({
           )}
           {rowContext && (
             <span
-              title={`Agent context: ${rowContext.profileName} (${rowContext.flavourName}@${rowContext.flavourVersion}) · ${rowContext.skills.length} ${rowContext.skills.length === 1 ? 'skill' : 'skills'} · ${rowContext.projectMemoryCount} reviewed project, ${rowContext.privateNoteCount} private notes`}
+              title={`Agent context: ${rowContext.profileName} (${rowContext.flavourName}@${rowContext.flavourVersion}) · ${rowContext.skills.length} ${rowContext.skills.length === 1 ? 'skill' : 'skills'} · ${rowContext.projectMemoryCount} reviewed project ${rowContext.projectMemoryCount === 1 ? 'note' : 'notes'}, ${rowContext.privateNoteCount} private ${rowContext.privateNoteCount === 1 ? 'note' : 'notes'}`}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -398,10 +417,12 @@ function Run({
         {note && !row.blocker && <p className="rc-note">{note}</p>}
         {row.blocker && <p className="rc-blocker">{row.blocker}</p>}
         <p>
-          <span>Last tool</span> {row.lastToolSummary ?? 'Unavailable'}
+          <span>Last tool</span>{' '}
+          {formatSummaryText(row.lastToolSummary) ?? 'Unavailable'}
         </p>
         <p>
-          <span>Handoff</span> {row.handoffSummary ?? 'None reported'}
+          <span>Handoff</span>{' '}
+          {formatSummaryText(row.handoffSummary) ?? 'None reported'}
         </p>
         <div onClick={(e) => e.stopPropagation()}>
           <TechDetails label="Technical details">
@@ -598,6 +619,9 @@ function RetryDispatchDialog({
               </option>
             ))}
           </select>
+          <small className="field-hint">
+            If this agent is at capacity, the new attempt is queued automatically.
+          </small>
         </label>
         <label>
           Task label
@@ -608,6 +632,9 @@ function RetryDispatchDialog({
             maxLength={140}
             placeholder="Short label without prompts or secrets"
           />
+          <small className="field-hint">
+            Short human-readable summary shown in Runs and Live activity (max 140 chars).
+          </small>
         </label>
         <div className="rc-pair">
           <label>
@@ -620,6 +647,9 @@ function RetryDispatchDialog({
               onChange={(e) => setSpend(e.target.value)}
               placeholder="0"
             />
+            <small className="field-hint">
+              Budget reservation in USD. Leave blank for default.
+            </small>
           </label>
           <label>
             Estimated tokens (optional)
@@ -631,6 +661,9 @@ function RetryDispatchDialog({
               onChange={(e) => setTokensInput(e.target.value)}
               placeholder="0"
             />
+            <small className="field-hint">
+              Whole-number token estimate reserved against project caps.
+            </small>
           </label>
         </div>
         <label>
@@ -643,15 +676,27 @@ function RetryDispatchDialog({
               </option>
             ))}
           </select>
+          <small className="field-hint">
+            Office room where this agent appears while running the task.
+          </small>
         </label>
-        <label className="rc-check">
-          <input
-            type="checkbox"
-            checked={isReviewTask}
-            onChange={(e) => setIsReviewTask(e.target.checked)}
-          />{' '}
-          Review task
-        </label>
+        <div>
+          <label className="rc-check">
+            <input
+              type="checkbox"
+              checked={isReviewTask}
+              onChange={(e) => setIsReviewTask(e.target.checked)}
+            />{' '}
+            <span>Review task</span>
+            <HelpTip
+              label="Review task reservation"
+              content="Marks this attempt as review work so it can use a profile's reserved review capacity."
+            />
+          </label>
+          <small className="field-hint">
+            Check for peer-review runs to use reserved review slots.
+          </small>
+        </div>
         {error && <p role="alert">{error}</p>}
         <div className="row spread">
           <button type="button" className="btn" onClick={close}>
@@ -666,14 +711,33 @@ function RetryDispatchDialog({
   )
 }
 
-function Capacity({ data }: { data: RunControlSnapshot }) {
+function Capacity({
+  data,
+  scopedProjectName,
+}: {
+  data: RunControlSnapshot
+  scopedProjectName?: string
+}) {
   return (
     <section className="rc-panel">
       <h2>
         <Users />
-        Profile capacity
+        Profile capacity{' '}
+        <HelpTip
+          label="Profile capacity"
+          content="Concurrency limits apply to each agent profile across all projects. Eligible means new runs can start immediately. At capacity means the profile reached its concurrent run limit or budget exhaustion and new dispatches queue. The review percentage reserves headroom so peer reviews are not starved."
+        />
       </h2>
-      <p className="rc-sub">Across all projects</p>
+      <p className="rc-sub">
+        {scopedProjectName
+          ? `Bindings on ${scopedProjectName}`
+          : 'Across all projects'}
+      </p>
+      <small className="field-hint">
+        {scopedProjectName
+          ? 'Showing profiles bound to this project. Concurrency caps apply globally.'
+          : 'Eligible profiles start immediately; At capacity queues new dispatches.'}
+      </small>
       {data.profiles.map((p, index) => {
         const full = p.exhausted || p.activeRuns >= p.maxConcurrentRuns
         return (
@@ -684,20 +748,29 @@ function Capacity({ data }: { data: RunControlSnapshot }) {
             <div>
               <div className="rc-line">
                 <h3>{p.name}</h3>
-                <Badge state={full ? 'exhausted' : 'eligible'} />
+                <Badge
+                  state={full ? 'exhausted' : 'eligible'}
+                  text={full ? 'At capacity' : 'Eligible'}
+                />
               </div>
               <p>
                 <b>
                   {p.activeRuns} / {p.maxConcurrentRuns}
                 </b>{' '}
-                active · {p.queuedAssignments} queued
+                active{scopedProjectName ? ' globally' : ''} · {p.queuedAssignments} queued
               </p>
               <small>{p.reservedReviewPercent}% reserved for review</small>
             </div>
           </article>
         )
       })}
-      {!data.profiles.length && <p className="empty">No profiles.</p>}
+      {!data.profiles.length && (
+        <p className="empty">
+          {scopedProjectName
+            ? 'No profiles bound to this project.'
+            : 'No profiles.'}
+        </p>
+      )}
     </section>
   )
 }
@@ -707,11 +780,18 @@ function Feed({ data }: { data: RunControlSnapshot }) {
     <section className="rc-panel">
       <h2>
         <Activity />
-        Live activity
+        Live activity{' '}
+        <HelpTip
+          label="Live activity feed"
+          content="Shows recent run and project events ordered by each project's sequence number (newest first), with UTC timestamps. Click a linked run ID to highlight and scroll to that run card."
+        />
       </h2>
       <p className="rc-sub">
         {data.source === 'fixture' ? 'Fixture events' : 'Latest events'} · UTC
       </p>
+      <small className="field-hint">
+        Ordered by project sequence. Click a run ID to jump to it.
+      </small>
       {orderedActivity(data.activity).map((e) => {
         const project = data.projects.find((p) => p.projectId === e.projectId)
         const linked = data.runs.find(
@@ -734,7 +814,7 @@ function Feed({ data }: { data: RunControlSnapshot }) {
             <small>
               {label(e.actor)} · {label(e.kind)}
             </small>
-            <p>{e.summary}</p>
+            <p>{formatSummaryText(e.summary)}</p>
             {linked ? (
               <button
                 onClick={() => {
@@ -763,6 +843,8 @@ export function Dashboard({
   send,
   busy,
   bindingOptions = [],
+  projectId,
+  projectProfileIds,
   activeProjectId = '',
   onOpenRunDetail,
   onOpenControl,
@@ -771,6 +853,8 @@ export function Dashboard({
   send: (req: Submission) => boolean
   busy: boolean
   bindingOptions?: BindingOption[]
+  projectId?: string
+  projectProfileIds?: Record<string, string[]>
   activeProjectId?: string
   onOpenRunDetail: (runId: string) => void
   onOpenControl?: (intent: Intent) => void
@@ -780,17 +864,61 @@ export function Dashboard({
   const [projectFilter, setProjectFilter] = useState('')
   const [stateFilter, setStateFilter] = useState<RunStateFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
+  const scopedProjectId = (projectId ?? '').trim()
   const open = onOpenControl ?? setLocalIntent
   const intent = onOpenControl ? null : localIntent
   const close = () => setLocalIntent(null)
-  const invalidIntent = Boolean(intent && !allowed(data, intent))
+
+  useEffect(() => {
+    if (scopedProjectId) {
+      setProjectFilter('')
+    }
+  }, [scopedProjectId])
+
+  const scopedProjects = scopedProjectId
+    ? data.projects.filter((p) => p.projectId === scopedProjectId)
+    : data.projects
+  const scopedRuns = scopedProjectId
+    ? data.runs.filter((r) => r.projectId === scopedProjectId)
+    : data.runs
+  const scopedActivity = scopedProjectId
+    ? data.activity.filter((e) => e.projectId === scopedProjectId)
+    : data.activity
+  const boundProfileIds = new Set<string>()
+  if (scopedProjectId) {
+    const fromRegistry = projectProfileIds?.[scopedProjectId]
+    if (fromRegistry) {
+      for (const id of fromRegistry) boundProfileIds.add(id)
+    }
+    for (const r of scopedRuns) {
+      boundProfileIds.add(r.profileId)
+    }
+  }
+  const scopedProfiles = scopedProjectId
+    ? data.profiles.filter((p) => boundProfileIds.has(p.profileId))
+    : data.profiles
+  const viewData: RunControlSnapshot = scopedProjectId
+    ? {
+        ...data,
+        projects: scopedProjects,
+        runs: scopedRuns,
+        profiles: scopedProfiles,
+        activity: scopedActivity,
+      }
+    : data
+  const scopedProjectName = scopedProjectId
+    ? scopedProjects[0]?.projectName ?? 'Selected project'
+    : undefined
+
+  const invalidIntent = Boolean(intent && !allowed(viewData, intent))
   useEffect(() => {
     if (invalidIntent) close()
   }, [invalidIntent])
-  const projectById = new Map(data.projects.map((p) => [p.projectId, p]))
+  const projectById = new Map(viewData.projects.map((p) => [p.projectId, p]))
   const profileById = new Map(data.profiles.map((p) => [p.profileId, p]))
-  const projectScopedRuns = data.runs.filter(
-    (row) => !projectFilter || row.projectId === projectFilter,
+  const effectiveProjectFilter = scopedProjectId ? '' : projectFilter
+  const projectScopedRuns = viewData.runs.filter(
+    (row) => !effectiveProjectFilter || row.projectId === effectiveProjectFilter,
   )
   const needle = searchQuery.trim().toLowerCase()
   const filteredRuns = projectScopedRuns.filter((row) => {
@@ -810,10 +938,10 @@ export function Dashboard({
       profile?.name,
     ].some((value) => value?.toLowerCase().includes(needle))
   })
-  const hasFilters = Boolean(projectFilter || stateFilter !== 'all' || needle)
+  const hasFilters = Boolean(effectiveProjectFilter || stateFilter !== 'all' || needle)
   const observer =
-    !data.capabilities.runControl ||
-    (!!data.projects.length && data.projects.every((p) => !p.autonomyLevel))
+    !viewData.capabilities.runControl ||
+    (!!viewData.projects.length && viewData.projects.every((p) => !p.autonomyLevel))
   return (
     <>
       {observer && <ReadOnly />}
@@ -821,17 +949,33 @@ export function Dashboard({
         <div className="rc-main">
           <h2>
             <Layers3 />
-            Projects <small>{data.projects.length}</small>
+            Projects <small>{viewData.projects.length}</small>{' '}
+            <HelpTip
+              label="Project limits and controls"
+              content="Each project tracks its own autonomy level, dispatch state (Active, Paused, Frozen), active/queued/reconciling counts, and hybrid spend/token budget caps. Budget exhausted pauses new dispatches until caps are raised."
+            />
           </h2>
           <div className="rc-projects">
-            {data.projects.map((p) => (
+            {viewData.projects.map((p) => (
               <Project
                 key={p.projectId}
-                {...{ p, data, open }}
-                highlighted={Boolean(activeProjectId && p.projectId === activeProjectId)}
+                p={p}
+                data={viewData}
+                open={open}
+                highlighted={Boolean(
+                  !scopedProjectId &&
+                    activeProjectId &&
+                    p.projectId === activeProjectId,
+                )}
               />
             ))}
-            {!data.projects.length && <p>No visible projects.</p>}
+            {!viewData.projects.length && (
+              <p>
+                {scopedProjectId
+                  ? 'No run control status found for this project.'
+                  : 'No visible projects.'}
+              </p>
+            )}
           </div>
           <section className="rc-panel rc-table">
             <div className="rc-line" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
@@ -840,9 +984,13 @@ export function Dashboard({
                 Supervised runs{' '}
                 <small>
                   {hasFilters
-                    ? `${filteredRuns.length} of ${data.runs.length}`
-                    : data.runs.length}
-                </small>
+                    ? `${filteredRuns.length} of ${viewData.runs.length}`
+                    : viewData.runs.length}
+                </small>{' '}
+                <HelpTip
+                  label="Supervised runs"
+                  content="Click any run card to open the detail drawer with Timing & Budget, pinned Agent context, Output, MCP handoffs, and Activity Timeline."
+                />
               </h2>
               {hasFilters && (
                 <button
@@ -869,7 +1017,7 @@ export function Dashboard({
                 marginBottom: 12,
               }}
             >
-              {data.projects.length > 0 && (
+              {!scopedProjectId && viewData.projects.length > 0 && (
                 <select
                   aria-label="Filter runs by project"
                   value={projectFilter}
@@ -883,7 +1031,7 @@ export function Dashboard({
                   }}
                 >
                   <option value="">All projects</option>
-                  {data.projects.map((p) => (
+                  {viewData.projects.map((p) => (
                     <option key={p.projectId} value={p.projectId}>
                       {p.projectName}
                     </option>
@@ -954,26 +1102,34 @@ export function Dashboard({
                 <Run
                   key={row.runId}
                   p={project}
-                  {...{ row, data, open }}
+                  row={row}
+                  data={viewData}
+                  open={open}
                   onOpenDetail={onOpenRunDetail}
                   onRetry={setRetryRun}
                 />
               )
             })}
-            {!data.runs.length && <p className="empty">No runs reported.</p>}
-            {data.runs.length > 0 && !filteredRuns.length && (
+            {!viewData.runs.length && (
+              <p className="empty">
+                {scopedProjectId
+                  ? 'No runs reported for this project.'
+                  : 'No runs reported.'}
+              </p>
+            )}
+            {viewData.runs.length > 0 && !filteredRuns.length && (
               <p className="empty">No runs match the current filters.</p>
             )}
           </section>
         </div>
         <div className="rc-side">
-          <Capacity data={data} />
-          <Feed data={data} />
+          <Capacity data={viewData} scopedProjectName={scopedProjectName} />
+          <Feed data={viewData} />
         </div>
       </div>
       {intent && !invalidIntent && (
         <Controls
-          data={data}
+          data={viewData}
           intent={intent}
           close={close}
           busy={busy}
@@ -985,7 +1141,7 @@ export function Dashboard({
       )}
       {retryRun && (
         <RetryDispatchDialog
-          data={data}
+          data={viewData}
           run={retryRun}
           busy={busy}
           bindingOptions={bindingOptions}

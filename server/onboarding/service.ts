@@ -6,6 +6,7 @@ import {
   isPortfolio,
   isRuntime,
   isScan,
+  safeText,
   type PreviewInput,
   type Report,
   type Review,
@@ -16,8 +17,19 @@ import type { RegistryService } from '../registry/service.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
 import type { MemoryService } from '../memory/service.ts'
 import { hashRequestPayload } from '../registry/validation.ts'
-import { IntakeError, type Reader } from './github.ts'
+import {
+  IntakeError,
+  ensureOnboardingReposTable,
+  isValidRepoSlug,
+  listOnboardingRepos,
+  mergeRepoNames,
+  saveOnboardingRepo,
+  validateNewRepoName,
+  validateOwnerRepo,
+  type Reader,
+} from './github.ts'
 import { readiness, startPlanning, type Planning } from './meeting.ts'
+import { getArchivedProjectIds } from './lifecycle.ts'
 
 type Row = {
   project_id: string
@@ -102,6 +114,10 @@ export function createOnboarding(options: {
   setRuntime?: (provider: RuntimeProvider) => Promise<RuntimeState> | RuntimeState
   ownerId: string
   clock?: () => number
+  envRepos?: string[] | (() => string[])
+  readToken?: string
+  writeToken?: string
+  repoTransport?: typeof fetch
 }) {
   const {
     store,
@@ -114,6 +130,10 @@ export function createOnboarding(options: {
     setRuntime,
     ownerId,
     clock = Date.now,
+    envRepos,
+    readToken = '',
+    writeToken = '',
+    repoTransport = fetch,
   } = options
   const isObserving = () => (typeof observing === 'function' ? observing() : observing)
   const readRuntime: () => RuntimeState =
@@ -124,6 +144,14 @@ export function createOnboarding(options: {
       damConfigured: isObserving(),
     }))
   const { db } = store
+  ensureOnboardingReposTable(db)
+  const currentMergedRepos = () => {
+    const configured =
+      typeof envRepos === 'function'
+        ? envRepos()
+        : (envRepos ?? reader.repositories.map((r) => r.name))
+    return mergeRepoNames(configured, listOnboardingRepos(db))
+  }
   const drafts = new Map<string, Draft>(),
     previews = new Map<string, Preview>()
   const lookup = (owner: string, id: string) =>
@@ -248,10 +276,157 @@ export function createOnboarding(options: {
       return store.transaction(() => teamAction(store, planning, options.research, registry.getSnapshot(),
         owner, row.project_id, parseReview(row), body as Record<string,unknown>))
     }
+    if (action === 'github/repos') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) invalid()
+      const payload = body as Record<string, unknown>
+      const op = payload.action
+      if (op === 'add') {
+        if (!Object.keys(payload).every((k) => k === 'action' || k === 'repo')) invalid()
+        const requested = validateOwnerRepo(payload.repo)
+        const token = readToken.trim()
+        if (!token) {
+          throw new IntakeError(422, 'GitHub token is not configured on the server.')
+        }
+        let response: Response
+        try {
+          response = await repoTransport('https://api.github.com/repos/' + requested, {
+            method: 'GET',
+            redirect: 'error',
+            headers: {
+              Authorization: 'Bearer ' + token,
+              Accept: 'application/vnd.github+json',
+            },
+            signal: AbortSignal.timeout(12000),
+          })
+        } catch {
+          throw new IntakeError(503, 'Unable to verify repository on GitHub. Try again.')
+        }
+        if (response.status === 401 || response.status === 403) {
+          throw new IntakeError(
+            403,
+            'GitHub denied access to this repository. Check token permissions.',
+          )
+        }
+        if (response.status === 404) {
+          throw new IntakeError(404, 'Repository not found or inaccessible on GitHub.')
+        }
+        if (!response.ok) {
+          throw new IntakeError(503, 'Unable to verify repository on GitHub. Try again.')
+        }
+        let canonical = requested
+        try {
+          const info = (await response.json()) as { full_name?: unknown }
+          if (isValidRepoSlug(info?.full_name)) canonical = info.full_name
+        } catch {
+          throw new IntakeError(503, 'Unexpected response from GitHub. Try again.')
+        }
+        requireSession()
+        const savedRepo = saveOnboardingRepo(db, canonical, new Date(clock()).toISOString())
+        return { repo: savedRepo, repos: currentMergedRepos() }
+      }
+      if (op === 'create') {
+        if (
+          !Object.keys(payload).every((k) =>
+            ['action', 'name', 'description', 'private'].includes(k),
+          )
+        ) {
+          invalid()
+        }
+        const repoName = validateNewRepoName(payload.name)
+        let description: string | undefined
+        if (payload.description !== undefined) {
+          if (typeof payload.description !== 'string') invalid('Description must be text.')
+          const trimmed = payload.description.trim()
+          if (trimmed.length > 350 || !safeText(trimmed)) {
+            invalid('Description must be safe text up to 350 characters.')
+          }
+          if (trimmed) description = trimmed
+        }
+        if (payload.private !== undefined && typeof payload.private !== 'boolean') {
+          invalid('Visibility must be a boolean.')
+        }
+        const isPrivate = payload.private !== false
+        const token = writeToken.trim()
+        if (!token) {
+          throw new IntakeError(422, 'GitHub token is not configured on the server.')
+        }
+        let response: Response
+        try {
+          response = await repoTransport('https://api.github.com/user/repos', {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+              Authorization: 'Bearer ' + token,
+              Accept: 'application/vnd.github+json',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              name: repoName,
+              ...(description ? { description } : {}),
+              private: isPrivate,
+              auto_init: true,
+            }),
+            signal: AbortSignal.timeout(12000),
+          })
+        } catch {
+          throw new IntakeError(503, 'Unable to create repository on GitHub. Try again.')
+        }
+        if (response.status === 401 || response.status === 403) {
+          throw new IntakeError(
+            403,
+            'GitHub denied repository creation. Check token permissions.',
+          )
+        }
+        if (response.status === 422) {
+          let message = 'GitHub rejected repository creation. Check the name and try again.'
+          try {
+            const detail = (await response.json()) as {
+              errors?: { message?: unknown }[]
+              message?: unknown
+            }
+            const joined = JSON.stringify(detail ?? '').toLowerCase()
+            if (joined.includes('already exists')) {
+              message = 'A repository with that name already exists on GitHub.'
+            }
+          } catch {
+            // Keep generic safe error message.
+          }
+          throw new IntakeError(422, message)
+        }
+        if (!response.ok) {
+          throw new IntakeError(503, 'Unable to create repository on GitHub. Try again.')
+        }
+        let created: { full_name?: unknown; html_url?: unknown }
+        try {
+          created = (await response.json()) as { full_name?: unknown; html_url?: unknown }
+        } catch {
+          throw new IntakeError(503, 'Unexpected response from GitHub. Try again.')
+        }
+        if (!isValidRepoSlug(created?.full_name)) {
+          throw new IntakeError(503, 'GitHub returned an invalid repository name.')
+        }
+        const url =
+          typeof created.html_url === 'string' &&
+          created.html_url.startsWith('https://github.com/') &&
+          safeText(created.html_url)
+            ? created.html_url
+            : 'https://github.com/' + created.full_name
+        requireSession()
+        const savedRepo = saveOnboardingRepo(
+          db,
+          created.full_name,
+          new Date(clock()).toISOString(),
+        )
+        return { repo: savedRepo, url, repos: currentMergedRepos() }
+      }
+      invalid('Choose whether to add or create a repository.')
+    }
     if (action === 'portfolio') {
       const snapshot = registry.getSnapshot()
       const runs = planning.supervisor.getSnapshot(owner)
+      const archivedIds = getArchivedProjectIds(db)
       const projects = snapshot.projects.flatMap((project) => {
+        if (archivedIds.has(project.id)) return []
         const row = lookup(owner, project.id)
         if (!row) return []
         return [

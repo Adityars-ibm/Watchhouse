@@ -654,3 +654,236 @@ test('file-backed SQLite store persists revisions and retired history across reo
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('local/sandbox pilots without credential references are not flagged as missing_access and avoid camelCase wording', () => {
+  const { store, service } = createTestHarness()
+  try {
+    const fx = registryFixture()
+    const sandboxProject = {
+      ...fx.projects[1],
+      id: 'local-pilot',
+      name: 'Local Pilot',
+      revision: 0,
+      credentialRefs: [],
+    }
+    const sandboxBinding = {
+      ...fx.bindings[1],
+      bindingId: 'agent-local-pilot',
+      projectId: 'local-pilot',
+      isolation: {
+        ...fx.bindings[1].isolation,
+        boundaryId: 'local-bob-1',
+        workspaceType: 'sandbox',
+        verified: true,
+        proof: 'Bob Shell local runtime',
+      },
+    }
+
+    const createDiff = service.plan({
+      expectedRevision: 0,
+      projects: [sandboxProject],
+      profiles: fx.profiles,
+      bindings: [sandboxBinding],
+    })
+    const createdItem = createDiff.items.find((i) => i.kind === 'project' && i.id === 'local-pilot')
+    assert.equal(createdItem?.classification, 'create')
+    assert.match(createdItem?.summary ?? '', /credential references/i)
+    assert.doesNotMatch(createdItem?.summary ?? '', /credentialRefs/)
+
+    service.apply({
+      expectedRevision: 0,
+      idempotencyKey: 'local-pilot-init',
+      projects: [sandboxProject],
+      profiles: fx.profiles,
+      bindings: [sandboxBinding],
+    })
+
+    const snap = service.getSnapshot()
+    const unchangedDiff = service.plan({
+      expectedRevision: snap.revision,
+      projects: snap.projects,
+      profiles: snap.profiles,
+      bindings: snap.bindings,
+    })
+    const unchangedItem = unchangedDiff.items.find(
+      (i) => i.kind === 'project' && i.id === 'local-pilot',
+    )
+    assert.equal(unchangedItem?.classification, 'unchanged')
+    assert.equal(unchangedDiff.hasChanges, false)
+    assert.doesNotMatch(unchangedItem?.summary ?? '', /credentialRefs/)
+
+    const updatedDiff = service.plan({
+      expectedRevision: snap.revision,
+      projects: snap.projects.map((p) =>
+        p.id === 'local-pilot' ? { ...p, name: 'Local Pilot Renamed' } : p,
+      ),
+      profiles: snap.profiles,
+      bindings: snap.bindings,
+    })
+    const updatedItem = updatedDiff.items.find((i) => i.kind === 'project' && i.id === 'local-pilot')
+    assert.equal(updatedItem?.classification, 'update')
+    assert.doesNotMatch(updatedItem?.summary ?? '', /credentialRefs/)
+  } finally {
+    store.close()
+  }
+})
+
+test('plan allows new sandbox bob-* bindings in Bob runtime while keeping missing_access strict for other cases', () => {
+  const fx = registryFixture()
+  const baseProject = {
+    ...fx.projects[1],
+    id: 'local-bob-proj',
+    name: 'Local Bob Project',
+    revision: 0,
+    credentialRefs: [],
+  }
+  const makeBinding = (overrides) => ({
+    ...fx.bindings[1],
+    bindingId: 'binding-local-bob-qa',
+    projectId: 'local-bob-proj',
+    damAgentId: 'bob-qa-new1',
+    role: 'qa',
+    reviewMode: 'shadow',
+    isolation: {
+      boundaryId: 'local-bob-qa-new1',
+      workspaceType: 'sandbox',
+      credentialBoundary: 'isolated',
+      proof: 'Bob Shell isolated workspace · local-bob-proj · qa',
+      verified: true,
+    },
+    ...overrides,
+  })
+
+  // Case 1: Bob runtime allows new sandbox bob-* binding without missing_access
+  {
+    const store = openRegistryStore({ dbPath: ':memory:' })
+    try {
+      const service = createRegistryService({
+        store,
+        getDiscoveredAgents: () => [
+          {
+            damAgentId: 'bob-manager',
+            displayLabel: 'Bob Manager',
+            alreadyBoundToProjectId: null,
+            disabled: false,
+            overBudget: false,
+          },
+        ],
+      })
+      const bobBinding = makeBinding({})
+      const diff = service.plan({
+        expectedRevision: 0,
+        projects: [baseProject],
+        profiles: fx.profiles,
+        bindings: [bobBinding],
+      })
+      assert.equal(diff.canApply, true)
+      assert.equal(
+        diff.items.find((i) => i.kind === 'binding' && i.id === 'binding-local-bob-qa')
+          ?.classification,
+        'create',
+      )
+
+      // Non-bob- agent in Bob runtime is still flagged missing_access
+      const nonBobDiff = service.plan({
+        expectedRevision: 0,
+        projects: [baseProject],
+        profiles: fx.profiles,
+        bindings: [makeBinding({ bindingId: 'binding-other', damAgentId: 'agent-unknown' })],
+      })
+      assert.equal(
+        nonBobDiff.items.find((i) => i.kind === 'binding' && i.id === 'binding-other')
+          ?.classification,
+        'missing_access',
+      )
+
+      // Non-sandbox bob-* binding in Bob runtime is still flagged missing_access
+      const containerDiff = service.plan({
+        expectedRevision: 0,
+        projects: [baseProject],
+        profiles: fx.profiles,
+        bindings: [
+          makeBinding({
+            bindingId: 'binding-container-bob',
+            damAgentId: 'bob-qa-container',
+            isolation: {
+              boundaryId: 'env-container-1',
+              workspaceType: 'container',
+              credentialBoundary: 'isolated',
+              proof: 'dam-container:env-container-1',
+              verified: true,
+            },
+          }),
+        ],
+      })
+      assert.equal(
+        containerDiff.items.find((i) => i.kind === 'binding' && i.id === 'binding-container-bob')
+          ?.classification,
+        'missing_access',
+      )
+
+      // Applying the valid sandbox bob-* binding succeeds cleanly on the first pass
+      const applied = service.apply({
+        expectedRevision: 0,
+        idempotencyKey: 'bob-dynamic-apply-1',
+        projects: [baseProject],
+        profiles: fx.profiles,
+        bindings: [bobBinding],
+      })
+      assert.equal(applied.applied, true)
+      assert.equal(applied.revision, 1)
+    } finally {
+      store.close()
+    }
+  }
+
+  // Case 2: Remote DAM runtime (including mixed list containing a bob- agent) stays strict
+  for (const discoveredAgents of [
+    [
+      {
+        damAgentId: 'agent-dam-1',
+        displayLabel: 'Remote Agent',
+        alreadyBoundToProjectId: null,
+        disabled: false,
+        overBudget: false,
+      },
+    ],
+    [
+      {
+        damAgentId: 'agent-dam-1',
+        displayLabel: 'Remote Agent',
+        alreadyBoundToProjectId: null,
+        disabled: false,
+        overBudget: false,
+      },
+      {
+        damAgentId: 'bob-legacy',
+        displayLabel: 'Bob Legacy',
+        alreadyBoundToProjectId: null,
+        disabled: false,
+        overBudget: false,
+      },
+    ],
+  ]) {
+    const store = openRegistryStore({ dbPath: ':memory:' })
+    try {
+      const service = createRegistryService({
+        store,
+        getDiscoveredAgents: () => discoveredAgents,
+      })
+      const diff = service.plan({
+        expectedRevision: 0,
+        projects: [baseProject],
+        profiles: fx.profiles,
+        bindings: [makeBinding({})],
+      })
+      assert.equal(
+        diff.items.find((i) => i.kind === 'binding' && i.id === 'binding-local-bob-qa')
+          ?.classification,
+        'missing_access',
+      )
+    } finally {
+      store.close()
+    }
+  }
+})

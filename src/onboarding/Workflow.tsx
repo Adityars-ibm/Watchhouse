@@ -8,6 +8,8 @@ import type { Home } from '../../contracts/onboarding-v1.ts'
 import { onboardingClient, SetupError } from './client.ts'
 import { createResearchClient } from '../research/client.ts'
 import { ApiError } from '../memory/shared.ts'
+import { Dialog } from '../office/presentation.tsx'
+import { humanizeLabel } from '../ui/format.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
 import { MeetingPreview } from './MeetingPreview.tsx'
@@ -55,19 +57,21 @@ export function NewPitch({
   projects,
   selected,
   refresh,
+  onCreated,
 }: {
   projects: ResearchSnapshot['projects']
   selected: string
   refresh: () => void
+  onCreated?: () => void
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [authRequired, setAuthRequired] = useState(false)
   return (
-    <details className="workflow research-section">
-      <summary>New research pitch</summary>
+    <div className="workflow">
       <form
         key={selected}
+        style={{ marginTop: 0, paddingTop: 0, borderTop: 0 }}
         onSubmit={async (e) => {
           e.preventDefault()
           const form = e.currentTarget
@@ -79,7 +83,27 @@ export function NewPitch({
               .map((s) => s.trim())
               .filter(Boolean)
           const project = projects.find((p) => p.id === get('project'))
-          if (!project) return
+          if (!project) {
+            setError('Choose a project for this research draft.')
+            return
+          }
+          const rawSources = lines('sources')
+          const hasOwnerMarker = rawSources.some((src) =>
+            /\b(manual|owner|brief|pitch)\b/i.test(src),
+          )
+          const corroboratingSources = hasOwnerMarker
+            ? rawSources
+            : ['Owner pitch', ...rawSources]
+          const summary = get('summary')
+          const summaryEntry = summary
+            ? /^summary\s*:/i.test(summary)
+              ? summary
+              : `Summary: ${summary}`
+            : ''
+          const assumptions = [
+            ...(summaryEntry ? [summaryEntry] : []),
+            ...lines('assumptions'),
+          ]
           setBusy(true)
           setError('')
           try {
@@ -88,10 +112,12 @@ export function NewPitch({
                 projectId: project.id,
                 projectName: project.name,
                 title: get('title'),
-                corroboratingSources: lines('sources'),
-                assumptions: lines('assumptions'),
+                corroboratingSources,
+                assumptions,
                 counterevidence: lines('risks'),
-                reversibleExperiment: get('experiment'),
+                reversibleExperiment:
+                  get('experiment') ||
+                  'Scoped read-only experiment prior to planning commitment.',
                 reach: Number(get('reach')),
                 impact: Number(get('impact')),
                 confidence: Number(get('confidence')) / 100,
@@ -101,8 +127,8 @@ export function NewPitch({
               AbortSignal.timeout(15000),
             )
             form.reset()
-            form.closest('details')?.removeAttribute('open')
             refresh()
+            onCreated?.()
           } catch (err) {
             setAuthRequired(isAuthError(err))
             setError(message(err))
@@ -112,7 +138,7 @@ export function NewPitch({
         }}
       >
         <label>
-          Project
+          <span>Project</span>
           <select
             name="project"
             defaultValue={
@@ -127,49 +153,157 @@ export function NewPitch({
               </option>
             ))}
           </select>
+          <small className="field-hint">
+            Target project whose weekly pitch cap and planning rooms apply.
+          </small>
         </label>
         <label>
-          Idea
-          <input required name="title" maxLength={240} />
+          <span>Problem / Title</span>
+          <input
+            required
+            name="title"
+            maxLength={240}
+            placeholder="e.g. Surface flaky CI checks before merge queue"
+          />
+          <small className="field-hint">
+            Concise statement of the problem or opportunity (max 240 chars).
+          </small>
         </label>
         <label>
-          Evidence or source links, one per line
-          <textarea name="sources" required maxLength={1500} />
+          <span>Summary</span>
+          <textarea
+            name="summary"
+            rows={2}
+            maxLength={600}
+            placeholder="Short context on who is affected and what success looks like."
+          />
+          <small className="field-hint">
+            Optional brief shown under the Summary heading on the pitch card so
+            reviewers see context immediately.
+          </small>
+        </label>
+        <label>
+          <span>Corroborating sources</span>
+          <textarea
+            name="sources"
+            rows={2}
+            maxLength={1500}
+            placeholder="One link, issue, or note per line (optional)"
+          />
+          <small className="field-hint">
+            One URL or note per line. Manual drafts are automatically tagged
+            &ldquo;Owner pitch&rdquo;.
+          </small>
         </label>
         <div className="work-row">
           <label>
-            Assumptions
-            <textarea name="assumptions" />
+            <span>Assumptions</span>
+            <textarea name="assumptions" rows={2} />
+            <small className="field-hint">
+              Key beliefs that must hold true, one per line.
+            </small>
           </label>
           <label>
-            Counterevidence or risks
-            <textarea name="risks" />
+            <span>Counterevidence or risks</span>
+            <textarea name="risks" rows={2} />
+            <small className="field-hint">
+              Reasons this might fail or stay low priority, one per line.
+            </small>
           </label>
         </div>
         <label>
-          Smallest reversible experiment
-          <input name="experiment" required maxLength={400} />
+          <span>
+            Smallest reversible experiment{' '}
+            <span
+              className="required-mark"
+              aria-hidden="true"
+              style={{ color: '#ff8c82' }}
+            >
+              *
+            </span>
+          </span>
+          <input
+            name="experiment"
+            required
+            maxLength={400}
+            placeholder="e.g. Audit the last 10 failed runs in read-only mode"
+          />
+          <small className="field-hint">
+            Cheapest low-risk way to validate the idea before committing build
+            work.
+          </small>
         </label>
         <div className="work-row">
-          {['reach', 'impact', 'confidence', 'effort'].map((k, i) => (
-            <label key={k}>
-              {['Reach', 'Impact', 'Confidence (%)', 'Effort'][i]}
-              <input
-                required
-                name={k}
-                type="number"
-                defaultValue={i === 2 ? 80 : 1}
-                min={i === 3 ? 0.01 : 0}
-                max={i === 2 ? 100 : undefined}
-                step="any"
-              />
-            </label>
-          ))}
+          <label>
+            <span>Reach</span>
+            <input
+              required
+              name="reach"
+              type="number"
+              defaultValue={10}
+              min={0}
+              step="any"
+            />
+            <small className="field-hint">
+              Affected users or workflows per cycle (0 or more).
+            </small>
+          </label>
+          <label>
+            <span>Impact</span>
+            <select name="impact" defaultValue="1" required>
+              <option value="0.25">Minimal (0.25)</option>
+              <option value="0.5">Low (0.5)</option>
+              <option value="1">Medium (1)</option>
+              <option value="2">High (2)</option>
+              <option value="3">Massive (3)</option>
+            </select>
+            <small className="field-hint">
+              Estimated improvement per affected user or workflow.
+            </small>
+          </label>
+          <label>
+            <span>Confidence</span>
+            <select name="confidence" defaultValue="80" required>
+              <option value="20">Low (20%)</option>
+              <option value="50">Medium (50%)</option>
+              <option value="80">High (80%)</option>
+              <option value="100">Very high (100%)</option>
+            </select>
+            <small className="field-hint">
+              Certainty in your reach and impact estimates.
+            </small>
+          </label>
+          <label>
+            <span>Effort</span>
+            <input
+              required
+              name="effort"
+              type="number"
+              defaultValue={1}
+              min={0.01}
+              step="any"
+            />
+            <small className="field-hint">
+              Estimated person-weeks to validate or build (&gt;0).
+            </small>
+          </label>
         </div>
         {error && <p role="alert">{error}</p>}
-        <button className="btn primary" disabled={busy}>
-          Save pitch
-        </button>
+        <div className="work-row">
+          <button className="btn btn-cta" disabled={busy}>
+            {busy ? 'Saving…' : 'Save research draft'}
+          </button>
+          {onCreated && (
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={onCreated}
+            >
+              Cancel
+            </button>
+          )}
+        </div>
       </form>
       {authRequired && (
         <OwnerAuthPrompt
@@ -180,7 +314,7 @@ export function NewPitch({
           }}
         />
       )}
-    </details>
+    </div>
   )
 }
 
@@ -295,13 +429,57 @@ type Status = {
   team: { id: string; name: string; role: string }[]
   revision: number
 }
-export function TeamWork({ room }: { room: DesignRoomView }) {
+export type TeamWorkAction = 'spec' | 'prototype' | 'review'
+
+export function TeamWork({
+  room,
+  agentNames,
+  modalRequest,
+  onOpenModal,
+  onCloseModal,
+}: {
+  room: DesignRoomView
+  agentNames?: Record<string, string>
+  modalRequest?: { action: TeamWorkAction; source?: string; nonce: number } | null
+  onOpenModal?: (action: TeamWorkAction, source?: string) => void
+  onCloseModal?: () => void
+}) {
   const [data, setData] = useState<Status>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [authRequired, setAuthRequired] = useState(false)
+  const [selectedAction, setSelectedAction] = useState<TeamWorkAction>('spec')
+  const [selectedSource, setSelectedSource] = useState('')
+  const [selectedBinding, setSelectedBinding] = useState('')
   const [controller] = useState(() => new AbortController())
-  async function update(command?: Record<string, unknown>) {
+
+  const approvedSpecs =
+    data?.jobs.filter((j) => j.stage === 'spec' && j.approved && j.output) ?? []
+  const completedPrototypes =
+    data?.jobs.filter((j) => j.stage === 'prototype' && j.output) ?? []
+
+  function pickPreferredBinding(
+    action: TeamWorkAction,
+    teamMembers: Status['team'],
+  ): string {
+    const preferredRoles =
+      action === 'spec'
+        ? ['architect', 'manager']
+        : action === 'review'
+          ? ['qa', 'security', 'research']
+          : ['backend', 'ui']
+    return (
+      teamMembers.find((t) => preferredRoles.includes(t.role))?.id ??
+      teamMembers[0]?.id ??
+      ''
+    )
+  }
+
+  function resolveAgentLabel(agentId: string): string {
+    return agentNames?.[agentId] ?? agentId
+  }
+
+  async function update(command?: Record<string, unknown>): Promise<boolean> {
     setBusy(true)
     setError('')
     setAuthRequired(false)
@@ -317,10 +495,12 @@ export function TeamWork({ room }: { room: DesignRoomView }) {
       if (!Array.isArray(status.jobs) || !Array.isArray(status.team))
         throw new Error('Invalid team response.')
       setData(status)
+      return true
     } catch (err) {
       setAuthRequired(isAuthError(err))
       setError(message(err))
       if (!command) setData(undefined)
+      return false
     } finally {
       setBusy(false)
     }
@@ -329,6 +509,30 @@ export function TeamWork({ room }: { room: DesignRoomView }) {
     void update()
     return () => controller.abort()
   }, [])
+  useEffect(() => {
+    if (!modalRequest) return
+    const nextAction = modalRequest.action
+    setSelectedAction(nextAction)
+    setError('')
+    const matchingSources =
+      nextAction === 'prototype'
+        ? approvedSpecs
+        : nextAction === 'review'
+          ? completedPrototypes
+          : []
+    setSelectedSource(
+      modalRequest.source ?? matchingSources[matchingSources.length - 1]?.run_id ?? '',
+    )
+    if (data?.team.length) {
+      setSelectedBinding(pickPreferredBinding(nextAction, data.team))
+    }
+  }, [modalRequest?.nonce])
+  useEffect(() => {
+    if (!modalRequest || !data?.team.length) return
+    if (!data.team.some((t) => t.id === selectedBinding)) {
+      setSelectedBinding(pickPreferredBinding(selectedAction, data.team))
+    }
+  }, [data?.team, modalRequest, selectedAction, selectedBinding])
   const pending = data?.jobs.some((j) =>
     ['queued', 'running', 'reconciling', 'waiting'].includes(j.state),
   )
@@ -337,100 +541,41 @@ export function TeamWork({ room }: { room: DesignRoomView }) {
     const timer = setTimeout(() => void update(), 5000)
     return () => clearTimeout(timer)
   }, [pending, busy, data])
-  function dispatch(action: string, source?: string) {
-    if (!data?.team.length) return null
-    const preferred = data.team.find((t) =>
-      (action === 'spec'
-        ? ['architect', 'manager']
-        : action === 'review'
-          ? ['qa', 'security', 'research']
-          : ['backend', 'ui']
-      ).includes(t.role),
-    )
-    return (
-      <form
-        onSubmit={(e) => {
-          e.preventDefault()
-          const f = new FormData(e.currentTarget)
-          void update({
-            action,
-            source,
-            binding: f.get('binding'),
-            tokens: Number(f.get('tokens')),
-            spend: Number(f.get('spend')),
-            key: crypto.randomUUID(),
-          })
-        }}
-      >
-        <div className="work-row">
-          <label>
-            Team member
-            <select name="binding" defaultValue={preferred?.id} required>
-              {data.team.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name} · {t.role}
-                </option>
-              ))}
-            </select>
-          </label>
-          {data.spendCap>0 && <label>
-            <span>
-              Reserve USD{' '}
-              <HelpTip
-                label="Spend reservation"
-                content="Amount reserved from the project spend cap for this run. If project cap is 0, no spend cap is enforced."
-              />
-            </span>
-            <input
-              name="spend"
-              type="number"
-              required
-              min="0.01"
-              step="0.01"
-              defaultValue={Math.min(data.spendCap,1)}
-            />
-          </label>}
-          {data.tokenCap>0 && <label>
-            <span>
-              Reserve tokens{' '}
-              <HelpTip
-                label="Token reservation"
-                content="Tokens reserved from the project token cap for this run. If project cap is 0, no token cap is enforced."
-              />
-            </span>
-            <input
-              name="tokens"
-              type="number"
-              required
-              min="1"
-              defaultValue={Math.min(data.tokenCap,10000)}
-            />
-          </label>}
-        </div>
-        <button className="btn primary" disabled={busy || pending}>
-          {action === 'spec'
-            ? 'Draft spec'
-            : action === 'prototype'
-              ? 'Build prototype'
-              : 'Request independent review'}
-        </button>
-      </form>
-    )
-  }
+
+  const sourceOptions =
+    selectedAction === 'prototype'
+      ? approvedSpecs
+      : selectedAction === 'review'
+        ? completedPrototypes
+        : []
+
+  const modalTitle =
+    selectedAction === 'spec'
+      ? 'Draft spec'
+      : selectedAction === 'prototype'
+        ? 'Build prototype'
+        : 'Request independent review'
+
   return (
-    <section className="rooms-card workflow">
-      <div className="work-row">
-        <h3>Team work</h3>
+    <section className="rooms-card workflow" aria-label="Team work status">
+      <div className="rooms-line spread">
+        <h3>
+          Team work
+          <HelpTip
+            label="Spec approval help"
+            content="Specs must be reviewed and approved before a prototype patch can be generated. Reviews require a different agent from the prototype author."
+          />
+        </h3>
         <button className="btn" disabled={busy} onClick={() => void update()}>
           Refresh work
         </button>
       </div>
-      <p>
-        Approve a spec, generate a patch and request review. Results stay here
-        for inspection. No code is executed or pushed.
+      <p className="muted">
+        Inspect specs, patches, and independent reviews produced for this room.
+        No code is executed or pushed automatically.
       </p>
-      {error && <p role="alert">{error}</p>}
-      {authRequired && (
+      {error && !modalRequest && <p role="alert">{error}</p>}
+      {authRequired && !modalRequest && (
         <OwnerAuthPrompt
           title="Sign in to manage team work"
           onSignedIn={() => {
@@ -441,23 +586,31 @@ export function TeamWork({ room }: { room: DesignRoomView }) {
         />
       )}
       {data && !data.team.length && (
-        <p>
-          Assign sandbox agents in Meet your team and check live run settings.
+        <p className="muted">
+          Assign sandbox agents in Meet your team and check live run settings
+          before drafting specs.
         </p>
       )}
-      {dispatch('spec')}
+      {data && data.jobs.length === 0 && data.team.length > 0 && (
+        <p className="muted">
+          No team work drafted yet. Click <strong>Draft spec</strong> at the top
+          of this room to begin.
+        </p>
+      )}
       {data?.jobs.map((job, i) => (
         <article key={job.run_id}>
-          <strong>
-            {i + 1} · {job.stage} · {job.state}{' '}
-            {job.approved ? '· Approved for prototype' : ''}
-          </strong>
-          <p>
-            {job.agent_id}{' '}
-            {job.source_run &&
-              ' · Based on #' +
-                (data.jobs.findIndex((x) => x.run_id === job.source_run) + 1)}
-          </p>
+          <div className="rooms-line spread">
+            <strong>
+              #{i + 1} · {humanizeLabel(job.stage)} · {humanizeLabel(job.state)}
+              {job.approved ? ' · Approved for prototype' : ''}
+            </strong>
+            <span className="muted">
+              {resolveAgentLabel(job.agent_id)}
+              {job.source_run &&
+                ' · Based on #' +
+                  (data.jobs.findIndex((x) => x.run_id === job.source_run) + 1)}
+            </span>
+          </div>
           {job.state === 'completed' && !job.output && (
             <p role="alert">
               No usable output. The answer may have been empty, truncated or
@@ -467,36 +620,267 @@ export function TeamWork({ room }: { room: DesignRoomView }) {
           {job.output && (
             <>
               <pre>{job.output}</pre>
-              <a
-                download={
-                  job.run_id + (job.stage === 'prototype' ? '.patch' : '.md')
-                }
-                href={
-                  'data:text/plain;charset=utf-8,' +
-                  encodeURIComponent(job.output)
-                }
-              >
-                Download {job.stage}
-              </a>
-              {job.stage === 'spec' &&
-                (job.approved ? (
-                  dispatch('prototype', job.run_id)
-                ) : (
+              <div className="work-row">
+                <a
+                  download={
+                    job.run_id + (job.stage === 'prototype' ? '.patch' : '.md')
+                  }
+                  href={
+                    'data:text/plain;charset=utf-8,' +
+                    encodeURIComponent(job.output)
+                  }
+                >
+                  Download {job.stage}
+                </a>
+                {job.stage === 'spec' &&
+                  (job.approved ? (
+                    onOpenModal && (
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={busy || pending}
+                        onClick={() => onOpenModal('prototype', job.run_id)}
+                      >
+                        Build prototype
+                      </button>
+                    )
+                  ) : (
+                    <span className="rooms-line">
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy}
+                        onClick={() =>
+                          void update({ action: 'approve', source: job.run_id })
+                        }
+                      >
+                        Approve spec for prototype
+                      </button>
+                      <HelpTip
+                        label="About spec approval"
+                        content="Approving a spec unlocks prototype generation from this exact document. It never merges code or approves a pull request."
+                      />
+                    </span>
+                  ))}
+                {job.stage === 'prototype' && onOpenModal && (
                   <button
+                    type="button"
                     className="btn"
-                    disabled={busy}
-                    onClick={() =>
-                      void update({ action: 'approve', source: job.run_id })
-                    }
+                    disabled={busy || pending}
+                    onClick={() => onOpenModal('review', job.run_id)}
                   >
-                    Approve spec for prototype
+                    Request independent review
                   </button>
-                ))}
-              {job.stage === 'prototype' && dispatch('review', job.run_id)}
+                )}
+              </div>
             </>
           )}
         </article>
       ))}
+      {modalRequest && onCloseModal && (
+        <Dialog title={modalTitle} close={onCloseModal}>
+          <div className="workflow" style={{ marginBlock: 0 }}>
+            {!data ? (
+              <p className="muted">Loading team roster and limits…</p>
+            ) : !data.team.length ? (
+              <p role="alert">
+                No sandbox team members are assigned to this project yet. Add
+                agents in Meet your team first.
+              </p>
+            ) : (
+              <form
+                style={{ marginTop: 0, paddingTop: 0, borderTop: 0 }}
+                onSubmit={async (e) => {
+                  e.preventDefault()
+                  const f = new FormData(e.currentTarget)
+                  const ok = await update({
+                    action: selectedAction,
+                    source:
+                      selectedAction === 'spec'
+                        ? undefined
+                        : String(f.get('source') ?? selectedSource),
+                    binding: String(f.get('binding') ?? selectedBinding),
+                    tokens: data.tokenCap > 0 ? Number(f.get('tokens')) : 0,
+                    spend: data.spendCap > 0 ? Number(f.get('spend')) : 0,
+                    key: crypto.randomUUID(),
+                  })
+                  if (ok) onCloseModal()
+                }}
+              >
+                <label>
+                  <span>Work kind</span>
+                  <select
+                    name="action"
+                    value={selectedAction}
+                    onChange={(e) => {
+                      const next = e.target.value as TeamWorkAction
+                      setSelectedAction(next)
+                      setSelectedBinding(pickPreferredBinding(next, data.team))
+                      const nextSources =
+                        next === 'prototype'
+                          ? approvedSpecs
+                          : next === 'review'
+                            ? completedPrototypes
+                            : []
+                      setSelectedSource(
+                        nextSources[nextSources.length - 1]?.run_id ?? '',
+                      )
+                    }}
+                  >
+                    <option value="spec">Draft spec</option>
+                    <option
+                      value="prototype"
+                      disabled={approvedSpecs.length === 0}
+                    >
+                      Build prototype
+                      {approvedSpecs.length === 0 ? ' (approve a spec first)' : ''}
+                    </option>
+                    <option
+                      value="review"
+                      disabled={completedPrototypes.length === 0}
+                    >
+                      Request independent review
+                      {completedPrototypes.length === 0
+                        ? ' (build a prototype first)'
+                        : ''}
+                    </option>
+                  </select>
+                  <small className="field-hint">
+                    Choose whether to draft a spec, generate a patch from an
+                    approved spec, or run an independent review.
+                  </small>
+                </label>
+
+                {selectedAction !== 'spec' && (
+                  <label>
+                    <span>
+                      {selectedAction === 'prototype'
+                        ? 'Approved spec'
+                        : 'Prototype to review'}
+                    </span>
+                    <select
+                      name="source"
+                      value={selectedSource}
+                      required
+                      onChange={(e) => setSelectedSource(e.target.value)}
+                    >
+                      {sourceOptions.map((item) => {
+                        const idx =
+                          data.jobs.findIndex((j) => j.run_id === item.run_id) +
+                          1
+                        return (
+                          <option key={item.run_id} value={item.run_id}>
+                            #{idx} · {humanizeLabel(item.stage)} ·{' '}
+                            {resolveAgentLabel(item.agent_id)}
+                          </option>
+                        )
+                      })}
+                    </select>
+                    <small className="field-hint">
+                      Prior artifact passed as context into this run.
+                    </small>
+                  </label>
+                )}
+
+                <label>
+                  <span>Assignee</span>
+                  <select
+                    name="binding"
+                    value={selectedBinding}
+                    required
+                    onChange={(e) => setSelectedBinding(e.target.value)}
+                  >
+                    {data.team.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} · {humanizeLabel(t.role)}
+                      </option>
+                    ))}
+                  </select>
+                  <small className="field-hint">
+                    {selectedAction === 'review'
+                      ? 'Pick a different agent than the prototype author for independent review.'
+                      : 'Assigned sandbox agent that will draft this artifact.'}
+                  </small>
+                </label>
+
+                <div className="work-row">
+                  {data.spendCap > 0 && (
+                    <label>
+                      <span>
+                        Reserve USD{' '}
+                        <HelpTip
+                          label="Spend reservation"
+                          content="Amount reserved from the project spend cap for this run. If project cap is 0, no spend cap is enforced."
+                        />
+                      </span>
+                      <input
+                        name="spend"
+                        type="number"
+                        required
+                        min="0.01"
+                        step="0.01"
+                        defaultValue={Math.min(data.spendCap, 1)}
+                      />
+                      <small className="field-hint">
+                        Up to ${data.spendCap.toFixed(2)} project cap.
+                      </small>
+                    </label>
+                  )}
+                  {data.tokenCap > 0 && (
+                    <label>
+                      <span>
+                        Reserve tokens{' '}
+                        <HelpTip
+                          label="Token reservation"
+                          content="Tokens reserved from the project token cap for this run. If project cap is 0, no token cap is enforced."
+                        />
+                      </span>
+                      <input
+                        name="tokens"
+                        type="number"
+                        required
+                        min="1"
+                        defaultValue={Math.min(data.tokenCap, 10000)}
+                      />
+                      <small className="field-hint">
+                        Up to {data.tokenCap.toLocaleString('en-US')} tokens.
+                      </small>
+                    </label>
+                  )}
+                </div>
+
+                {error && <p role="alert">{error}</p>}
+                {authRequired && (
+                  <OwnerAuthPrompt
+                    title="Sign in to dispatch team work"
+                    onSignedIn={() => {
+                      setAuthRequired(false)
+                      setError('')
+                      void update()
+                    }}
+                  />
+                )}
+                <div className="work-row">
+                  <button
+                    className="btn btn-cta"
+                    disabled={busy || pending}
+                  >
+                    {busy ? 'Dispatching…' : modalTitle}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={onCloseModal}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </Dialog>
+      )}
     </section>
   )
 }

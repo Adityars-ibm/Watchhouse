@@ -22,12 +22,13 @@ Want to explore the UI first without signing in or connecting an agent runtime? 
 
 ## What You Can Do
 
-- **Onboard projects safely:** Start from an idea or run a read-only GitHub scan against a pinned commit without executing repo code.
-- **Run locally or against DAM:** Switch between **Bob Shell** (local CLI) and **DAM** (remote server) directly from the Office header.
-- **Configure isolated teams:** Assign roles, personas, autonomy levels (`Observe` → `Operate`), spend/token caps, and per-project boundaries in **Registry**.
-- **Collaborate with guardrails:** Run blind round-1 planning meetings in **Rooms**, rank ideas in **Research**, resolve blockers in **Needs You**, and inspect live outputs, handoffs, and cost in **Runs**.
-- **Retain context across runs:** Track shared decisions/handoffs alongside 30-day per-agent private notes in **Memory** that carry into consecutive runs.
-- **Deliver with human oversight:** Require independent review (`dam/peer-review`) in **Delivery**, or opt into goal-driven **Manager** orchestration.
+- **Live Office Control Center:** Manage each project from one screen with a collapsible pixel floor, interactive 9-stage **Task & PR Pipeline**, inline GitHub publish/verify controls (`✓` states for completed steps), and a dedicated **Configure manager** dialog.
+- **Streamlined onboarding & dynamic GitHub repos:** Start from a single-modal guided wizard (**Project name** and **First goal** open; optional repo, autonomy/Manager defaults, and team setup collapsible), or add/create GitHub repositories directly from the UI without restarting the server.
+- **Project lifecycle controls:** Use **Manage / Remove** in Live Office to reversibly **Archive / Restore** projects (freezing runs while keeping audit history) or permanently **Delete** Watchhouse records and local worktrees with exact-name confirmation and active-run guards — never deleting GitHub repositories.
+- **Auto-clone & secured workspace bootstrap:** Clone connected GitHub repos once using ephemeral auth into `<workspaceRoot>/repos/<projectId>`, inspect `README.md` / `CONTRIBUTING.md` / lockfiles read-only, approve setup commands inside a stripped-env + macOS Seatbelt sandbox, and lock the shared base `.venv` read-only (`chmod -R a-w`) while each agent works in an isolated detached `git worktree`.
+- **Run locally or against DAM:** Switch between **Bob Shell** (local CLI with dynamic agent registration) and **DAM** (remote server) directly from the Office header.
+- **Configure isolated teams:** Pick from 8 starter agent templates, reuse profiles across parallel projects with auto-generated binding IDs, and manage roles, personas, autonomy levels (`L0 Observe` → `L4 Operate`), and spend/token caps in **Registry**.
+- **Collaborate with guardrails:** Use the chronological **Rooms** chat view (blind round-1 planning, specs, prototypes), rank pitches in **Research**, triage blockers in the split-pane **Needs You** inbox, and inspect strict per-project **Runs**, **Memory**, **Delivery**, and **Governance** (ledger, policies, grants, evaluations) tabs.
 
 ---
 
@@ -105,24 +106,20 @@ Requires a signed-in `dam` CLI (`dam auth login`) or a `DAM_TOKEN`, plus your `D
 ## Using Watchhouse
 
 1. **Create a project (Office → Add project):**
-   - **Start from an idea** to save a brief in `Observe` mode immediately, or
-   - **Import from GitHub** to run a read-only scan at a pinned commit, review/correct assumptions, and save the report to **Memory**.
-   - You can connect a repository to an existing idea later via **Connect repository**.
-2. **Assign your team (Meet your team / Registry):**
+   - **Start from an idea** opens a single guided modal with mandatory **Project name** and **First goal** open by default. Expand optional sections to connect/add/create a GitHub repo, pick autonomy/Manager defaults (`L0/L1 → Manual`, `L2/L3 → Goal-driven`, `L4 → Continuous`) and caps, or jump straight into team setup.
+   - **Import from GitHub** runs a read-only scan at a pinned commit, lets you review/correct assumptions, and saves the report to **Memory**.
+   - **Manage / Remove** (in Live Office when a project is selected) lets you **Archive** (reversible, hidden from active views, restorable from **Archived projects** in portfolio view) or **Delete permanently** (exact project name required, active runs blocked with `409`, never deletes the GitHub repository).
+2. **Clone & bootstrap workspace (Office → Workspace & Environment):**
+   - Click **Clone & inspect repo** to fetch the repo into `<workspaceRoot>/repos/<projectId>` and detect stack/conventions (`README.md`, `CONTRIBUTING.md`, lockfiles) without executing repository scripts.
+   - Review or edit the proposed setup/test commands, select **macOS Seatbelt sandbox** (default on macOS) or **Stripped environment only**, and click **Approve & Bootstrap**.
+   - On success, the shared base `.venv` is locked **read-only** (`chmod -R a-w`) and injected into agent `PATH` / `VIRTUAL_ENV`. Each agent gets an isolated detached `git worktree` (`.venv/` and `.bob/` auto-excluded from git) and only creates a local `.venv` when a different dependency version is required.
+3. **Assign your team (Meet your team / Registry):**
    - Choose **Bob Shell** or **DAM** in the runtime picker.
-   - Expand **Set up a team from discovered agents**, assign a manager, researcher, builder, and reviewer(s), record workspace isolation evidence, preview **Run plan**, and **Apply**.
-   - Set spend/token caps as needed (leave blank for uncapped).
-3. **Plan work (Research & Rooms):**
-   - Create a pitch in **Research → New research pitch** or click **First meeting** on the project brief to dispatch planning runs.
-   - Open **Rooms** to reveal blind round-1 responses, review trade-offs, and record your decision.
-4. **Draft specs & build prototypes (Rooms):**
-   - In an accepted room, choose **Draft spec**, review and **Approve spec for prototype**, then **Build prototype** and request independent review from another agent.
-   - Local prototype approval never pushes, opens PRs, or runs generated code on your host.
-5. **Monitor, intervene, and deliver:**
-   - **Runs:** Track active/past runs and click any row to inspect output, spend/tokens, MCP handoffs, and timeline — or **Cancel** / **Reconcile**.
-   - **Needs You:** Resolve escalations, deadlocks, and approval gates; Watchhouse verifies live run/provider health before resuming work.
-   - **Memory:** Review shared decisions/handoffs, add 30-day per-agent private notes for consecutive-run learning, and resolve code-vs-spec drift.
-   - **Delivery:** Register PRs, record independent `dam/peer-review` verdicts (reviewers start in `shadow` mode), queue merges, and archive completed changes.
+   - Apply a Starter Team template or reuse existing profiles across projects; Bob IDs and isolation boundaries are auto-generated for local sandboxes, and advanced fields stay collapsed by default.
+   - Set spend/token caps as needed and promote independent reviewers from shadow to active mode before starting Manager goals.
+4. **Plan, build & deliver from Live Office:**
+   - Use the **Task & PR Pipeline** flowchart and **Manager** panel in Live Office to kick off goals, open planning rooms, publish GitHub issues/spec PRs/implementation PRs (completed steps show disabled `✓` buttons), verify merges, and configure Manager policy in a dedicated dialog.
+   - Use the other project-scoped tabs for deep-dive inspection: **Research** (`+ New Research draft`), **Rooms** (chronological chat view & `+ Draft spec`), **Runs** (retry links back to Room `team_work`), **Needs You** (Outlook-style split-pane inbox), **Memory** (shared decisions + 30-day private notes), **Delivery** (PR checks & independent reviews), and **Governance** (audit ledger, grants, controls, and evaluations).
 
 ---
 

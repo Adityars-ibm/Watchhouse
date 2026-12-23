@@ -1,7 +1,7 @@
 import { checkSpec } from './spec.ts'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { check } from './plan.ts'
+import { check, shortenTitle } from './plan.ts'
 
 // Only regular UTF-8 files. No local checkout, hooks, symlinks or execution.
 export function documents(raw: string, stage: 'spec' | 'implementation', change: string) {
@@ -62,6 +62,85 @@ export type Target = {
   decision: string
   title: string
   summary: string
+  goal?: string
+}
+export function formatIssueBody(t: Target): string {
+  const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
+  const summary = (t.summary ?? '').trim() || t.title.trim()
+  const sections = ['## Summary', '', summary]
+  const goal = t.goal?.trim()
+  const normGoal = goal ? norm(goal) : ''
+  if (normGoal && normGoal !== norm(t.title) && !norm(summary).includes(normGoal)) {
+    sections.push('', '## Goal', '', goal!)
+  }
+  const change = t.change?.trim()
+  if (change) {
+    sections.push('', '## Scope', '', `Tracked under OpenSpec change \`${change}\`.`)
+  }
+  sections.push('', `<!-- watchhouse:${t.decision} -->`)
+  return sections.join('\n')
+}
+export function formatCommitMessage(stage: 'spec' | 'implementation', parent: number): string {
+  return stage === 'spec' ? `Add OpenSpec proposal for #${parent}` : `Implement #${parent}`
+}
+export function formatPrTitle(stage: 'spec' | 'implementation', title: string): string {
+  const label = stage === 'spec' ? 'Spec: ' : 'Implementation: '
+  return label + shortenTitle(title, 120 - label.length)
+}
+export function formatPrBody(
+  t: Target,
+  stage: 'spec' | 'implementation',
+  parent: number,
+  files: { path: string }[],
+): string {
+  const MAX_LISTED_FILES = 20
+  const listed = files.slice(0, MAX_LISTED_FILES).map((f) => `- \`${f.path}\``)
+  const remaining = files.length - listed.length
+  if (remaining > 0) {
+    listed.push(`- …and ${remaining} more file${remaining === 1 ? '' : 's'}`)
+  }
+  const fileLabel = `${files.length} file${files.length === 1 ? '' : 's'}`
+  const description =
+    stage === 'spec'
+      ? `OpenSpec proposal draft covering the scope, design, and task breakdown for #${parent}.`
+      : `Implementation draft addressing the approved OpenSpec proposal for #${parent}.`
+  const checklist =
+    stage === 'spec'
+      ? [
+          '- [ ] Proposal scope matches the parent issue and goal',
+          '- [ ] Design and task breakdown are clear and testable',
+          '- [ ] Spec scenarios cover acceptance and edge cases',
+        ]
+      : [
+          '- [ ] Changes stay within the approved OpenSpec scope',
+          '- [ ] Automated tests pass and cover the new behavior',
+          '- [ ] No unintended edits or sensitive data introduced',
+        ]
+  const metadataLines = [
+    `- Decision: \`${t.decision}\``,
+    ...(t.change ? [`- Change: \`${t.change}\``] : []),
+    ...(t.revision ? [`- Revision: \`r${t.revision}\``] : []),
+  ]
+  return [
+    `Refs #${parent}`,
+    '',
+    description,
+    '',
+    `### Changed files (${fileLabel})`,
+    '',
+    ...listed,
+    '',
+    '### Review checklist',
+    '',
+    ...checklist,
+    '',
+    '<details>',
+    '<summary>Watchhouse metadata</summary>',
+    '',
+    ...metadataLines,
+    '',
+    '</details>',
+  ].join('\n')
 }
 export function githubWorkspace(db: DatabaseSync, repo: string, token: string, transport = fetch) {
   check(
@@ -153,9 +232,15 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
   }
   async function issue(t: Target, guard: () => void) {
     await identity(t)
-    const body = t.summary + '\n\n<!-- watchhouse:' + t.decision + ' -->'
+    const issueTitle = shortenTitle(t.title, 120)
+    const originalTitle = t.title.trim()
+    const body = formatIssueBody({
+      ...t,
+      title: issueTitle,
+      goal: t.goal ?? (issueTitle !== originalTitle ? originalTitle : undefined),
+    })
     const key = t.repositoryId + ':issue:' + t.decision
-    const receipt = await write(key, '/issues', { title: t.title, body }, guard, async () => {
+    const receipt = await write(key, '/issues', { title: issueTitle, body }, guard, async () => {
       const user = await api('user')
       const creatorFilter =
         typeof user.login === 'string' && user.login
@@ -170,7 +255,7 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
         found.push(
           ...list.filter(
             (x: { user: { id: number }; body: string; title: string; pull_request?: unknown }) =>
-              !x.pull_request && x.user.id === user.id && x.body === body && x.title === t.title,
+              !x.pull_request && x.user.id === user.id && x.body === body && x.title === issueTitle,
           ),
         )
         if (found.length > 1) return null
@@ -224,7 +309,7 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
     }
     const saved = authorRow()
     const author = saved && JSON.parse(String(saved.author))
-    const content = { message: stage + ' for #' + parent, tree: tree.sha, parents: [head.sha] }
+    const content = { message: formatCommitMessage(stage, parent), tree: tree.sha, parents: [head.sha] }
     const payload = { ...content, author, committer: author }
     // A pre-upgrade timeout could leave an unreachable commit without a pinned date.
     // Upgrade only its exact pending request, before any ref has been written.
@@ -239,11 +324,11 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
       const current = await api(base + '/git/ref/heads/' + name)
       return current.object.sha === commit.sha ? { ref } : null
     })
-    const body = 'Refs #' + parent + '\n\nWatchhouse decision ' + t.decision
+    const body = formatPrBody(t, stage, parent, files)
     const pr = await write(
       prefix + ':pr',
       '/pulls',
-      { head: name, base: branch, title: stage + ' · ' + t.title, body, draft: true },
+      { head: name, base: branch, title: formatPrTitle(stage, t.title), body, draft: true },
       guard,
       async () => {
         const list = await api(

@@ -1,4 +1,9 @@
-import { onboardingClient, SetupError } from '../onboarding/client.ts'
+import {
+  onboardingClient,
+  SetupError,
+  type ArchivedProject,
+} from '../onboarding/client.ts'
+import { ProjectActionsModal } from '../onboarding/ProjectActionsModal.tsx'
 import {
   ProjectHome,
   Setup,
@@ -24,8 +29,9 @@ import {
   FlaskConical,
   FolderKanban,
   LayoutGrid,
-  MapPinOff,
   Radio,
+  Server,
+  Terminal,
   Users,
   WifiOff,
   ShieldAlert,
@@ -137,6 +143,11 @@ export function Observer({
   const [sessionEpoch, setSessionEpoch] = useState(0)
   const [runtimeBusy, setRuntimeBusy] = useState(false)
   const [runtimeError, setRuntimeError] = useState('')
+  const [manageOpen, setManageOpen] = useState(false)
+  const [archivedProjects, setArchivedProjects] = useState<ArchivedProject[]>([])
+  const [archivedGeneration, setArchivedGeneration] = useState(0)
+  const [restoreBusyId, setRestoreBusyId] = useState('')
+  const [archivedError, setArchivedError] = useState('')
   useEffect(() => {
     const timer = setInterval(() => clock(Date.now()), 1000)
     return () => clearInterval(timer)
@@ -166,6 +177,10 @@ export function Observer({
     pending.current = ''
     setPortfolio(null)
     setSetup(null)
+    setManageOpen(false)
+    setArchivedProjects([])
+    setRestoreBusyId('')
+    setArchivedError('')
     setRuntimeBusy(false)
     setRuntimeError('')
     filter('')
@@ -203,6 +218,36 @@ export function Observer({
       })
     return () => controller.abort()
   }, [mode, status, generation, receipt?.receivedAtMs])
+  useEffect(() => {
+    if (
+      mode !== 'live' ||
+      project ||
+      status === 'denied' ||
+      status === 'loading'
+    )
+      return
+    const controller = new AbortController()
+    onboardingClient(controller.signal)
+      .listArchivedProjects()
+      .then((data) => {
+        if (controller.signal.aborted || revoked.current) return
+        setArchivedProjects(data.projects)
+        setArchivedError('')
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || revoked.current) return
+        if (
+          error instanceof SetupError &&
+          (error.status === 401 || error.status === 403)
+        ) {
+          deny()
+          return
+        }
+        // Gracefully ignore 404/unsupported servers and transient errors.
+        setArchivedProjects([])
+      })
+    return () => controller.abort()
+  }, [mode, status, project, generation, archivedGeneration])
   const observed = receipt?.snapshot.projects ?? []
   const homes = portfolio?.projects ?? []
   const available = [
@@ -221,11 +266,61 @@ export function Observer({
     if (id) pending.current = id
     setSetup(null)
     reload()
+    window.dispatchEvent(new CustomEvent('watchhouse:portfolio-changed'))
     if (mode === 'live' && !document.hidden && officeClientRef.current) {
       officeClientRef.current.setVisible(false)
       officeClientRef.current.setVisible(true)
     }
     if (!id) requestAnimationFrame(() => picker.current?.focus())
+  }
+  function handleProjectLifecycleDone() {
+    setManageOpen(false)
+    pending.current = ''
+    select(null)
+    filter('')
+    reload()
+    setArchivedGeneration((n) => n + 1)
+    window.dispatchEvent(new CustomEvent('watchhouse:portfolio-changed'))
+    if (mode === 'live' && !document.hidden && officeClientRef.current) {
+      officeClientRef.current.setVisible(false)
+      officeClientRef.current.setVisible(true)
+    }
+    requestAnimationFrame(() => picker.current?.focus())
+  }
+  async function handleRestoreProject(projectId: string) {
+    if (restoreBusyId) return
+    setRestoreBusyId(projectId)
+    setArchivedError('')
+    try {
+      await onboardingClient(AbortSignal.timeout(15000)).restoreProject(
+        projectId,
+      )
+      if (revoked.current) return
+      setArchivedProjects((prev) => prev.filter((p) => p.id !== projectId))
+      reload()
+      setArchivedGeneration((n) => n + 1)
+      window.dispatchEvent(new CustomEvent('watchhouse:portfolio-changed'))
+      if (mode === 'live' && !document.hidden && officeClientRef.current) {
+        officeClientRef.current.setVisible(false)
+        officeClientRef.current.setVisible(true)
+      }
+    } catch (error) {
+      if (revoked.current) return
+      if (
+        error instanceof SetupError &&
+        (error.status === 401 || error.status === 403)
+      ) {
+        deny()
+        return
+      }
+      setArchivedError(
+        error instanceof SetupError
+          ? error.message
+          : 'Unable to restore project. Try again.',
+      )
+    } finally {
+      setRestoreBusyId('')
+    }
   }
   async function handleSelectRuntime(provider: RuntimeProvider) {
     if (runtimeBusy || !portfolio || portfolio.runtime.provider === provider)
@@ -282,6 +377,7 @@ export function Observer({
   )
   useEffect(() => {
     if (shouldResetProject) {
+      setManageOpen(false)
       filter('')
       select(null)
     } else if (shouldResetSelection) {
@@ -297,6 +393,13 @@ export function Observer({
   const autonomyPill = home
     ? `${autonomyLevels[home.level] ?? 'Observe'} · L${home.level}`
     : 'Portfolio'
+  const runtimePill = portfolio
+    ? portfolio.runtime.provider === 'bob'
+      ? 'Bob Shell (Local)'
+      : portfolio.observing
+        ? 'Remote server (DAM)'
+        : 'DAM · Disconnected'
+    : null
   const showLegacyHeader = !insideShell || mode === 'fixture'
   return (
     <>
@@ -365,10 +468,10 @@ export function Observer({
         </header>
       )}
       <main className="observer">
-        <div className="row spread overview">
-          <div className="row">
+        <div className="row spread overview office-overview">
+          <div className="row office-overview-meta">
             <h1>{mode === 'live' ? 'Live office' : 'Office preview'}</h1>
-            <span className="count">
+            <span className="count office-pill">
               <Eye />
               {autonomyPill}
               <HelpTip
@@ -376,9 +479,31 @@ export function Observer({
                 content="L0 Observe (read-only) · L1 Suggest (plans on demand) · L2 Develop (changes for human merge) · L3 Deliver (approved low-risk changes) · L4 Operate (scheduled workflows). Shows Portfolio when viewing all projects."
               />
             </span>
+            {runtimePill && portfolio && (
+              <span
+                className={
+                  'count office-pill office-runtime-pill' +
+                  (portfolio.runtime.provider === 'bob' || portfolio.observing
+                    ? ' is-ready'
+                    : ' is-warn')
+                }
+              >
+                {portfolio.runtime.provider === 'bob' ? (
+                  <Terminal />
+                ) : (
+                  <Server />
+                )}
+                {runtimePill}
+              </span>
+            )}
             {portfolio && available.length > 0 && (
               <button className="btn" onClick={() => open('choose')}>
                 Add project
+              </button>
+            )}
+            {portfolio && home && (
+              <button className="btn" onClick={() => setManageOpen(true)}>
+                Manage / Remove
               </button>
             )}
           </div>
@@ -483,6 +608,47 @@ export function Observer({
             </div>
           </div>
         )}
+        {mode === 'live' &&
+          !project &&
+          status !== 'denied' &&
+          archivedProjects.length > 0 && (
+            <details className="intake intake-archived">
+              <summary>Archived projects ({archivedProjects.length})</summary>
+              {archivedError && (
+                <p role="alert" className="intake-archived-error">
+                  {archivedError}
+                </p>
+              )}
+              <ul className="intake-archived-list">
+                {archivedProjects.map((p) => (
+                  <li key={p.id} className="intake-archived-row">
+                    <div className="intake-archived-meta">
+                      <b>{p.name}</b>
+                      <small>
+                        Archived <Timestamp value={p.archivedAt} />
+                      </small>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={restoreBusyId !== ''}
+                      onClick={() => handleRestoreProject(p.id)}
+                    >
+                      {restoreBusyId === p.id ? 'Restoring…' : 'Restore'}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        {manageOpen && portfolio && home && (
+          <ProjectActionsModal
+            project={{ id: home.id, name: home.name }}
+            close={() => setManageOpen(false)}
+            onDone={handleProjectLifecycleDone}
+            denied={deny}
+          />
+        )}
         {setup && portfolio && (!attach || home) && (
           <Setup
             entry={setup}
@@ -518,8 +684,8 @@ export function Observer({
               </p>
             )
           ) : (
-            <div className="office-grid">
-              <div className="office-sidebar">
+            <div className="office-control-panels">
+              <div className="office-panels-grid">
                 <section className="office-panel">
                   <h2>
                     <Users />
@@ -528,8 +694,8 @@ export function Observer({
                   <Roster list={onFloor} inspect={inspect} />
                   {!!unlocated.length && (
                     <h3>
-                      <MapPinOff />
-                      Unlocated · {unlocated.length}
+                      <Clock3 />
+                      Standby · {unlocated.length}
                     </h3>
                   )}
                   <Roster list={unlocated} inspect={inspect} />
@@ -550,36 +716,55 @@ export function Observer({
                   ))}
                 </section>
               </div>
-              <OfficeFloor
-                agents={onFloor.map((p) => ({
-                  id: p.profileId,
-                  name: p.name,
-                  look: look(p),
-                  room: roomIndex(p.room),
-                  title: summary(p),
-                  dot: isStale(p) ? 'stale' : (p.primary?.run.state ?? 'gray'),
-                  stale: isStale(p),
-                }))}
-                openAgent={inspect}
-                openRoom={(index) => select({ kind: 'room', index })}
-                paused={offline}
-                legend={
-                  <span className="legend">
+              <details className="office-floor-collapse">
+                <summary className="office-floor-summary">
+                  <span className="office-floor-summary-label">
+                    <LayoutGrid aria-hidden="true" />
                     <span>
-                      <i className="dot" />
-                      Running
+                      Pixel office view · {onFloor.length} active on floor
                     </span>
-                    <span>
-                      <i className="dot blocked" />
-                      Blocked
-                    </span>
-                    <span>
-                      <i className="dot stale" />
-                      Stale
-                    </span>
+                    {unlocated.length > 0 && (
+                      <small>{unlocated.length} on standby</small>
+                    )}
                   </span>
-                }
-              />
+                  <span className="office-floor-summary-cta" aria-hidden="true">
+                    <span>Map</span>
+                    <ChevronDown />
+                  </span>
+                </summary>
+                <div className="office-floor-body">
+                  <OfficeFloor
+                    agents={onFloor.map((p) => ({
+                      id: p.profileId,
+                      name: p.name,
+                      look: look(p),
+                      room: roomIndex(p.room),
+                      title: summary(p),
+                      dot: isStale(p) ? 'stale' : (p.primary?.run.state ?? 'gray'),
+                      stale: isStale(p),
+                    }))}
+                    openAgent={inspect}
+                    openRoom={(index) => select({ kind: 'room', index })}
+                    paused={offline}
+                    legend={
+                      <span className="legend">
+                        <span>
+                          <i className="dot" />
+                          Running
+                        </span>
+                        <span>
+                          <i className="dot blocked" />
+                          Blocked
+                        </span>
+                        <span>
+                          <i className="dot stale" />
+                          Stale
+                        </span>
+                      </span>
+                    }
+                  />
+                </div>
+              </details>
             </div>
           ))}
         {inspected && (
@@ -607,15 +792,24 @@ function count(n: number, word: string) {
   return n + ' ' + word + (n === 1 ? '' : 's')
 }
 function label(value: string) {
-  return value === 'ui' || value === 'qa'
-    ? value.toUpperCase()
-    : value[0].toUpperCase() + value.slice(1)
+  const lower = value.toLowerCase()
+  if (
+    lower === 'ui' ||
+    lower === 'qa' ||
+    lower === 'api' ||
+    lower === 'cli' ||
+    lower === 'pr' ||
+    lower === 'db'
+  ) {
+    return lower.toUpperCase()
+  }
+  return value ? value[0].toUpperCase() + value.slice(1) : ''
 }
 function roomIndex(room: Profile['room']) {
   return room === null ? -1 : roomIds.indexOf(room)
 }
 function place(room: Profile['room']) {
-  return rooms[roomIndex(room)] ?? 'Unlocated'
+  return rooms[roomIndex(room)] ?? 'Standby'
 }
 function look(p: Profile) {
   // Stable across filters and changes to display name or role.
@@ -708,7 +902,7 @@ function Roster({
             {label(p.role) !== place(p.room) && label(p.role) + ' · '}
             {place(p.room)} · {count(p.runCount, 'active run')}
           </small>
-          {p.primary && <span>{p.primary.run.task || 'No title'}</span>}
+          {p.primary && <span>{p.primary.run.task || 'Active run'}</span>}
           <span className="links">
             {p.assignments.length > 1 && (
               <small>{count(p.assignments.length, 'assignment')}</small>
@@ -755,11 +949,11 @@ function Inspector({ profile: p }: { profile: Profile }) {
           <small>
             {a.name} · Binding {a.bindingId}
           </small>
-          {!a.runs.length && <p>Idle · Unlocated · No observed runs</p>}
+          {!a.runs.length && <p>Idle · Standby · No observed runs</p>}
           {a.runs.map((run) => (
             <div key={run.key} className="run">
               <div className="row spread">
-                <b>{run.task || 'No title'}</b>
+                <b>{run.task || 'Active run'}</b>
                 <span className={'status ' + run.state}>
                   {label(run.state)}
                 </span>

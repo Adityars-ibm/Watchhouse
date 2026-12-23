@@ -313,3 +313,16 @@ test('Memory Browser assigns distinct React keys to ReviewHistory and PrivateNot
     'ReviewHistory and PrivateNoteForm siblings must not share the same key',
   )
 })
+
+test('Memory.tsx contains zero dangerouslySetInnerHTML and routes note summaries through sanitizeNoteHtmlToMarkdown', async () => {
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync(
+    new URL('../src/memory/Memory.tsx', import.meta.url),
+    'utf8',
+  )
+  assert.doesNotMatch(source, /dangerouslySetInnerHTML/)
+  assert.match(source, /sanitizeNoteHtmlToMarkdown\(parsed\.summary\)/)
+  assert.match(source, /sanitizeNoteHtmlToMarkdown\(raw\)/)
+  assert.match(source, /prepareMemoryBody\(d\.summary\)/)
+  assert.match(source, /prepareMemoryBody\(r\.summary\)/)
+})
