@@ -117,11 +117,20 @@ export function AppHeader({
   const listboxId = useId()
   const loadedEpochRef = useRef<number | null>(null)
   const lastRefetchedProjectRef = useRef<string | null>(null)
+  const liveProjectsRef = useRef<ProjectOption[]>(liveProjects)
   const fixturesAllowed = showFixtureSwitcher ?? fixturesEnabled()
 
   useEffect(() => {
+    liveProjectsRef.current = liveProjects
+  }, [liveProjects])
+
+  useEffect(() => {
+    const clearLiveProjects = () => {
+      liveProjectsRef.current = []
+      setLiveProjects((prev) => (prev.length === 0 ? prev : []))
+    }
     if (!live || authStatus === 'signed_out') {
-      setLiveProjects([])
+      clearLiveProjects()
       loadedEpochRef.current = null
       lastRefetchedProjectRef.current = null
       return
@@ -132,7 +141,7 @@ export function AppHeader({
     const missingProject =
       alreadyLoaded &&
       Boolean(projectId) &&
-      !liveProjects.some((p) => p.id === projectId) &&
+      !liveProjectsRef.current.some((p) => p.id === projectId) &&
       lastRefetchedProjectRef.current !== refetchKey
     if (alreadyLoaded && !missingProject) {
       return
@@ -150,7 +159,7 @@ export function AppHeader({
         if (controller.signal.aborted) return
         if (officeRes.status === 401 || officeRes.status === 403) {
           loadedEpochRef.current = null
-          setLiveProjects([])
+          clearLiveProjects()
           onAuthStatusChange?.('signed_out')
           return
         }
@@ -175,7 +184,7 @@ export function AppHeader({
         if (controller.signal.aborted) return
         if (res.status === 401 || res.status === 403) {
           loadedEpochRef.current = null
-          setLiveProjects([])
+          clearLiveProjects()
           onAuthStatusChange?.('signed_out')
           onAuthProbeDone?.()
           return
@@ -195,6 +204,7 @@ export function AppHeader({
         if (projectId && !parsed.some((p) => p.id === projectId)) {
           lastRefetchedProjectRef.current = `${sessionEpoch}:${projectId}`
         }
+        liveProjectsRef.current = parsed
         setLiveProjects(parsed)
         onAuthStatusChange?.('signed_in')
         onAuthProbeDone?.()
@@ -212,7 +222,6 @@ export function AppHeader({
     authStatus,
     sessionEpoch,
     projectId,
-    liveProjects,
     onAuthStatusChange,
     onAuthProbeDone,
   ])
@@ -233,10 +242,13 @@ export function AppHeader({
     return Array.from(map.values())
   }, [suppliedProjects, liveProjects])
 
+  const hasProjects = mergedProjects.length > 0
   const activeProject = mergedProjects.find((p) => p.id === projectId)
-  const projectLabel = projectId
-    ? formatProjectName(activeProject?.name, 'Selected project')
-    : 'All projects'
+  const projectLabel = !hasProjects
+    ? 'No projects'
+    : projectId
+      ? formatProjectName(activeProject?.name, 'Selected project')
+      : 'All projects'
 
   const menuOptions = useMemo(
     () => [
@@ -328,6 +340,7 @@ export function AppHeader({
 
   const openMenuAt = useCallback(
     (index?: number) => {
+      if (!hasProjects) return
       const selectedIdx = menuOptions.findIndex((o) => o.id === projectId)
       const fallbackIdx = selectedIdx >= 0 ? selectedIdx : 0
       const targetIdx =
@@ -337,7 +350,7 @@ export function AppHeader({
       setHighlightedIndex(targetIdx)
       setMenuOpen(true)
     },
-    [menuOptions, projectId],
+    [hasProjects, menuOptions, projectId],
   )
 
   const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -397,95 +410,100 @@ export function AppHeader({
         <span>Watchhouse</span>
       </button>
 
-      {mergedProjects.length > 0 && (
-        <div className="wh-project-switcher" ref={switcherRef}>
-          <button
-            ref={triggerRef}
-            type="button"
-            className={
-              menuOpen ? 'wh-project-trigger open' : 'wh-project-trigger'
-            }
-            aria-label={`Active project: ${projectLabel}${otherProjectPendingCount > 0 ? `. ${otherProjectPendingCount} Needs You items waiting in other projects` : ''}`}
-            aria-haspopup="listbox"
-            aria-expanded={menuOpen}
-            aria-controls={menuOpen ? listboxId : undefined}
-            title={badgeTitle}
-            onClick={() => {
-              if (menuOpen) closeMenu(false)
-              else openMenuAt()
-            }}
-            onKeyDown={handleTriggerKeyDown}
-          >
-            <FolderKanban
-              className="wh-project-trigger-icon"
+      <div className="wh-project-switcher" ref={switcherRef}>
+        <button
+          ref={triggerRef}
+          type="button"
+          className={
+            'wh-project-trigger' +
+            (!hasProjects ? ' empty' : menuOpen ? ' open' : '')
+          }
+          disabled={!hasProjects}
+          aria-label={
+            !hasProjects
+              ? 'No projects available'
+              : `Active project: ${projectLabel}${otherProjectPendingCount > 0 ? `. ${otherProjectPendingCount} Needs You items waiting in other projects` : ''}`
+          }
+          aria-haspopup="listbox"
+          aria-expanded={hasProjects && menuOpen}
+          aria-controls={hasProjects && menuOpen ? listboxId : undefined}
+          title={hasProjects ? badgeTitle : 'No projects'}
+          onClick={() => {
+            if (!hasProjects) return
+            if (menuOpen) closeMenu(false)
+            else openMenuAt()
+          }}
+          onKeyDown={handleTriggerKeyDown}
+        >
+          <FolderKanban
+            className="wh-project-trigger-icon"
+            aria-hidden="true"
+          />
+          <span className="wh-project-trigger-label">{projectLabel}</span>
+          {hasProjects && otherProjectPendingCount > 0 && (
+            <span
+              className="wh-project-attention-dot"
               aria-hidden="true"
             />
-            <span className="wh-project-trigger-label">{projectLabel}</span>
-            {otherProjectPendingCount > 0 && (
-              <span
-                className="wh-project-attention-dot"
-                aria-hidden="true"
-              />
-            )}
-            <ChevronDown
-              className="wh-project-trigger-chevron"
-              aria-hidden="true"
-            />
-          </button>
-
-          {menuOpen && (
-            <div
-              id={listboxId}
-              className="wh-project-menu"
-              role="listbox"
-              aria-label="Switch project"
-              onKeyDown={handleMenuKeyDown}
-            >
-              {menuOptions.map((option, index) => {
-                const isSelected = option.id === projectId
-                const isAll = option.id === ''
-                const count = isAll
-                  ? totalPendingAcrossProjects
-                  : (inboxCountsByProject?.[option.id] ?? 0)
-                return (
-                  <button
-                    key={option.id || '__all__'}
-                    ref={(el) => {
-                      optionRefs.current[index] = el
-                    }}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    tabIndex={highlightedIndex === index ? 0 : -1}
-                    className={
-                      'wh-project-item' +
-                      (isSelected ? ' selected' : '') +
-                      (isAll ? ' all' : '')
-                    }
-                    onMouseEnter={() => setHighlightedIndex(index)}
-                    onClick={() => selectOption(option.id)}
-                  >
-                    <span className="wh-project-item-check" aria-hidden="true">
-                      {isSelected && <Check />}
-                    </span>
-                    <span className="wh-project-item-name" title={option.name}>
-                      {option.name}
-                    </span>
-                    {count > 0 && (
-                      <span
-                        className="wh-project-badge"
-                        aria-label={`${count} waiting`}
-                      >
-                        {count}
-                      </span>
-                    )}
-                  </button>
-                )
-              })}
-            </div>
           )}
-        </div>
-      )}
+          <ChevronDown
+            className="wh-project-trigger-chevron"
+            aria-hidden="true"
+          />
+        </button>
+
+        {hasProjects && menuOpen && (
+          <div
+            id={listboxId}
+            className="wh-project-menu"
+            role="listbox"
+            aria-label="Switch project"
+            onKeyDown={handleMenuKeyDown}
+          >
+            {menuOptions.map((option, index) => {
+              const isSelected = option.id === projectId
+              const isAll = option.id === ''
+              const count = isAll
+                ? totalPendingAcrossProjects
+                : (inboxCountsByProject?.[option.id] ?? 0)
+              return (
+                <button
+                  key={option.id || '__all__'}
+                  ref={(el) => {
+                    optionRefs.current[index] = el
+                  }}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  tabIndex={highlightedIndex === index ? 0 : -1}
+                  className={
+                    'wh-project-item' +
+                    (isSelected ? ' selected' : '') +
+                    (isAll ? ' all' : '')
+                  }
+                  onMouseEnter={() => setHighlightedIndex(index)}
+                  onClick={() => selectOption(option.id)}
+                >
+                  <span className="wh-project-item-check" aria-hidden="true">
+                    {isSelected && <Check />}
+                  </span>
+                  <span className="wh-project-item-name" title={option.name}>
+                    {option.name}
+                  </span>
+                  {count > 0 && (
+                    <span
+                      className="wh-project-badge"
+                      aria-label={`${count} waiting`}
+                    >
+                      {count}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
 
       <nav className="wh-app-nav" aria-label="Primary navigation">
         {APP_TABS.map((tab) => {

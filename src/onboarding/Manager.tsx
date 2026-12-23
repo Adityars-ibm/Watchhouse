@@ -176,6 +176,7 @@ export function Manager({
   const [busy, wait] = useState(false),
     [error, fail] = useState(''),
     [notice, setNotice] = useState(''),
+    [feedbackTarget, setFeedbackTarget] = useState<'publish' | 'start' | 'lifecycle'>('lifecycle'),
     [title, rename] = useState(home.goal)
   const [scope, choose] = useState({ binding: '', task: '' })
   const [agentNames, setAgentNames] = useState<Record<string, string>>({})
@@ -191,6 +192,13 @@ export function Manager({
     const req = ++generation.current
     if (action === 'retry' && retry) setRetryingStep(retry)
     if (!quiet) {
+      setFeedbackTarget(
+        action === 'publish'
+          ? 'publish'
+          : action === 'start'
+            ? 'start'
+            : 'lifecycle',
+      )
       wait(true)
       fail('')
       setNotice('')
@@ -340,6 +348,62 @@ export function Manager({
   const specPrUrl = safeExternalUrl(g?.links?.specPrUrl)
   const implPrUrl = safeExternalUrl(g?.links?.implPrUrl)
   const hasLinks = Boolean(issueUrl || specPrUrl || implPrUrl)
+  const isIssuePublished = Boolean(issueUrl || g?.links?.issueNumber)
+  const isSpecPrOpen = Boolean(specPrUrl || g?.links?.specPrNumber)
+  const isImplPrOpen = Boolean(implPrUrl || g?.links?.implPrNumber)
+  const getPublishButtonState = (stage: string): { label: string; disabled: boolean } => {
+    if (stage === 'issue' && isIssuePublished) {
+      return {
+        label: g?.links?.issueNumber ? `Issue #${g.links.issueNumber} ✓` : 'Issue published ✓',
+        disabled: true,
+      }
+    }
+    if (stage === 'spec' && isSpecPrOpen) {
+      return {
+        label: g?.links?.specPrNumber ? `Spec PR #${g.links.specPrNumber} ✓` : 'Spec PR open ✓',
+        disabled: true,
+      }
+    }
+    if (stage === 'implementation' && isImplPrOpen) {
+      return {
+        label: g?.links?.implPrNumber ? `Impl PR #${g.links.implPrNumber} ✓` : 'Impl PR open ✓',
+        disabled: true,
+      }
+    }
+    return {
+      label: publishLabels[stage] ?? stage,
+      disabled: false,
+    }
+  }
+  const showPublishRow = Boolean(g?.room && active)
+  const showStartRow = Boolean(
+    !active && (view.policy.mode === 'Manual' || view.policy.mode === 'Goal-driven'),
+  )
+  const activeFeedbackSlot: 'publish' | 'start' | 'lifecycle' =
+    feedbackTarget === 'publish' && showPublishRow
+      ? 'publish'
+      : feedbackTarget === 'start' && showStartRow
+        ? 'start'
+        : 'lifecycle'
+  const renderInlineFeedback = (slot: 'publish' | 'start' | 'lifecycle') => {
+    if (configOpen || activeFeedbackSlot !== slot || (!error && !notice)) return null
+    return (
+      <div className="wh-inline-feedback">
+        {error && (
+          <div role="alert" className={isPublishError ? 'notice wh-inline-alert' : 'wh-inline-alert is-error'}>
+            <p>{error}</p>
+            {isPublishError && <p>{publishGuidance}</p>}
+          </div>
+        )}
+        {notice && (
+          <p role="status" className="notice wh-inline-notice" aria-live="polite">
+            {notice}
+          </p>
+        )}
+      </div>
+    )
+  }
+  const returnedStepsCount = g ? g.steps.filter((s) => Boolean(s.output)).length : 0
   const historyItems = dedupeConsecutive(view.events)
   function change(x: Partial<Policy>) {
     if (!draft && view) base.current = view.revision
@@ -403,117 +467,123 @@ export function Manager({
   )
   return (
     <div className="wh-manager-shell">
-      <PipelineFlowchart
-        home={home}
-        view={view}
-        agentNames={agentNames}
-        room={room}
-        inbox={inbox}
-      />
-      <section className="goal-manager" aria-label="Manager controls">
-        <div
-          className="row spread"
-          style={{ gap: 10, flexWrap: 'wrap', marginBottom: 10 }}
-        >
-          <span className="intake-kicker" style={{ color: 'var(--gold)' }}>
-            {(runningStep || isRetrying) && <InlineSpinner />}
-            Manager · {view.provider === 'bob' ? 'Bob Shell' : 'Remote server (DAM)'} ·{' '}
-            {view.policy.mode} · {statusLabel}
-            {elapsedLabel && ` · ${elapsedLabel}`}
-          </span>
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={() => {
-              base.current = view.revision
-              setCustomTzMode(false)
-              edit(view.policy)
-              show(undefined)
-              fail('')
-              setNotice('')
-              setConfigOpen(true)
-            }}
-          >
-            <SlidersHorizontal size={14} aria-hidden="true" /> Configure manager
-          </button>
+      <section className="goal-manager wh-control-center" aria-label="Manager controls">
+        <div className="wh-control-head">
+          <div className="wh-control-pills">
+            <span className="intake-kicker" style={{ color: 'var(--gold)' }}>
+              {(runningStep || isRetrying) && <InlineSpinner />}
+              Manager · {statusLabel}
+              {elapsedLabel && ` · ${elapsedLabel}`}
+            </span>
+            <span className="wh-status-chip">
+              {view.provider === 'bob' ? 'Bob Shell' : 'Remote server (DAM)'}
+            </span>
+            <span className="wh-status-chip">{view.policy.mode}</span>
+            <span className="wh-status-chip is-muted">
+              {formatUsd(view.spend)} ·{' '}
+              {view.spend > 0 && view.tokens === 0
+                ? 'Tokens not reported'
+                : `${view.tokens.toLocaleString('en-US')} tokens`}
+            </span>
+          </div>
+          <div className="wh-control-head-actions">
+            {g?.pending && g.status === 'active' && inbox && (
+              <button type="button" className="btn primary" onClick={inbox}>
+                Open Needs You
+              </button>
+            )}
+            {g?.room && (
+              <button type="button" className="btn" onClick={() => room(g.room!)}>
+                View planning room
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => {
+                base.current = view.revision
+                setCustomTzMode(false)
+                edit(view.policy)
+                show(undefined)
+                fail('')
+                setNotice('')
+                setConfigOpen(true)
+              }}
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" /> Configure manager
+            </button>
+          </div>
         </div>
-        <fieldset disabled={busy}>
-          <p>
-            {`Project usage · ${formatUsd(view.spend)} · `}
-            {view.spend > 0 && view.tokens === 0
-              ? 'Not reported by runtime'
-              : `${view.tokens.toLocaleString('en-US')} tokens`}
-          </p>
+        <PipelineFlowchart
+          home={home}
+          view={view}
+          agentNames={agentNames}
+          room={room}
+          inbox={inbox}
+        />
+        <fieldset disabled={busy} className="wh-control-fieldset">
           {active && g.provider !== view.provider && (
-            <p role="status">
+            <p role="status" className="notice">
               Switch back to {g.provider === 'bob' ? 'Bob Shell' : 'DAM'} to continue this goal.
             </p>
           )}
           {!active && view.scheduleProvider && view.scheduleProvider !== view.provider && (
-            <p role="status">
+            <p role="status" className="notice">
               Schedule on hold. Switch back to {view.scheduleProvider === 'bob' ? 'Bob Shell' : 'DAM'}{' '}
               or reapply the policy for this runtime.
             </p>
           )}
-          {error && !configOpen && (
-            <div role="alert" className={isPublishError ? 'notice' : undefined}>
-              <p>{error}</p>
-              {isPublishError && <p>{publishGuidance}</p>}
-            </div>
-          )}
-          {notice && (
-            <p role="status" className="notice" aria-live="polite">
-              {notice}
-            </p>
-          )}
           {g && (
-            <>
-              <strong>{g.title}</strong>
-              <p>Delivery reference · goal-{g.id}</p>
-              {hasLinks && (
-                <div
-                  className="intake-actions"
-                  aria-label="GitHub links"
-                  style={{ justifyContent: 'flex-start' }}
-                >
-                  {issueUrl && (
-                    <a
-                      className="btn"
-                      href={issueUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      Issue{g.links?.issueNumber ? ` #${g.links.issueNumber}` : ''}
-                      <ExternalLink size={13} aria-hidden="true" />
-                    </a>
-                  )}
-                  {specPrUrl && (
-                    <a
-                      className="btn"
-                      href={specPrUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      Spec PR{g.links?.specPrNumber ? ` #${g.links.specPrNumber}` : ''}
-                      <ExternalLink size={13} aria-hidden="true" />
-                    </a>
-                  )}
-                  {implPrUrl && (
-                    <a
-                      className="btn"
-                      href={implPrUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      Impl PR{g.links?.implPrNumber ? ` #${g.links.implPrNumber}` : ''}
-                      <ExternalLink size={13} aria-hidden="true" />
-                    </a>
-                  )}
+            <div className="wh-control-deck">
+              <div className="wh-goal-header">
+                <div className="wh-goal-meta">
+                  <strong>{g.title}</strong>
+                  <span className="muted">Delivery reference · goal-{g.id}</span>
                 </div>
-              )}
+                {hasLinks && (
+                  <div
+                    className="intake-actions wh-goal-links"
+                    aria-label="GitHub links"
+                  >
+                    {issueUrl && (
+                      <a
+                        className="btn"
+                        href={issueUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        Issue{g.links?.issueNumber ? ` #${g.links.issueNumber}` : ''}
+                        <ExternalLink size={13} aria-hidden="true" />
+                      </a>
+                    )}
+                    {specPrUrl && (
+                      <a
+                        className="btn"
+                        href={specPrUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        Spec PR{g.links?.specPrNumber ? ` #${g.links.specPrNumber}` : ''}
+                        <ExternalLink size={13} aria-hidden="true" />
+                      </a>
+                    )}
+                    {implPrUrl && (
+                      <a
+                        className="btn"
+                        href={implPrUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        Impl PR{g.links?.implPrNumber ? ` #${g.links.implPrNumber}` : ''}
+                        <ExternalLink size={13} aria-hidden="true" />
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
               {(isRetrying || runningStep) && (
-                <p aria-live="polite">
+                <p aria-live="polite" className="wh-running-banner">
                   <InlineSpinner />
                   <span className="rg-tag">
                     {isRetrying ? 'Retrying' : (runningStep?.action ?? 'Running')}
@@ -537,144 +607,79 @@ export function Manager({
                 </p>
               )}
               {g.rationale && <p>{g.rationale}</p>}
-              {g.steps.map((t) => {
-                const isStepActive =
-                  t.id === retryingStep || (g.status === 'active' && Boolean(t.run) && !t.output)
-                const stepStatus = t.output
-                  ? 'Returned'
-                  : t.id === retryingStep
-                    ? 'Retrying'
-                    : t.run
-                      ? g.status === 'active'
-                        ? 'Running'
-                        : 'Submitted'
-                      : 'Waiting'
-                const prettyJson = t.output ? tryFormatJson(t.output) : null
-                return (
-                  <details key={t.id}>
-                    <summary>
-                      {isStepActive && <InlineSpinner />}
-                      {t.id} · {formatAgent(t.binding)} ·{' '}
-                      <span className="rg-tag">{stepStatus}</span>
-                      {isStepActive && elapsedLabel && ` · ${elapsedLabel}`}
-                    </summary>
-                    <p>{t.instruction}</p>
-                    <p className="muted">Agent · {formatAgent(t.binding)}</p>
-                    <p>Check · {t.check}</p>
-                    {t.run && <p className="muted">Run · {t.run}</p>}
-                    {t.run &&
-                      !t.output &&
-                      g.status === 'paused' &&
-                      retryingStep !== t.id &&
-                      (t.attempt ?? 0) < 2 && (
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() =>
-                            requestConfirm({
-                              title: 'Retry step',
-                              message: 'Retry this finished run with a new reservation?',
-                              details: [
-                                { label: 'Step', value: t.id },
-                                { label: 'Agent', value: formatAgent(t.binding) },
-                              ],
-                              confirmLabel: 'Retry step',
-                              onConfirm: () => void send('retry', false, undefined, t.id),
-                            })
-                          }
-                        >
-                          Retry step
-                        </button>
-                      )}
-                    {t.output &&
-                      (prettyJson !== null ? (
-                        <TechDetails label="Raw output (JSON)">
-                          <pre>{prettyJson}</pre>
-                        </TechDetails>
-                      ) : t.action === 'research' || t.action === 'spec' ? (
-                        <MarkdownBlock content={t.output} />
-                      ) : (
-                        <pre>{t.output}</pre>
-                      ))}
-                  </details>
-                )
-              })}
-              {g.room && active && (
-                <>
+              {showPublishRow && (
+                <div className="wh-publish-panel">
+                  <div className="wh-publish-head">
+                    <span className="wh-section-label">GitHub publish &amp; verify</span>
+                    <HelpTip
+                      label="Publish and verify actions help"
+                      content="Publish actions open draft GitHub issues or PRs (requires the publish grant). Verify actions confirm human merges or archive closure on GitHub. Amend updates a spec after demo feedback."
+                    />
+                  </div>
                   {publishDisabledInView && (
                     <p className="notice">{publishGuidance}</p>
                   )}
-                  <div
-                    className="intake-actions"
-                    style={{ justifyContent: 'flex-start', gap: 10 }}
-                  >
+                  <div className="wh-publish-row">
                     {['issue', 'spec', 'implementation', 'verify', 'archive'].map((stage) => {
-                      const actionLabel = publishLabels[stage] ?? stage
+                      const publishState = getPublishButtonState(stage)
                       const targetRepo =
                         home.review?.report.repository.name ?? 'No repository connected'
                       const titlePreview = truncatePreview(g.title)
                       return (
                         <button
                           type="button"
-                          className="btn"
+                          className={publishState.disabled ? 'btn wh-publish-done' : 'btn'}
                           key={stage}
+                          disabled={busy || publishState.disabled}
+                          title={
+                            publishState.disabled ? 'Already created on GitHub' : undefined
+                          }
                           onClick={() =>
                             requestConfirm({
-                              title: actionLabel,
+                              title: publishState.label,
                               message: 'Proceed with this GitHub action?',
                               details: [
                                 { label: 'Repository', value: targetRepo },
                                 { label: 'Stage', value: stage },
                                 { label: 'Title', value: titlePreview },
                               ],
-                              confirmLabel: actionLabel,
+                              confirmLabel: publishState.label,
                               onConfirm: () => void send('publish', false, stage),
                             })
                           }
                         >
-                          {actionLabel}
+                          {publishState.label}
                         </button>
                       )
                     })}
-                    <HelpTip
-                      label="Publish and verify actions help"
-                      content="Publish actions open draft GitHub issues or PRs (requires the publish grant). Verify actions confirm human merges or archive closure on GitHub. Amend updates a spec after demo feedback."
-                    />
+                    {renderInlineFeedback('publish')}
                   </div>
-                </>
+                </div>
               )}
-              {g.room && (
-                <button type="button" className="btn" onClick={() => room(g.room!)}>
-                  View planning room
-                </button>
-              )}
-            </>
+            </div>
           )}
-          {!active && (view.policy.mode === 'Manual' || view.policy.mode === 'Goal-driven') && (
-            <label>
-              Goal
-              <textarea maxLength={500} value={title} onChange={(e) => rename(e.target.value)} />
-              <small className="field-hint">
-                Short objective (max 500 chars) the Manager plans and delegates for this project.
-              </small>
-              <div style={{ marginTop: 4 }}>{button('Start goal', 'start')}</div>
-            </label>
+          {showStartRow && (
+            <div className="wh-start-panel">
+              <label>
+                Goal
+                <textarea maxLength={500} value={title} onChange={(e) => rename(e.target.value)} />
+                <small className="field-hint">
+                  Short objective (max 500 chars) the Manager plans and delegates for this project.
+                </small>
+              </label>
+              <div className="wh-action-row">
+                {button('Start goal', 'start')}
+                {renderInlineFeedback('start')}
+              </div>
+            </div>
           )}
-          <div
-            className="intake-actions"
-            style={{ justifyContent: 'flex-start', gap: 10 }}
-          >
+          <div className="wh-action-row wh-lifecycle-row">
             {active && g.status !== 'cancelling' && (
               <>
                 {g.pending && g.status === 'active' && (
-                  <p>
-                    Review {g.pending} in Needs You.{' '}
-                    {inbox && (
-                      <button type="button" className="btn" onClick={inbox}>
-                        Open Needs You
-                      </button>
-                    )}
-                  </p>
+                  <span className="wh-pending-note">
+                    Review {g.pending} in Needs You.
+                  </span>
                 )}
                 {g.status === 'paused' ? button('Resume', 'resume') : button('Pause', 'pause')}
                 {view.amendmentRequested &&
@@ -686,8 +691,87 @@ export function Manager({
             {view.frozen
               ? button('Unfreeze project', 'unfreeze', true)
               : button('Freeze project', 'freeze', true)}
+            {renderInlineFeedback('lifecycle')}
           </div>
-          <details>
+          {g && g.steps.length > 0 && (
+            <div className="wh-steps-panel">
+              <div className="wh-steps-head">
+                <span className="wh-section-label">
+                  Active runs &amp; steps · {returnedStepsCount} / {g.steps.length} returned
+                </span>
+                {(isRetrying || runningStep) && (
+                  <span className="rg-tag">
+                    {isRetrying ? `Retrying ${retryingStep}` : `Running ${runningStep?.id}`}
+                  </span>
+                )}
+              </div>
+              <div className="wh-steps-list">
+                {g.steps.map((t) => {
+                  const isStepActive =
+                    t.id === retryingStep || (g.status === 'active' && Boolean(t.run) && !t.output)
+                  const stepStatus = t.output
+                    ? 'Returned'
+                    : t.id === retryingStep
+                      ? 'Retrying'
+                      : t.run
+                        ? g.status === 'active'
+                          ? 'Running'
+                          : 'Submitted'
+                        : 'Waiting'
+                  const prettyJson = t.output ? tryFormatJson(t.output) : null
+                  return (
+                    <details key={t.id} className={isStepActive ? 'is-active' : undefined}>
+                      <summary>
+                        {isStepActive && <InlineSpinner />}
+                        {t.id} · {formatAgent(t.binding)} ·{' '}
+                        <span className="rg-tag">{stepStatus}</span>
+                        {isStepActive && elapsedLabel && ` · ${elapsedLabel}`}
+                      </summary>
+                      <p>{t.instruction}</p>
+                      <p className="muted">Agent · {formatAgent(t.binding)}</p>
+                      <p>Check · {t.check}</p>
+                      {t.run && <p className="muted">Run · {t.run}</p>}
+                      {t.run &&
+                        !t.output &&
+                        g.status === 'paused' &&
+                        retryingStep !== t.id &&
+                        (t.attempt ?? 0) < 2 && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              requestConfirm({
+                                title: 'Retry step',
+                                message: 'Retry this finished run with a new reservation?',
+                                details: [
+                                  { label: 'Step', value: t.id },
+                                  { label: 'Agent', value: formatAgent(t.binding) },
+                                ],
+                                confirmLabel: 'Retry step',
+                                onConfirm: () => void send('retry', false, undefined, t.id),
+                              })
+                            }
+                          >
+                            Retry step
+                          </button>
+                        )}
+                      {t.output &&
+                        (prettyJson !== null ? (
+                          <TechDetails label="Raw output (JSON)">
+                            <pre>{prettyJson}</pre>
+                          </TechDetails>
+                        ) : t.action === 'research' || t.action === 'spec' ? (
+                          <MarkdownBlock content={t.output} />
+                        ) : (
+                          <pre>{t.output}</pre>
+                        ))}
+                    </details>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+          <details className="wh-history-details">
             <summary>History ({historyItems.length})</summary>
             {historyItems.map((item, i) => (
               <p key={i}>

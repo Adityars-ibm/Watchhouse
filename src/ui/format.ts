@@ -12,6 +12,50 @@ const ACRONYMS: Readonly<Record<string, string>> = {
   url: 'URL',
 }
 
+const RECALL_SECTION_RE =
+  /(?:^|\n)[ \t]*# Watchhouse Memory Recall\b[\s\S]*?(?=\n# (?!Watchhouse Memory Recall)|$)/gi
+const RECALL_PATH_RE = /\.bob\/memory\/watchhouse-recall\.md/i
+const FILES_JSON_FENCE_RE =
+  /```(?:json)?[ \t]*\r?\n?[ \t]*\{\s*"files"\s*:[\s\S]*?(?:```|$)/gi
+const FENCED_JSON_CLOSED_RE = /^```(?:json)?[ \t]*(?:\r?\n)?([\s\S]*?)\s*```$/i
+const FENCED_JSON_UNCLOSED_RE = /^```(?:json)?[ \t]*(?:\r?\n)?((?:(?!```)[\s\S])*)$/i
+
+/**
+ * Strip Bob's internal `.bob/memory/watchhouse-recall.md` recall snippets and
+ * embedded/truncated ```` ```json {"files":... ```` code fences from human-readable
+ * summary previews. Pure string transformation (no HTML injection).
+ */
+export function stripInternalPreviewNoise(input: string): string {
+  if (!input) return ''
+  let text = input
+  if (!text.toLowerCase().includes('watchhouse memory recall') && !RECALL_PATH_RE.test(text) && !text.includes('```')) {
+    return input
+  }
+  const hasRecallHeading = /# Watchhouse Memory Recall\b/i.test(text)
+  const hasRecallPath = RECALL_PATH_RE.test(text)
+  const hasFilesFence = /```(?:json)?[ \t]*\r?\n?[ \t]*\{\s*"files"\s*:/i.test(text)
+  if (!hasRecallHeading && !hasRecallPath && !hasFilesFence) {
+    return input
+  }
+
+  if (hasFilesFence) {
+    text = text.replace(FILES_JSON_FENCE_RE, '')
+  }
+  if (hasRecallHeading) {
+    text = text.replace(RECALL_SECTION_RE, '')
+    // Handle flattened single-line recall snippets embedded after inline text.
+    text = text.replace(/[ \t]*# Watchhouse Memory Recall\b[\s\S]*$/i, '')
+  }
+  if (RECALL_PATH_RE.test(text)) {
+    const keptLines = text
+      .split(/\r?\n/)
+      .filter((line) => !RECALL_PATH_RE.test(line))
+    text = keptLines.join('\n')
+  }
+
+  return text.replace(/\n{3,}/g, '\n\n').trim()
+}
+
 /**
  * Truncate text cleanly at a word boundary without mid-word cuts.
  */
@@ -19,7 +63,8 @@ export function truncateWordBoundary(
   value: string,
   maxLength: number,
 ): { text: string; truncated: boolean } {
-  const normalized = value.replace(/\s+/g, ' ').trim()
+  const sanitized = stripInternalPreviewNoise(value)
+  const normalized = sanitized.replace(/\s+/g, ' ').trim()
   if (!normalized || maxLength <= 0 || normalized.length <= maxLength) {
     return { text: normalized, truncated: false }
   }
@@ -216,13 +261,22 @@ export function summarizeStructuredJson(
   if (!trimmed) return { isJson: false, summary: '', pretty: null }
 
   let candidate = trimmed
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed)
+  const fenced =
+    FENCED_JSON_CLOSED_RE.exec(trimmed) ?? FENCED_JSON_UNCLOSED_RE.exec(trimmed)
   if (fenced) {
     candidate = fenced[1].trim()
   }
 
   const looksLikeJson = candidate.startsWith('{') || candidate.startsWith('[')
   if (!looksLikeJson) {
+    const cleaned = stripInternalPreviewNoise(trimmed)
+    if (cleaned !== trimmed) {
+      return {
+        isJson: true,
+        summary: cleaned ? truncateWordBoundary(cleaned, maxLength).text : '',
+        pretty: null,
+      }
+    }
     return { isJson: false, summary: raw, pretty: null }
   }
 
@@ -419,7 +473,9 @@ function normalizeMarkdownBody(text: string, codeSentinel: string): string {
  */
 export function normalizeNoteMarkdown(input: string): string {
   if (!input) return ''
-  const { text, sentinel, restore } = protectCode(input)
+  const cleaned = stripInternalPreviewNoise(input)
+  if (!cleaned) return ''
+  const { text, sentinel, restore } = protectCode(cleaned)
   return restore(normalizeMarkdownBody(text, sentinel))
 }
 
@@ -430,7 +486,9 @@ export function normalizeNoteMarkdown(input: string): string {
  */
 export function sanitizeNoteHtmlToMarkdown(input: string): string {
   if (!input) return ''
-  const { text: protectedText, sentinel, restore } = protectCode(input)
+  const cleaned = stripInternalPreviewNoise(input)
+  if (!cleaned) return ''
+  const { text: protectedText, sentinel, restore } = protectCode(cleaned)
   let text = protectedText
 
   if (text.includes('<')) {

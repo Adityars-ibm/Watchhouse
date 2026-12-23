@@ -211,6 +211,7 @@ export function Team({
   const [promoteEvidence, setPromoteEvidence] = useState('')
   const [promoteMissed, setPromoteMissed] = useState('0')
   const [promoteFalsePos, setPromoteFalsePos] = useState('0')
+  const [advancedOpen, setAdvancedOpen] = useState(false)
 
   const isBob = runtime?.provider === 'bob'
 
@@ -591,6 +592,7 @@ export function Team({
       }
       const enteredProof = form.proof.trim()
       if (!enteredProof) {
+        setAdvancedOpen(true)
         setError(
           'Open Advanced and enter an isolation proof reference (no secrets) for remote agents.',
         )
@@ -985,7 +987,7 @@ export function Team({
             <div className="team-section-head">
               <h3>
                 <UserPlus aria-hidden="true" />
-                Add existing agent to this project
+                Add existing agent to this project · {reusableProfiles.length}
                 <HelpTip
                   label="Shared profiles across projects"
                   content="Reuse a shared profile across multiple projects in parallel. Watchhouse automatically bumps its parallel slot count when needed while keeping each project's workspace boundary isolated."
@@ -1166,7 +1168,7 @@ export function Team({
               <div className="team-field-grid">
                 <label>
                   <span>
-                    Agent name{' '}
+                    Agent name *{' '}
                     <HelpTip
                       label="Agent name"
                       content="Shown across rooms, inbox requests, and Registry. Reusing this profile on other projects keeps the same name."
@@ -1188,7 +1190,7 @@ export function Team({
 
                 <label>
                   <span>
-                    Role{' '}
+                    Role *{' '}
                     <HelpTip
                       label="Agent role"
                       content="Sets this agent's responsibility in planning rooms and reviews. QA and Security always start in Shadow review mode."
@@ -1213,64 +1215,6 @@ export function Team({
                     Default assignment responsibility for this profile.
                   </small>
                 </label>
-
-                <label>
-                  <span>
-                    Personality preset{' '}
-                    <HelpTip
-                      label="Personality preset"
-                      content="Controls risk posture and working style. Fast is restricted to reversible work on low/medium-risk projects."
-                    />
-                  </span>
-                  <select
-                    value={form.preset}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        preset: e.target.value as PersonaPreset,
-                      }))
-                    }
-                  >
-                    {PRESET_OPTIONS.map((p) => (
-                      <option key={p.value} value={p.value}>
-                        {p.label} — {p.hint}
-                      </option>
-                    ))}
-                  </select>
-                  <small className="field-hint">
-                    {form.preset === 'fast'
-                      ? 'Fast marks this binding reversible-only and is blocked on high-risk projects.'
-                      : 'Shapes how cautiously this agent proposes and reviews changes.'}
-                  </small>
-                </label>
-
-                <label>
-                  <span>
-                    Parallel project slots{' '}
-                    <HelpTip
-                      label="Parallel project slots"
-                      content="Maximum number of active project bindings/runs this shared profile can hold simultaneously across all projects."
-                    />
-                  </span>
-                  <select
-                    value={form.maxConcurrentRuns}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        maxConcurrentRuns: Number(e.target.value),
-                      }))
-                    }
-                  >
-                    {PARALLEL_SLOT_OPTIONS.map((n) => (
-                      <option key={n} value={n}>
-                        {n} {n === 1 ? 'project slot' : 'parallel project slots'}
-                      </option>
-                    ))}
-                  </select>
-                  <small className="field-hint">
-                    Pick 2+ if you plan to share this agent across projects.
-                  </small>
-                </label>
               </div>
 
               {isBob ? (
@@ -1286,7 +1230,7 @@ export function Team({
               ) : (
                 <label>
                   <span>
-                    Remote runtime agent{' '}
+                    Remote runtime agent *{' '}
                     <HelpTip
                       label="Remote runtime agent"
                       content="Select an unassigned discovered agent from your remote server (DAM). Each active binding requires its own agent."
@@ -1320,11 +1264,76 @@ export function Team({
                 </label>
               )}
 
-              <details className="team-advanced">
+              <details
+                className="team-advanced"
+                open={advancedOpen}
+                onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+              >
                 <summary>
-                  Advanced options (flavour, isolation &amp; personality)
+                  Advanced options (preset, slots, flavour, isolation &amp; personality)
                 </summary>
                 <div className="team-advanced-body">
+                  <div className="team-field-grid">
+                    <label>
+                      <span>
+                        Personality preset{' '}
+                        <HelpTip
+                          label="Personality preset"
+                          content="Controls risk posture and working style. Fast is restricted to reversible work on low/medium-risk projects."
+                        />
+                      </span>
+                      <select
+                        value={form.preset}
+                        onChange={(e) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            preset: e.target.value as PersonaPreset,
+                          }))
+                        }
+                      >
+                        {PRESET_OPTIONS.map((p) => (
+                          <option key={p.value} value={p.value}>
+                            {p.label} — {p.hint}
+                          </option>
+                        ))}
+                      </select>
+                      <small className="field-hint">
+                        {form.preset === 'fast'
+                          ? 'Fast marks this binding reversible-only and is blocked on high-risk projects.'
+                          : 'Shapes how cautiously this agent proposes and reviews changes.'}
+                      </small>
+                    </label>
+
+                    <label>
+                      <span>
+                        Parallel project slots{' '}
+                        <HelpTip
+                          label="Parallel project slots"
+                          content="Maximum number of active project bindings/runs this shared profile can hold simultaneously across all projects."
+                        />
+                      </span>
+                      <select
+                        value={form.maxConcurrentRuns}
+                        onChange={(e) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            maxConcurrentRuns: Number(e.target.value),
+                          }))
+                        }
+                      >
+                        {PARALLEL_SLOT_OPTIONS.map((n) => (
+                          <option key={n} value={n}>
+                            {n}{' '}
+                            {n === 1 ? 'project slot' : 'parallel project slots'}
+                          </option>
+                        ))}
+                      </select>
+                      <small className="field-hint">
+                        Pick 2+ if you plan to share this agent across projects.
+                      </small>
+                    </label>
+                  </div>
+
                   <div className="team-field-grid">
                     <label>
                       <span>

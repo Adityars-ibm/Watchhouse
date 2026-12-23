@@ -458,6 +458,10 @@
 .team-reuse-list {
   display: grid;
   gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 4px;
+  align-content: start;
 }
 .team-member-card,
 .team-reuse-card {
@@ -700,4 +704,60 @@
   .team-templates {
     grid-template-columns: 1fr;
   }
+  .intake-optional-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Single-modal project wizard optional sections */
+.intake-optional-list {
+  display: grid;
+  gap: 8px;
+}
+.intake-optional {
+  border-radius: 10px;
+  border: 1px solid #2c313e;
+  background: #12151c;
+  padding: 10px 12px;
+}
+.intake-optional > summary {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--gold);
+  cursor: pointer;
+}
+.intake-optional-value {
+  color: #b2b9c7;
+  font-weight: 400;
+}
+.intake-optional-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+.intake-optional-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+.intake fieldset label.intake-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.intake fieldset label.intake-check input[type='checkbox'] {
+  width: auto;
+  display: inline-block;
+  flex: none;
+  margin: 0;
+}
+.intake-optional-body .field-hint {
+  display: block;
+  color: #97a0b2;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  margin: 0;
 }

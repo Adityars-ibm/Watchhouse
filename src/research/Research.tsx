@@ -72,6 +72,25 @@ function isManualOwnerPitch(pitch: ResearchPitch): boolean {
   )
 }
 
+const SUMMARY_PREFIX_RE = /^summary\s*:\s*/i
+
+function splitPitchSummaryAndAssumptions(pitch: ResearchPitch): {
+  summary: string[]
+  assumptions: string[]
+} {
+  const summary: string[] = []
+  const assumptions: string[] = []
+  for (const item of pitch.assumptions) {
+    if (SUMMARY_PREFIX_RE.test(item)) {
+      const text = item.replace(SUMMARY_PREFIX_RE, '').trim()
+      if (text) summary.push(text)
+    } else {
+      assumptions.push(item)
+    }
+  }
+  return { summary, assumptions }
+}
+
 function MeterBar({
   label,
   valueText,
@@ -405,6 +424,7 @@ function PitchCard({
   const isOverflow = pitch.status === 'backlog_overflow'
   const isReconsideration =
     pitch.status === 'reconsideration' || pitch.linkedDecisionId !== null
+  const { summary, assumptions } = splitPitchSummaryAndAssumptions(pitch)
 
   return (
     <article
@@ -567,14 +587,40 @@ function PitchCard({
         </div>
       </dl>
 
+      {summary.length > 0 && (
+        <div className="research-list-box research-summary">
+          <h4>Summary</h4>
+          {summary.map((text, idx) => (
+            <p
+              key={idx}
+              style={{
+                margin: idx === 0 ? 0 : '6px 0 0',
+                color: '#d6dbe6',
+                fontSize: 12.5,
+                lineHeight: 1.5,
+                whiteSpace: 'pre-wrap',
+              }}
+            >
+              {text}
+            </p>
+          ))}
+        </div>
+      )}
+
       <div className="research-columns">
         <div className="research-list-box">
           <h4>Assumptions</h4>
-          <ul>
-            {pitch.assumptions.map((item, idx) => (
-              <li key={idx}>{item}</li>
-            ))}
-          </ul>
+          {assumptions.length > 0 ? (
+            <ul>
+              {assumptions.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+          ) : (
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+              None listed.
+            </p>
+          )}
         </div>
         <div className="research-list-box research-counter">
           <h4>Counterevidence</h4>
