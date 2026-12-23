@@ -29,6 +29,7 @@ import {
   type Reader,
 } from './github.ts'
 import { readiness, startPlanning, type Planning } from './meeting.ts'
+import { getArchivedProjectIds } from './lifecycle.ts'
 
 type Row = {
   project_id: string
@@ -423,7 +424,9 @@ export function createOnboarding(options: {
     if (action === 'portfolio') {
       const snapshot = registry.getSnapshot()
       const runs = planning.supervisor.getSnapshot(owner)
+      const archivedIds = getArchivedProjectIds(db)
       const projects = snapshot.projects.flatMap((project) => {
+        if (archivedIds.has(project.id)) return []
         const row = lookup(owner, project.id)
         if (!row) return []
         return [
