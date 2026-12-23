@@ -625,11 +625,7 @@ export function createSqliteEvaluationRepository(
     },
 
     saveEvaluation(record, replayKey) {
-      const key = scopedKey(record.projectId, record.id)
-      if (!originalSnapshots.has(key)) {
-        originalSnapshots.set(key, structuredClone(record))
-      }
-      governanceStore.insertEvaluation({
+      const persisted = governanceStore.insertEvaluation({
         id: record.id,
         projectId: record.projectId,
         agentProfileId: record.agentProfileId,
@@ -662,12 +658,19 @@ export function createSqliteEvaluationRepository(
         ledgerEventId: record.ledgerEventId,
         idempotencyKey: replayKey,
       })
-      const pristineSnapshot = { ...record, disputes: [], corrections: [] }
+      if (persisted.id !== record.id) {
+        return
+      }
+      const pristineSnapshot = { ...persisted, disputes: [], corrections: [] }
+      const key = scopedKey(persisted.projectId, persisted.id)
+      if (!originalSnapshots.has(key)) {
+        originalSnapshots.set(key, structuredClone(pristineSnapshot))
+      }
       db.prepare(
         `UPDATE agent_evaluations
          SET original_snapshot_json = COALESCE(original_snapshot_json, ?)
          WHERE project_id = ? AND id = ?`,
-      ).run(JSON.stringify(pristineSnapshot), record.projectId, record.id)
+      ).run(JSON.stringify(pristineSnapshot), persisted.projectId, persisted.id)
     },
 
     updateEvaluation(record) {

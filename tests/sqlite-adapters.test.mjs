@@ -5,7 +5,7 @@ import { registryFixture } from '../contracts/registry-fixtures.ts'
 import { createEvaluationsService, EvaluationRequestError } from '../server/evaluations/service.ts'
 import { generateGovernanceExport } from '../server/governance/export.ts'
 import { createLedgerService, LedgerUnavailableError } from '../server/governance/ledger-service.ts'
-import { createGovernanceService, GovernanceForbiddenError } from '../server/governance/service.ts'
+import { createGovernanceService, GovernanceNotFoundError } from '../server/governance/service.ts'
 import {
   createSqliteEvaluationRepository,
   createSqliteGovernanceControlStore,
@@ -492,7 +492,8 @@ test('SQLite viewer grants, control store failed projection, and export store su
     OWNER_ACTOR,
   )
 
-  // Route-level authorization on revokeGrant when projectId is omitted must reject BEFORE mutating.
+  // Route-level authorization on revokeGrant when projectId is omitted must reject BEFORE mutating
+  // and return 404 (no cross-project grant-ID existence leak).
   const noServiceAuthGov = createGovernanceService({
     ledgerStore: s1.governanceStore,
     grantStore: s1.viewerGrantStore,
@@ -510,7 +511,7 @@ test('SQLite viewer grants, control store failed projection, and export store su
         OWNER_ACTOR,
         () => false,
       ),
-    GovernanceForbiddenError,
+    GovernanceNotFoundError,
   )
   assert.equal(s1.governanceService.listGrants('atlas')[0].status, 'active')
   assert.equal(
@@ -544,6 +545,17 @@ test('SQLite viewer grants, control store failed projection, and export store su
   assert.equal(unverifiedCtrl?.verificationStatus, 'unverified')
   assert.equal(thrownCtrl?.status, 'denied')
   assert.equal(thrownCtrl?.verificationStatus, 'unverified')
+
+  // Non-throwing `applied`/`unverified` (severity: medium) must NOT be escalated to critical incidents.
+  const incidents = s2.governanceService.listCriticalIncidents('atlas')
+  assert.equal(
+    incidents.some((inc) => inc.summary.includes('verificationStatus=unverified') && inc.summary.includes('status=applied')),
+    false,
+  )
+  assert.equal(
+    incidents.some((inc) => inc.summary.includes('status=denied')),
+    true,
+  )
 
   const exportsAfterRestart = s2.governanceExportStore.listByProject('atlas')
   assert.equal(exportsAfterRestart.length, 1)
@@ -668,4 +680,62 @@ test('active run cancellation fails closed when ledger store throws', async (t) 
   )
   assert.equal(cancelCalled, false)
   assert.equal(runStore.getRun(created.runId)?.state, 'running')
+})
+
+test('saveEvaluation redacts AKIA, JWT, and PEM patterns in original_snapshot_json and excluded_dimensions_json', () => {
+  const harness = createTestDb()
+  const s = harness.buildServices()
+  const rubrics = s.evaluationsService.seedDefaultRubrics('atlas', OWNER_ACTOR)
+  const backendDraft = rubrics.find((r) => r.role === 'backend')
+  s.evaluationsService.publishRubric(
+    'atlas',
+    backendDraft.id,
+    { idempotencyKey: 'pub-redact-eval' },
+    OWNER_ACTOR,
+  )
+
+  const awsKey = 'AKIAIOSFODNN7EXAMPLE'
+  const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'
+  const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgw\n-----END PRIVATE KEY-----'
+
+  const res = s.evaluationsService.scoreAssignment(
+    {
+      projectId: 'atlas',
+      assignmentId: 'asg-redact-snap',
+      agentProfileId: 'agent-1',
+      agentDisplayName: 'Backend',
+      role: 'backend',
+      periodStart: '2026-12-01T00:00:00.000Z',
+      periodEnd: '2026-12-07T00:00:00.000Z',
+      outcomeVerification: 'verified',
+      calibrationNote: `Saw ${awsKey} and ${jwt}`,
+      dimensions: makeFullDimensions({
+        efficiency: {
+          status: 'not_applicable',
+          rawScore: null,
+          evidenceRefs: [],
+          exclusionReason: `Unreported metric leaked ${pem}`,
+        },
+      }),
+    },
+    OWNER_ACTOR,
+  )
+
+  const rawRow = harness.db
+    .prepare(
+      'SELECT original_snapshot_json, excluded_dimensions_json FROM agent_evaluations WHERE id = ?',
+    )
+    .get(res.evaluation.id)
+  assert.ok(rawRow?.original_snapshot_json)
+  assert.ok(rawRow?.excluded_dimensions_json)
+  for (const secret of [awsKey, jwt, 'BEGIN PRIVATE KEY']) {
+    assert.equal(rawRow.original_snapshot_json.includes(secret), false)
+    assert.equal(rawRow.excluded_dimensions_json.includes(secret), false)
+  }
+
+  const cachedOriginal = s.evaluationRepo.getOriginalEvaluation('atlas', res.evaluation.id)
+  assert.ok(cachedOriginal)
+  assert.equal(cachedOriginal.calibrationNote?.includes(awsKey), false)
+  assert.equal(cachedOriginal.calibrationNote?.includes(jwt), false)
+  assert.equal(cachedOriginal.excludedDimensions[0].reason.includes('BEGIN PRIVATE KEY'), false)
 })

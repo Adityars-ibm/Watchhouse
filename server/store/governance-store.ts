@@ -1981,6 +1981,10 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
         ? redactSensitiveValue(input.scoreWithheldReason, 'scoreWithheldReason').value
         : null
     const dimensions = redactSensitiveValue(input.dimensions, 'dimensions').value
+    const excludedDimensions = redactSensitiveValue(
+      input.excludedDimensions,
+      'excludedDimensions',
+    ).value
     const criticalIncidents = redactSensitiveValue(
       input.criticalIncidents,
       'criticalIncidents',
@@ -2030,7 +2034,7 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
         input.outcomeVerification,
         input.evidenceCoveragePercent,
         input.minRequiredCoveragePercent,
-        JSON.stringify(input.excludedDimensions),
+        JSON.stringify(excludedDimensions),
         input.rawWeightedTotal,
         input.normalizedTotalScore,
         scoreWithheldReason,
@@ -2060,7 +2064,7 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
         outcomeVerification: input.outcomeVerification,
         evidenceCoveragePercent: input.evidenceCoveragePercent,
         minRequiredCoveragePercent: input.minRequiredCoveragePercent,
-        excludedDimensions: input.excludedDimensions,
+        excludedDimensions,
         rawWeightedTotal: input.rawWeightedTotal,
         normalizedTotalScore: input.normalizedTotalScore,
         scoreWithheldReason,

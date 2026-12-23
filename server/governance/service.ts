@@ -1351,7 +1351,9 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       for (const { event } of entries) {
         const severity = event.payload?.severity
         const isCritical =
-          event.eventType === 'incident' || severity === 'critical' || severity === 'high'
+          severity === 'critical' ||
+          severity === 'high' ||
+          (event.eventType === 'incident' && severity !== 'medium' && severity !== 'low')
         if (!isCritical) continue
         incidents.push({
           incidentId: `inc-${event.id}`,
@@ -1736,7 +1738,7 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       if (actor.actorKind === 'owner') {
         assertOwnerAuthorized(actor.actorId, existing.projectId)
         if (authorizeOwnerForProject && !authorizeOwnerForProject(actor.actorId, existing.projectId)) {
-          throw new GovernanceForbiddenError('Forbidden')
+          throw new GovernanceNotFoundError('Grant not found')
         }
       }
 
