@@ -268,33 +268,191 @@ export function summarizeStructuredJson(
   }
 }
 
+const TABLE_SEP_LINE_RE = /^\|[ \t]*(?=.*-{2,})[\s|:-]*(?:\.{3}|…)?$/
+const TABLE_SEP_INLINE_RE = /\|[ \t]*:?-{2,}:?[ \t]*(?:\||(?:\.{3}|…)?$)/
+
+function protectCode(input: string): {
+  text: string
+  sentinel: string
+  restore: (value: string) => string
+} {
+  const saved: string[] = []
+  let sentinel = '\uE000'
+  while (input.includes(sentinel)) {
+    sentinel += '\uE001'
+  }
+  const stash = (code: string): string => {
+    const idx = saved.length
+    saved.push(code)
+    return `${sentinel}${idx}${sentinel}`
+  }
+
+  let out = ''
+  let i = 0
+  while (i < input.length) {
+    if (input.startsWith('```', i)) {
+      const close = input.indexOf('```', i + 3)
+      const end = close === -1 ? input.length : close + 3
+      out += stash(input.slice(i, end))
+      i = end
+      continue
+    }
+    if (input[i] === '`') {
+      const close = input.indexOf('`', i + 1)
+      const nl = input.indexOf('\n', i + 1)
+      if (close !== -1 && (nl === -1 || close < nl)) {
+        out += stash(input.slice(i, close + 1))
+        i = close + 1
+        continue
+      }
+    }
+    out += input[i]
+    i += 1
+  }
+
+  const restore = (value: string): string => {
+    if (saved.length === 0) return value
+    const re = new RegExp(`${sentinel}(\\d+)${sentinel}`, 'g')
+    return value.replace(re, (_, idx: string) => saved[Number(idx)] ?? '')
+  }
+
+  return { text: out, sentinel: saved.length > 0 ? sentinel : '', restore }
+}
+
+function parseTableCells(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
+  return trimmed
+    .split('|')
+    .map((cell) => cell.trim())
+    .filter((cell) => cell.length > 0)
+}
+
+function formatTableHeader(cells: string[], codeSentinel: string): string {
+  const cleaned = cells.map((c) => c.replace(/\*\*/g, '').trim()).filter(Boolean)
+  if (!cleaned.length) return ''
+  if (cleaned.some((c) => c.includes('`') || (codeSentinel && c.includes(codeSentinel)))) {
+    return cleaned.join(' · ')
+  }
+  return `**${cleaned.join(' · ')}**`
+}
+
+function formatNormalizedTables(text: string, codeSentinel: string): string {
+  const hasInlineSep = TABLE_SEP_INLINE_RE.test(text)
+  let broken = text.replace(/\|[ \t]+\|/g, '|\n|')
+  if (hasInlineSep) {
+    broken = broken.replace(/\|\|/g, '|\n|')
+  }
+
+  const lines = broken.split('\n')
+  const out: string[] = []
+  let inTable = false
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]
+    const trimmed = rawLine.trim()
+
+    if (!trimmed) {
+      inTable = false
+      out.push('')
+      continue
+    }
+
+    if (TABLE_SEP_LINE_RE.test(trimmed)) {
+      if (out.length > 0) {
+        let prevIdx = out.length - 1
+        while (prevIdx >= 0 && out[prevIdx] === '') prevIdx -= 1
+        if (prevIdx >= 0 && out[prevIdx].includes('|')) {
+          const prevLine = out[prevIdx]
+          const pipeIdx = prevLine.indexOf('|')
+          const prefix = prevLine.slice(0, pipeIdx).trim()
+          const headerPart = prevLine.slice(pipeIdx).trim()
+          const cells = parseTableCells(headerPart)
+          if (cells.length >= 2 || (cells.length === 1 && headerPart.endsWith('|'))) {
+            const replacement: string[] = []
+            if (prefix) {
+              replacement.push(prefix, '')
+            }
+            const formattedHeader = formatTableHeader(cells, codeSentinel)
+            if (formattedHeader) {
+              replacement.push(formattedHeader, '')
+            }
+            out.splice(prevIdx, out.length - prevIdx, ...replacement)
+          }
+        }
+      }
+      inTable = true
+      continue
+    }
+
+    if (inTable && trimmed.startsWith('|')) {
+      const cells = parseTableCells(trimmed)
+      if (cells.length > 0) {
+        out.push(`- ${cells.join(' · ')}`)
+      }
+      continue
+    }
+
+    inTable = false
+    out.push(rawLine)
+  }
+
+  return out.join('\n')
+}
+
+function normalizeMarkdownBody(text: string, codeSentinel: string): string {
+  // Restore newlines before collapsed inline Markdown headings (##, ###, ####).
+  let normalized = text.replace(/([^\n])[ \t]+(#{2,4}[ \t]+)/g, '$1\n\n$2')
+  // Split collapsed Markdown table rows and format header/data rows cleanly for MarkdownBlock.
+  normalized = formatNormalizedTables(normalized, codeSentinel)
+  // Demote h1/h2 headings to h3 (and clamp h5/h6 to h4) inside note cards so notes never emit h1/h2.
+  normalized = normalized
+    .replace(/^[ \t]*#{1,2}[ \t]+/gm, '### ')
+    .replace(/^[ \t]*#{5,6}[ \t]+/gm, '#### ')
+  // Collapse excessive blank lines.
+  return normalized.replace(/\n{3,}/g, '\n\n').trim()
+}
+
 /**
- * Convert simple structural HTML tags inside note text to safe Markdown syntax
- * and strip all remaining HTML tags so notes render cleanly with MarkdownBlock
- * as pure React elements.
+ * Normalize flattened inline Markdown headings, tables, and heading levels
+ * inside note text so note cards never render page-level <h1>/<h2> elements
+ * or collapsed raw pipe tables. Protects fenced code blocks and inline code spans.
+ */
+export function normalizeNoteMarkdown(input: string): string {
+  if (!input) return ''
+  const { text, sentinel, restore } = protectCode(input)
+  return restore(normalizeMarkdownBody(text, sentinel))
+}
+
+/**
+ * Convert simple structural HTML tags inside note text to safe Markdown syntax,
+ * strip all remaining HTML tags, and normalize flattened inline Markdown so notes
+ * render cleanly with MarkdownBlock as pure React elements.
  */
 export function sanitizeNoteHtmlToMarkdown(input: string): string {
   if (!input) return ''
-  // Fast path: avoid regex work when there are no angle brackets.
-  if (!input.includes('<')) return input
+  const { text: protectedText, sentinel, restore } = protectCode(input)
+  let text = protectedText
 
-  let text = input
-  // Drop script/style elements and their contents.
-  text = text.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-  // Convert common heading tags into Markdown headings.
-  text = text.replace(/<h([1-4])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, lvl: string, inner: string) => {
-    const hashes = '#'.repeat(Number(lvl))
-    return `\n\n${hashes} ${inner.trim()}\n\n`
-  })
-  // Convert simple bold / list / break / paragraph tags to Markdown.
-  text = text.replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, '**$1**')
-  text = text.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, '`$1`')
-  text = text.replace(/<br\s*\/?>/gi, '\n')
-  text = text.replace(/<li\b[^>]*>/gi, '\n- ')
-  text = text.replace(/<\/(?:li|p|div|ul|ol)>/gi, '\n')
-  // Strip any remaining HTML tags while leaving plain text like "< 5" intact.
-  text = text.replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, '')
-  // Collapse excessive blank lines.
-  text = text.replace(/\n{3,}/g, '\n\n').trim()
-  return text
+  if (text.includes('<')) {
+    // Drop script/style elements and their contents.
+    text = text.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    // Convert simple bold / code tags before headings so nested inline tags stay intact.
+    text = text.replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, '**$1**')
+    text = text.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, '`$1`')
+    // Convert HTML headings into demoted Markdown headings (### for h1-h3, #### for h4-h6).
+    text = text.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, lvl: string, inner: string) => {
+      const n = Number(lvl)
+      const hashes = n <= 3 ? '###' : '####'
+      const cleanedInner = inner.trim().replace(/^#{1,6}[ \t]+/, '')
+      return `\n\n${hashes} ${cleanedInner}\n\n`
+    })
+    // Convert simple list / break / paragraph tags to Markdown.
+    text = text.replace(/<br\s*\/?>/gi, '\n')
+    text = text.replace(/<li\b[^>]*>/gi, '\n- ')
+    text = text.replace(/<\/(?:li|p|div|ul|ol)>/gi, '\n')
+    // Strip any remaining HTML tags while leaving plain text like "< 5" intact.
+    text = text.replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, '')
+  }
+
+  return restore(normalizeMarkdownBody(text, sentinel))
 }
