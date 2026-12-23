@@ -654,3 +654,76 @@ test('file-backed SQLite store persists revisions and retired history across reo
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('local/sandbox pilots without credential references are not flagged as missing_access and avoid camelCase wording', () => {
+  const { store, service } = createTestHarness()
+  try {
+    const fx = registryFixture()
+    const sandboxProject = {
+      ...fx.projects[1],
+      id: 'local-pilot',
+      name: 'Local Pilot',
+      revision: 0,
+      credentialRefs: [],
+    }
+    const sandboxBinding = {
+      ...fx.bindings[1],
+      bindingId: 'agent-local-pilot',
+      projectId: 'local-pilot',
+      isolation: {
+        ...fx.bindings[1].isolation,
+        boundaryId: 'local-bob-1',
+        workspaceType: 'sandbox',
+        verified: true,
+        proof: 'Bob Shell local runtime',
+      },
+    }
+
+    const createDiff = service.plan({
+      expectedRevision: 0,
+      projects: [sandboxProject],
+      profiles: fx.profiles,
+      bindings: [sandboxBinding],
+    })
+    const createdItem = createDiff.items.find((i) => i.kind === 'project' && i.id === 'local-pilot')
+    assert.equal(createdItem?.classification, 'create')
+    assert.match(createdItem?.summary ?? '', /credential references/i)
+    assert.doesNotMatch(createdItem?.summary ?? '', /credentialRefs/)
+
+    service.apply({
+      expectedRevision: 0,
+      idempotencyKey: 'local-pilot-init',
+      projects: [sandboxProject],
+      profiles: fx.profiles,
+      bindings: [sandboxBinding],
+    })
+
+    const snap = service.getSnapshot()
+    const unchangedDiff = service.plan({
+      expectedRevision: snap.revision,
+      projects: snap.projects,
+      profiles: snap.profiles,
+      bindings: snap.bindings,
+    })
+    const unchangedItem = unchangedDiff.items.find(
+      (i) => i.kind === 'project' && i.id === 'local-pilot',
+    )
+    assert.equal(unchangedItem?.classification, 'unchanged')
+    assert.equal(unchangedDiff.hasChanges, false)
+    assert.doesNotMatch(unchangedItem?.summary ?? '', /credentialRefs/)
+
+    const updatedDiff = service.plan({
+      expectedRevision: snap.revision,
+      projects: snap.projects.map((p) =>
+        p.id === 'local-pilot' ? { ...p, name: 'Local Pilot Renamed' } : p,
+      ),
+      profiles: snap.profiles,
+      bindings: snap.bindings,
+    })
+    const updatedItem = updatedDiff.items.find((i) => i.kind === 'project' && i.id === 'local-pilot')
+    assert.equal(updatedItem?.classification, 'update')
+    assert.doesNotMatch(updatedItem?.summary ?? '', /credentialRefs/)
+  } finally {
+    store.close()
+  }
+})

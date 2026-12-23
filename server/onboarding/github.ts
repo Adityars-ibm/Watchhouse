@@ -172,14 +172,22 @@ export function githubReader(names: string[], token: string, transport: typeof f
       const issues = await read('/issues?state=open&per_page=10', 512 * 1024)
       if (!Array.isArray(issues)) throw unavailable()
       const count = issues.filter((i) => !object(i).pull_request).length
-      add(
-        'Issues',
-        count +
-          ' open issues in the first ' +
-          issues.length +
-          ' results · ' +
-          new Date().toISOString(),
-      )
+      const issueSummary =
+        issues.length === 0
+          ? 'No open issues sampled'
+          : count === 0
+            ? 'No open issues (sampled from ' +
+              issues.length +
+              (issues.length === 1 ? ' item)' : ' items)')
+            : count === issues.length
+              ? count + ' open ' + (count === 1 ? 'issue' : 'issues') + ' sampled'
+              : count +
+                ' open ' +
+                (count === 1 ? 'issue' : 'issues') +
+                ' (sampled from ' +
+                issues.length +
+                ' items)'
+      add('Issues', issueSummary)
       if (issues.length === 10) gaps.push('Only the first page of issues was checked.')
     } catch {
       gaps.push('Open issues unavailable. Check issue read access.')

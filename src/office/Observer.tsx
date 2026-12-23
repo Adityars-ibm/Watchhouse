@@ -24,7 +24,6 @@ import {
   FlaskConical,
   FolderKanban,
   LayoutGrid,
-  MapPinOff,
   Radio,
   Users,
   WifiOff,
@@ -528,8 +527,8 @@ export function Observer({
                   <Roster list={onFloor} inspect={inspect} />
                   {!!unlocated.length && (
                     <h3>
-                      <MapPinOff />
-                      Unlocated · {unlocated.length}
+                      <Clock3 />
+                      Standby · {unlocated.length}
                     </h3>
                   )}
                   <Roster list={unlocated} inspect={inspect} />
@@ -607,15 +606,24 @@ function count(n: number, word: string) {
   return n + ' ' + word + (n === 1 ? '' : 's')
 }
 function label(value: string) {
-  return value === 'ui' || value === 'qa'
-    ? value.toUpperCase()
-    : value[0].toUpperCase() + value.slice(1)
+  const lower = value.toLowerCase()
+  if (
+    lower === 'ui' ||
+    lower === 'qa' ||
+    lower === 'api' ||
+    lower === 'cli' ||
+    lower === 'pr' ||
+    lower === 'db'
+  ) {
+    return lower.toUpperCase()
+  }
+  return value ? value[0].toUpperCase() + value.slice(1) : ''
 }
 function roomIndex(room: Profile['room']) {
   return room === null ? -1 : roomIds.indexOf(room)
 }
 function place(room: Profile['room']) {
-  return rooms[roomIndex(room)] ?? 'Unlocated'
+  return rooms[roomIndex(room)] ?? 'Standby'
 }
 function look(p: Profile) {
   // Stable across filters and changes to display name or role.
@@ -708,7 +716,7 @@ function Roster({
             {label(p.role) !== place(p.room) && label(p.role) + ' · '}
             {place(p.room)} · {count(p.runCount, 'active run')}
           </small>
-          {p.primary && <span>{p.primary.run.task || 'No title'}</span>}
+          {p.primary && <span>{p.primary.run.task || 'Active run'}</span>}
           <span className="links">
             {p.assignments.length > 1 && (
               <small>{count(p.assignments.length, 'assignment')}</small>
@@ -755,11 +763,11 @@ function Inspector({ profile: p }: { profile: Profile }) {
           <small>
             {a.name} · Binding {a.bindingId}
           </small>
-          {!a.runs.length && <p>Idle · Unlocated · No observed runs</p>}
+          {!a.runs.length && <p>Idle · Standby · No observed runs</p>}
           {a.runs.map((run) => (
             <div key={run.key} className="run">
               <div className="row spread">
-                <b>{run.task || 'No title'}</b>
+                <b>{run.task || 'Active run'}</b>
                 <span className={'status ' + run.state}>
                   {label(run.state)}
                 </span>

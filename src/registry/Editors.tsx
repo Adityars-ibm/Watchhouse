@@ -535,7 +535,7 @@ function ProfileForm({
       <Field
         name="version"
         label="Personality version"
-        value={p?.version ?? '1.0.0'}
+        value={p?.version ?? '1'}
       />
       <Field name="voice" label="Voice" value={p?.voice} />
       <Field
@@ -568,6 +568,9 @@ function ProfileForm({
         />
       </div>
       <h3>Versioned skills</h3>
+      {catalog.length === 0 && (
+        <p className="empty">No versioned skills attached yet.</p>
+      )}
       {catalog.map((s, i) => (
         <label className="rg-choice" key={s.id + ':' + s.version}>
           <input
@@ -763,6 +766,9 @@ function BindingForm({
                 x.status !== 'retired' &&
                 x.damAgentId === a.damAgentId,
             )?.projectId
+          const boundProjectName = bound
+            ? (draft.projects.find((p) => p.id === bound)?.name ?? bound)
+            : null
           const current = b?.damAgentId === a.damAgentId
           return (
             <label key={a.damAgentId} className="rg-choice">
@@ -777,8 +783,10 @@ function BindingForm({
               <span>
                 {a.displayLabel}
                 <small>{a.damAgentId}</small>
-                <span className="rg-tag">
-                  {bound ? 'Bound to ' + bound : 'Unbound'}
+                <span className="rg-tag" title={bound || undefined}>
+                  {boundProjectName
+                    ? 'Bound to ' + boundProjectName
+                    : 'Unbound'}
                 </span>
                 {a.disabled && <span className="rg-tag bad">Disabled</span>}
                 {a.overBudget && (
@@ -813,14 +821,14 @@ function BindingForm({
         />
       </div>
       {shadow && (
-        <p>
+        <div className="rg-note">
           Shadow reviews carry no vote. Promotion requires a separate owner
           decision with evaluation results.{' '}
           <HelpTip
             label="Shadow vs Active review mode"
             content="Shadow reviewers leave advisory notes without affecting merge approval. Active reviewers count toward the 2 independent approvals required for non-fast-path PRs."
           />
-        </p>
+        </div>
       )}
       {profile?.preset === 'fast' && (
         <p className="notice">
@@ -996,11 +1004,13 @@ export function Editor({
 export function DecisionForm({
   kind,
   binding,
+  label,
   decide,
   close,
 }: {
   kind: Decision['kind']
   binding: ProjectBindingConfig
+  label?: string
   decide: (d: Decision) => void
   close: () => void
 }) {
@@ -1010,10 +1020,10 @@ export function DecisionForm({
       title={retire ? 'Retire binding' : 'Promote reviewer'}
       close={close}
     >
-      <p>
-        {binding.bindingId} ·{' '}
+      <div className="rg-note" title={binding.bindingId}>
+        {label ?? binding.bindingId} ·{' '}
         {retire
-          ? 'Stops future assignments and keeps this record in history.'
+          ? 'Stops future assignments and keeps this record in Retired bindings.'
           : 'Active reviewers can vote (2 independent approvals required for non-fast-path PRs). Review the evaluation before approving.'}{' '}
         {!retire && (
           <HelpTip
@@ -1021,7 +1031,7 @@ export function DecisionForm({
             content="Record evaluation evidence covering missed defects and false positives from Shadow reviews before promoting a reviewer to Active voting status."
           />
         )}
-      </p>
+      </div>
       <Form
         button={retire ? 'Confirm retirement' : 'Approve promotion'}
         submit={(data) => {

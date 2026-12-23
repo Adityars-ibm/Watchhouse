@@ -938,3 +938,28 @@ test('runtime selection validates input, switches via setRuntime, and updates po
   runtime = { ...runtime, bobAvailable: false }
   await request('runtime', { provider: 'bob' }, 422)
 })
+
+test('githubReader formats issue sample counts clearly without raw ISO timestamps', async () => {
+  const cases = [
+    { items: [], expected: 'No open issues sampled' },
+    { items: [{ pull_request: {} }], expected: 'No open issues (sampled from 1 item)' },
+    { items: [{ number: 1 }, { number: 2 }], expected: '2 open issues sampled' },
+    {
+      items: [{ number: 1 }, { number: 2, pull_request: {} }],
+      expected: '1 open issue (sampled from 2 items)',
+    },
+  ]
+  for (const { items, expected } of cases) {
+    const reader = githubReader(['example/alpha'], 'test-only', async (url) => {
+      if (url.endsWith('/alpha')) return Response.json({ id: 1, default_branch: 'main' })
+      if (url.endsWith('/commits/main')) return Response.json({ sha: 'a'.repeat(40) })
+      if (url.includes('/git/trees/')) return Response.json({ tree: [] })
+      if (url.includes('/issues?')) return Response.json(items)
+      return new Response(null, { status: 404 })
+    })
+    const report = await reader.scan(reader.repositories[0].id)
+    const issueFinding = report.findings.find((f) => f.category === 'Issues')
+    assert.equal(issueFinding?.text, expected)
+    assert.doesNotMatch(issueFinding?.text ?? '', /\d{4}-\d{2}-\d{2}T/)
+  }
+})

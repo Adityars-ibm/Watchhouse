@@ -131,6 +131,17 @@
   font-size: 11px;
   line-height: 1.4;
 }
+.intake-runtime-details {
+  margin-top: 8px;
+}
+.intake-runtime-details > summary {
+  font-size: 12.5px;
+}
+.intake-note {
+  color: #b2b9c7;
+  font-size: 13px;
+  line-height: 1.6;
+}
 .intake-runtime.compact {
   margin: 12px 0 0;
   gap: 6px;

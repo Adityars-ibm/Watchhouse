@@ -27,6 +27,10 @@ import type {
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
+import {
+  sanitizeNoteHtmlToMarkdown,
+  summarizeStructuredJson,
+} from '../ui/format.ts'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { Panel } from './Panel'
@@ -62,6 +66,33 @@ function formatAgentLabel(bindingId: string, agentInfo: Map<string, AgentInfo>):
   const info = agentInfo.get(bindingId)
   if (!info) return bindingId
   return info.role ? `${info.name} (${info.role})` : info.name
+}
+
+function isExternalEvidenceRecord(record: MemoryRecord): boolean {
+  return (
+    record.kind === 'research_evidence' ||
+    record.sources.some((s) => s.kind === 'research')
+  )
+}
+
+function prepareMemoryBody(raw: string): {
+  markdown: string
+  prettyJson: string | null
+  rawJson: string | null
+} {
+  const parsed = summarizeStructuredJson(raw, 400)
+  if (parsed.isJson) {
+    return {
+      markdown: sanitizeNoteHtmlToMarkdown(parsed.summary),
+      prettyJson: parsed.pretty,
+      rawJson: parsed.pretty ? null : raw,
+    }
+  }
+  return {
+    markdown: sanitizeNoteHtmlToMarkdown(raw),
+    prettyJson: null,
+    rawJson: null,
+  }
 }
 
 const memoryLayersHelp = (
@@ -156,7 +187,7 @@ function Drift({
         )}
       </div>
       <h2>{d.title}</h2>
-      <MarkdownBlock content={d.summary} />
+      <MarkdownBlock content={prepareMemoryBody(d.summary).markdown} />
       <div className="mem-comparison">
         <div>
           <b>Observed code</b>
@@ -247,6 +278,8 @@ function RecordCard({
   const resolvedAgent = r.bindingId
     ? formatAgentLabel(r.bindingId, agentInfo)
     : null
+  const isExternal = isExternalEvidenceRecord(r)
+  const body = prepareMemoryBody(r.summary)
   return (
     <article
       id={'memory-' + r.id}
@@ -270,9 +303,18 @@ function RecordCard({
           <span className="mem-tag">Open question</span>
         )}
         {r.trustStatus === 'untrusted_evidence' ? (
-          <span className="mem-tag mem-warning">
+          <span
+            className={isExternal ? 'mem-tag mem-warning' : 'mem-tag'}
+            title={
+              isExternal
+                ? 'External research evidence cannot automatically update policy.'
+                : 'Automatically captured agent run note. Policy writes are disabled until reviewed.'
+            }
+          >
             <ShieldAlert aria-hidden="true" />
-            Untrusted external evidence · Read-only
+            {isExternal
+              ? 'External evidence · Read-only'
+              : 'Unreviewed agent note · Read-only'}
           </span>
         ) : (
           <span
@@ -287,7 +329,24 @@ function RecordCard({
         <Timestamp value={r.createdAt} />
       </div>
       <h2>{r.title}</h2>
-      <MarkdownBlock content={r.summary} />
+      <MarkdownBlock content={body.markdown} />
+      {(body.prettyJson || body.rawJson) && (
+        <div style={{ marginTop: 8 }}>
+          <TechDetails label={body.prettyJson ? 'Formatted JSON note' : 'Raw note payload'}>
+            <pre
+              style={{
+                margin: 0,
+                overflowX: 'auto',
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+                fontSize: 12,
+              }}
+            >
+              {body.prettyJson ?? body.rawJson}
+            </pre>
+          </TechDetails>
+        </div>
+      )}
       {r.layer === 'private_note' && (
         <div className="mem-line mem-expiry">
           <Clock3 aria-hidden="true" />
@@ -429,7 +488,8 @@ function Results({
         {scope.recall && (
           <span className="mem-line">
             <LockKeyhole aria-hidden="true" />
-            Private notes excluded
+            Private notes excluded — incoming agents receive only verified
+            handoffs, project decisions, and organization lessons.
           </span>
         )}
       </div>

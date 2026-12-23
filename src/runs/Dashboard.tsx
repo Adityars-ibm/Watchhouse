@@ -12,6 +12,7 @@ import {
 import { Dialog, Pixel } from '../office/presentation.tsx'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { formatUsd, summarizeStructuredJson } from '../ui/format.ts'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import type {
   BudgetUsage,
@@ -94,12 +95,14 @@ function canRetryRun(
   )
 }
 
-const money = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  maximumFractionDigits: 6,
-})
+const money = { format: formatUsd }
 const tokens = new Intl.NumberFormat('en-US')
+
+function formatSummaryText(value: string | null | undefined): string | null {
+  if (!value) return null
+  const parsed = summarizeStructuredJson(value, 220)
+  return parsed.isJson ? parsed.summary : value
+}
 
 function Meter({
   name,
@@ -112,7 +115,7 @@ function Meter({
   name: string
   used: number
   cap: number
-  format: Intl.NumberFormat
+  format: { format: (value: number) => string }
   unreported?: boolean
   secondary?: string
 }) {
@@ -121,7 +124,7 @@ function Meter({
   return (
     <div className={'rc-meter' + (!unreported && !unlimited && ratio >= 1 ? ' limit' : '')}>
       <div>
-        <span>{name}</span>
+        <span>{unreported ? `${name}:` : name}</span>
         {unreported ? (
           <b>
             <span>Not reported by runtime</span>
@@ -137,7 +140,7 @@ function Meter({
         aria-label={name}
         aria-valuetext={
           unreported
-            ? 'Not reported by runtime'
+            ? `${name}: Not reported by runtime`
             : unlimited
               ? format.format(used) + ' (no cap)'
               : format.format(used) + ' of ' + format.format(cap)
@@ -188,10 +191,10 @@ function Budget({
       />
       {showHelp && (
         <small className="rc-zero">
-          0 = no cap{' '}
+          {usage.spendCapUsd <= 0 || usage.tokenCap <= 0 ? '0 = no cap ' : null}
           <HelpTip
             label="Budget bars"
-            content="Project bars scale against project caps. Per-run spend bars scale against the run's own reservation/cap, with share of project cap shown below when applicable. When spend is non-zero and tokens are 0, token usage is marked Not reported by runtime."
+            content="Project bars scale against project caps. Per-run spend bars scale against the run's own reservation/cap, with share of project cap shown below when applicable. When spend is non-zero and tokens are 0, token usage is marked Tokens: Not reported by runtime."
           />
         </small>
       )}
@@ -210,8 +213,8 @@ function Budget({
     </div>
   )
 }
-function Badge({ state }: { state: string }) {
-  return <span className={'rc-badge ' + state}>{label(state)}</span>
+function Badge({ state, text }: { state: string; text?: string }) {
+  return <span className={'rc-badge ' + state}>{text ?? label(state)}</span>
 }
 function ReadOnly() {
   return (
@@ -361,7 +364,7 @@ function Run({
           )}
           {rowContext && (
             <span
-              title={`Agent context: ${rowContext.profileName} (${rowContext.flavourName}@${rowContext.flavourVersion}) · ${rowContext.skills.length} ${rowContext.skills.length === 1 ? 'skill' : 'skills'} · ${rowContext.projectMemoryCount} reviewed project, ${rowContext.privateNoteCount} private notes`}
+              title={`Agent context: ${rowContext.profileName} (${rowContext.flavourName}@${rowContext.flavourVersion}) · ${rowContext.skills.length} ${rowContext.skills.length === 1 ? 'skill' : 'skills'} · ${rowContext.projectMemoryCount} reviewed project ${rowContext.projectMemoryCount === 1 ? 'note' : 'notes'}, ${rowContext.privateNoteCount} private ${rowContext.privateNoteCount === 1 ? 'note' : 'notes'}`}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -398,10 +401,12 @@ function Run({
         {note && !row.blocker && <p className="rc-note">{note}</p>}
         {row.blocker && <p className="rc-blocker">{row.blocker}</p>}
         <p>
-          <span>Last tool</span> {row.lastToolSummary ?? 'Unavailable'}
+          <span>Last tool</span>{' '}
+          {formatSummaryText(row.lastToolSummary) ?? 'Unavailable'}
         </p>
         <p>
-          <span>Handoff</span> {row.handoffSummary ?? 'None reported'}
+          <span>Handoff</span>{' '}
+          {formatSummaryText(row.handoffSummary) ?? 'None reported'}
         </p>
         <div onClick={(e) => e.stopPropagation()}>
           <TechDetails label="Technical details">
@@ -684,7 +689,10 @@ function Capacity({ data }: { data: RunControlSnapshot }) {
             <div>
               <div className="rc-line">
                 <h3>{p.name}</h3>
-                <Badge state={full ? 'exhausted' : 'eligible'} />
+                <Badge
+                  state={full ? 'exhausted' : 'eligible'}
+                  text={full ? 'At capacity' : 'Eligible'}
+                />
               </div>
               <p>
                 <b>
@@ -734,7 +742,7 @@ function Feed({ data }: { data: RunControlSnapshot }) {
             <small>
               {label(e.actor)} · {label(e.kind)}
             </small>
-            <p>{e.summary}</p>
+            <p>{formatSummaryText(e.summary)}</p>
             {linked ? (
               <button
                 onClick={() => {
