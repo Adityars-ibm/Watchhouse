@@ -170,7 +170,10 @@ export function AppHeader({
     activeProject?.name ?? (projectId ? projectId : 'All projects')
 
   return (
-    <header className="wh-app-header">
+    <header
+      className="wh-app-header"
+      data-tab-count={APP_TABS.length}
+    >
       <button
         type="button"
         className="wh-app-brand"

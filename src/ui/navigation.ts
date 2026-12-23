@@ -7,6 +7,7 @@ export const APP_TABS = [
   { id: 'rooms', label: 'Rooms' },
   { id: 'delivery', label: 'Delivery' },
   { id: 'research', label: 'Research' },
+  { id: 'governance', label: 'Governance' },
 ] as const
 
 export type AppTab = (typeof APP_TABS)[number]['id']
