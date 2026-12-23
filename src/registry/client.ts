@@ -101,13 +101,15 @@ export function registryClient(
       return result
     },
     async retire(id: string, body: RetireBindingRequest) {
-      await send('/bindings/' + encodeURIComponent(id) + '/retire', body)
+      const res = await send('/bindings/' + encodeURIComponent(id) + '/retire', body)
+      await res.json().catch(() => null)
     },
     async promote(id: string, body: PromoteReviewerRequest) {
-      await send(
+      const res = await send(
         '/bindings/' + encodeURIComponent(id) + '/promote-reviewer',
         body,
       )
+      await res.json().catch(() => null)
     },
   }
 }

@@ -1399,6 +1399,7 @@ export function DecisionForm({
   close: () => void
 }) {
   const retire = kind === 'retire'
+  const [formError, setFormError] = useState('')
   return (
     <Dialog
       title={retire ? 'Retire binding' : 'Promote reviewer'}
@@ -1416,19 +1417,34 @@ export function DecisionForm({
           />
         )}
       </div>
+      {formError && (
+        <p role="alert" className="notice">
+          {formError}
+        </p>
+      )}
       <Form
         button={retire ? 'Confirm retirement' : 'Approve promotion'}
         submit={(data) => {
           const evidence = read(data, 'evidence')
-          if (!evidence) return
+          if (!evidence) {
+            setFormError(
+              retire
+                ? 'Enter a retirement reason before confirming.'
+                : 'Enter evaluation evidence before approving promotion.',
+            )
+            return
+          }
+          setFormError('')
+          const missed = Number(data.get('missed') ?? 0)
+          const falsePos = Number(data.get('false') ?? 0)
           decide(
             retire
               ? { kind, reason: evidence }
               : {
                   kind,
                   evidenceSummary: evidence,
-                  missedDefects: Number(data.get('missed')),
-                  falsePositives: Number(data.get('false')),
+                  missedDefects: Number.isFinite(missed) && missed >= 0 ? Math.trunc(missed) : 0,
+                  falsePositives: Number.isFinite(falsePos) && falsePos >= 0 ? Math.trunc(falsePos) : 0,
                 },
           )
         }}
@@ -1437,11 +1453,33 @@ export function DecisionForm({
           name="evidence"
           multi
           label={retire ? 'Retirement reason' : 'Evaluation evidence'}
+          placeholder={
+            retire
+              ? 'e.g. Replaced by new binding or project archived.'
+              : 'e.g. Shadow review calibration passed across sample PRs.'
+          }
+          hint={
+            retire
+              ? 'Recorded in Retired bindings for audit history.'
+              : 'Summary of shadow review results justifying Active voting access.'
+          }
         />
         {!retire && (
           <div className="rg-pair">
-            <Field name="missed" numeric label="Missed defects" />
-            <Field numeric name="false" label="False positives" />
+            <Field
+              name="missed"
+              numeric
+              value={0}
+              label="Missed defects"
+              hint="Known defects missed during shadow review (0 or more)."
+            />
+            <Field
+              numeric
+              name="false"
+              value={0}
+              label="False positives"
+              hint="Incorrect blockers raised during shadow review (0 or more)."
+            />
           </div>
         )}
       </Form>

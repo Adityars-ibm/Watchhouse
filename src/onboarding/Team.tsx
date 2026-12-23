@@ -207,6 +207,10 @@ export function Team({
   const [form, setForm] = useState<FormState>(() =>
     formFromTemplate(AGENT_TEMPLATES[0]),
   )
+  const [promotingId, setPromotingId] = useState('')
+  const [promoteEvidence, setPromoteEvidence] = useState('')
+  const [promoteMissed, setPromoteMissed] = useState('0')
+  const [promoteFalsePos, setPromoteFalsePos] = useState('0')
 
   const isBob = runtime?.provider === 'bob'
 
@@ -824,6 +828,8 @@ export function Team({
                   const prof = draft.profiles.find((p) => p.id === b.profileId)
                   const usage = profileUsage.get(b.profileId) ?? []
                   const isNew = !baselineBindingIds.has(b.bindingId)
+                  const isPromoting = promotingId === b.bindingId
+                  const canPromote = !isNew && b.reviewMode === 'shadow' && b.status === 'active'
                   return (
                     <div
                       className={'team-member-card' + (isNew ? ' staged' : '')}
@@ -849,6 +855,87 @@ export function Team({
                             : 'Active review'}{' '}
                           · {b.damAgentId}
                         </small>
+                        {isPromoting && (
+                          <form
+                            style={{ marginTop: 10, display: 'grid', gap: 8 }}
+                            onSubmit={(e) => {
+                              e.preventDefault()
+                              if (!snapshot || dirty || busy) return
+                              const evidenceSummary = promoteEvidence.trim()
+                              if (!evidenceSummary) {
+                                setError('Enter evaluation evidence before approving promotion.')
+                                return
+                              }
+                              const missedDefects = Math.max(0, Math.trunc(Number(promoteMissed) || 0))
+                              const falsePositives = Math.max(0, Math.trunc(Number(promoteFalsePos) || 0))
+                              void run(async () => {
+                                await api.promote(b.bindingId, {
+                                  expectedRevision: snapshot.revision,
+                                  idempotencyKey: crypto.randomUUID(),
+                                  evidenceSummary,
+                                  missedDefects,
+                                  falsePositives,
+                                })
+                                const fresh = await api.load()
+                                hydrate(fresh)
+                                setPromotingId('')
+                                setPromoteEvidence('')
+                                setPromoteMissed('0')
+                                setPromoteFalsePos('0')
+                                setNotice(`Promoted ${prof?.name ?? b.profileId} to Active review.`)
+                              })
+                            }}
+                          >
+                            <label>
+                              <span>Evaluation evidence</span>
+                              <input
+                                type="text"
+                                required
+                                value={promoteEvidence}
+                                onChange={(e) => setPromoteEvidence(e.target.value)}
+                                placeholder="e.g. Shadow review calibration passed."
+                              />
+                              <small className="field-hint">
+                                Summary of shadow review results justifying Active voting access.
+                              </small>
+                            </label>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                              <label style={{ flex: '1 1 110px' }}>
+                                <span>Missed defects</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  required
+                                  value={promoteMissed}
+                                  onChange={(e) => setPromoteMissed(e.target.value)}
+                                />
+                              </label>
+                              <label style={{ flex: '1 1 110px' }}>
+                                <span>False positives</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  required
+                                  value={promoteFalsePos}
+                                  onChange={(e) => setPromoteFalsePos(e.target.value)}
+                                />
+                              </label>
+                            </div>
+                            <div style={{ display: 'flex', gap: 8 }}>
+                              <button className="btn primary" disabled={busy || dirty} type="submit">
+                                Approve promotion
+                              </button>
+                              <button
+                                className="btn"
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setPromotingId('')}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        )}
                       </div>
                       {isNew && (
                         <button
@@ -860,6 +947,27 @@ export function Team({
                         >
                           <Undo2 aria-hidden="true" />
                           Undo
+                        </button>
+                      )}
+                      {canPromote && !isPromoting && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={busy || dirty}
+                          title={
+                            dirty
+                              ? 'Save or discard staged team changes before promoting'
+                              : 'Promote this agent from Shadow review to Active voting'
+                          }
+                          onClick={() => {
+                            setError('')
+                            setPromotingId(b.bindingId)
+                            setPromoteEvidence('')
+                            setPromoteMissed('0')
+                            setPromoteFalsePos('0')
+                          }}
+                        >
+                          Promote
                         </button>
                       )}
                     </div>
