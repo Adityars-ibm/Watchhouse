@@ -14,6 +14,10 @@ import {
   parseMarkdownBlocks,
 } from '../src/ui/markdown.ts'
 import {
+  normalizeNoteMarkdown,
+  sanitizeNoteHtmlToMarkdown,
+} from '../src/ui/format.ts'
+import {
   DEV_FIXTURES_STORAGE_KEY,
   fixturesEnabled,
   formatAuthError,
@@ -246,6 +250,72 @@ describe('ui/markdown safe parsing helpers', () => {
       { type: 'text', value: ' ' },
       { type: 'bold', value: 'bold' },
     ])
+  })
+})
+
+describe('ui/format note HTML/Markdown normalization', () => {
+  it('demotes HTML and Markdown h1/h2 headings to h3 and keeps h3/h4 intact', () => {
+    assert.equal(sanitizeNoteHtmlToMarkdown('<h1>Title</h1>'), '### Title')
+    assert.equal(sanitizeNoteHtmlToMarkdown('<h2>Subtitle</h2>'), '### Subtitle')
+    assert.equal(sanitizeNoteHtmlToMarkdown('<h4>Minor</h4>'), '#### Minor')
+    assert.equal(sanitizeNoteHtmlToMarkdown('# Title'), '### Title')
+    assert.equal(sanitizeNoteHtmlToMarkdown('## Section'), '### Section')
+    assert.equal(sanitizeNoteHtmlToMarkdown('### Sub'), '### Sub')
+    assert.equal(sanitizeNoteHtmlToMarkdown('#### Detail'), '#### Detail')
+    assert.equal(normalizeNoteMarkdown('##### Deep'), '#### Deep')
+    assert.equal(sanitizeNoteHtmlToMarkdown('x < 5 and y > 2'), 'x < 5 and y > 2')
+    assert.equal(
+      sanitizeNoteHtmlToMarkdown('<script>alert(1)</script><h1><b>Safe</b> Heading</h1>'),
+      '### **Safe** Heading',
+    )
+
+    const blocks = parseMarkdownBlocks(sanitizeNoteHtmlToMarkdown('# Title\n\n<h2>Sub</h2>'))
+    assert.ok(blocks.every((b) => b.type !== 'heading' || b.level >= 3))
+  })
+
+  it('splits flattened inline headings and renders collapsed tables cleanly without raw separator rows', () => {
+    const raw =
+      '# Threat model ## 1. Ranked threats and recommended mitigations | # | Threat | Severity | Mitigation | | --- | --- | --- | --- | | 1 | Prompt injection | High | Sanitize inputs | | 2 | Secret leak | High | Redact tokens |'
+    const normalized = sanitizeNoteHtmlToMarkdown(raw)
+    assert.doesNotMatch(normalized, /\|\s*---\s*\|/)
+    assert.match(normalized, /^### Threat model\n\n### 1\. Ranked threats and recommended mitigations/m)
+    assert.match(normalized, /\*\*# · Threat · Severity · Mitigation\*\*/)
+    assert.match(normalized, /^- 1 · Prompt injection · High · Sanitize inputs$/m)
+    assert.match(normalized, /^- 2 · Secret leak · High · Redact tokens$/m)
+
+    const blocks = parseMarkdownBlocks(normalized)
+    assert.deepEqual(
+      blocks.map((b) => b.type),
+      ['heading', 'heading', 'paragraph', 'ul'],
+    )
+    assert.equal(blocks[0].level, 3)
+    assert.equal(blocks[1].level, 3)
+    assert.equal(blocks[3].items.length, 2)
+  })
+
+  it('handles truncated table separator/data rows and protects code spans/fences', () => {
+    const truncated =
+      '## 1. Threats | # | Threat | Mitigation | | --- | --- | --- | | 1 | XSS | Escape HTML'
+    const out = sanitizeNoteHtmlToMarkdown(truncated)
+    assert.doesNotMatch(out, /---/)
+    assert.match(out, /^### 1\. Threats$/m)
+    assert.match(out, /^- 1 · XSS · Escape HTML$/m)
+
+    const codeNote =
+      'See `## not a heading` and `a | | b` in:\n```md\n# Keep me\n| a | b |\n| --- | --- |\n```'
+    assert.equal(sanitizeNoteHtmlToMarkdown(codeNote), codeNote)
+
+    const headerWithCode =
+      '| `id` | Name | | --- | --- | | 1 | Watchhouse |'
+    const headerOut = sanitizeNoteHtmlToMarkdown(headerWithCode)
+    assert.equal(headerOut, '`id` · Name\n\n- 1 · Watchhouse')
+    assert.deepEqual(parseMarkdownBlocks(headerOut)[0], {
+      type: 'paragraph',
+      children: [
+        { type: 'code', value: 'id' },
+        { type: 'text', value: ' · Name' },
+      ],
+    })
   })
 })
 
