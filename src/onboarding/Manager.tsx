@@ -13,6 +13,7 @@ import { HelpTip } from '../ui/HelpTip.tsx'
 import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
 import { formatUsd } from '../ui/format.ts'
 import { Timestamp } from '../ui/Timestamp.tsx'
+import { PipelineFlowchart } from './PipelineFlowchart.tsx'
 
 const publishGuidance =
   'To enable draft GitHub publication, open Registry → Projects → Edit project and add "publish" to Allowed actions. Also confirm the Manager binding\'s allowed actions do not exclude "publish".'
@@ -345,7 +346,15 @@ export function Manager({
     </button>
   )
   return (
-    <details className="goal-manager">
+    <div className="wh-manager-shell">
+      <PipelineFlowchart
+        home={home}
+        view={view}
+        agentNames={agentNames}
+        room={room}
+        inbox={inbox}
+      />
+      <details className="goal-manager">
       <summary>
         {(runningStep || isRetrying) && <InlineSpinner />}
         Manager · {view.provider === 'bob' ? 'Bob Shell' : 'Remote server (DAM)'} · {view.policy.mode} ·{' '}
@@ -882,5 +891,6 @@ export function Manager({
         )}
       </fieldset>
     </details>
+    </div>
   )
 }
