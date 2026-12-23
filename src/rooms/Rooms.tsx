@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock3,
   ExternalLink,
+  Eye,
   EyeOff,
   FileText,
   GitBranch,
@@ -24,6 +25,7 @@ import {
   UserCheck,
 } from 'lucide-react'
 import type {
+  BlindSubmissionStatus,
   DemoFeedbackItem,
   DemoFeedbackKind,
   DesignRoomsSnapshot,
@@ -37,7 +39,7 @@ import type {
 import { Panel } from '../memory/Panel.tsx'
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
-import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
 import {
   humanizeLabel,
   isRawIdentifier,
@@ -74,6 +76,30 @@ type AgentNameMap = Record<string, string>
 
 function resolveAgentName(id: string, agentNames: AgentNameMap): string {
   return agentNames[id] ?? id
+}
+
+function avatarInitials(name: string): string {
+  const cleaned = name.replace(/[_-]+/g, ' ').trim()
+  if (!cleaned) return '??'
+  const parts = cleaned.split(/\s+/).filter(Boolean)
+  if (parts.length === 1) {
+    return parts[0].slice(0, 2).toUpperCase()
+  }
+  const first = parts[0][0] ?? ''
+  const last = parts[parts.length - 1][0] ?? ''
+  return `${first}${last}`.toUpperCase() || cleaned.slice(0, 2).toUpperCase()
+}
+
+function sortChronological<T>(items: T[], getTs: (item: T) => string): T[] {
+  return items
+    .map((item, idx) => ({ item, idx, ts: Date.parse(getTs(item)) }))
+    .sort((a, b) => {
+      const aValid = Number.isFinite(a.ts)
+      const bValid = Number.isFinite(b.ts)
+      if (aValid && bValid && a.ts !== b.ts) return a.ts - b.ts
+      return a.idx - b.idx
+    })
+    .map((entry) => entry.item)
 }
 
 function AgentName({
@@ -147,81 +173,134 @@ function EvidenceList({ items }: { items: EvidenceLink[] }) {
   )
 }
 
-function PositionCard({
+function ChatPositionBubble({
   position: p,
   agentNames,
 }: {
   position: RevealedPosition
   agentNames: AgentNameMap
 }) {
-  const [expandedAction, setExpandedAction] = useState(false)
-  const proposedShort = p.proposedAction
-    ? truncateWordBoundary(p.proposedAction, 200)
-    : null
+  const displayName = resolveAgentName(p.participantId, agentNames)
   return (
     <article
       className={
-        'rooms-position' +
+        'rooms-chat-msg' +
         (p.stance === 'veto' ? ' veto' : '') +
         (p.isChallenger ? ' challenger' : '')
       }
     >
-      <div className="rooms-line spread">
-        <div className="rooms-line">
-          <strong>
-            <AgentName id={p.participantId} agentNames={agentNames} />
-          </strong>
-          <span className="rooms-role">{humanizeLabel(p.role)}</span>
-          {p.isChallenger && (
-            <span className="rooms-badge rooms-badge-challenger">
-              <ShieldAlert aria-hidden="true" />
-              Challenger
+      <div className="rooms-chat-avatar" aria-hidden="true">
+        {avatarInitials(displayName)}
+      </div>
+      <div className="rooms-chat-bubble">
+        <header className="rooms-chat-meta">
+          <div className="rooms-line">
+            <strong>
+              <AgentName id={p.participantId} agentNames={agentNames} />
+            </strong>
+            <span className="rooms-role">{humanizeLabel(p.role)}</span>
+            {p.isChallenger && (
+              <span className="rooms-badge rooms-badge-challenger">
+                <ShieldAlert aria-hidden="true" />
+                Challenger
+              </span>
+            )}
+          </div>
+          <div className="rooms-line">
+            <span className={`rooms-stance rooms-stance-${p.stance}`}>
+              {stanceLabels[p.stance]}
             </span>
-          )}
+            <span className={`rooms-severity rooms-severity-${p.severity}`}>
+              {humanizeLabel(p.severity)}
+            </span>
+            <small className="muted">
+              <Timestamp value={p.submittedAt} />
+            </small>
+          </div>
+        </header>
+        <div className="rooms-chat-body">
+          <MarkdownBlock content={p.summary} />
         </div>
-        <div className="rooms-line">
-          <span className={`rooms-stance rooms-stance-${p.stance}`}>
-            {stanceLabels[p.stance]}
-          </span>
-          <span className={`rooms-severity rooms-severity-${p.severity}`}>
-            {humanizeLabel(p.severity)}
-          </span>
+        {p.proposedAction && (
+          <div className="rooms-chat-field">
+            <span className="rooms-chat-field-label">Proposed action</span>
+            <MarkdownBlock content={p.proposedAction} />
+          </div>
+        )}
+        {p.evidence.length > 0 && (
+          <div className="rooms-chat-evidence">
+            <EvidenceList items={p.evidence} />
+          </div>
+        )}
+      </div>
+    </article>
+  )
+}
+
+function SealedChatBubble({
+  status: s,
+  agentNames,
+}: {
+  status: BlindSubmissionStatus
+  agentNames: AgentNameMap
+}) {
+  const displayName = resolveAgentName(s.participantId, agentNames)
+  return (
+    <article
+      className={
+        'rooms-chat-msg sealed' + (s.submitted ? ' is-submitted' : ' is-waiting')
+      }
+    >
+      <div className="rooms-chat-avatar" aria-hidden="true">
+        {avatarInitials(displayName)}
+      </div>
+      <div className="rooms-chat-bubble">
+        <header className="rooms-chat-meta">
+          <div className="rooms-line">
+            <strong>
+              <AgentName id={s.participantId} agentNames={agentNames} />
+            </strong>
+            <span className="rooms-role">{humanizeLabel(s.role)}</span>
+            {s.isChallenger && (
+              <span className="rooms-badge rooms-badge-challenger">
+                <ShieldAlert aria-hidden="true" />
+                Challenger
+              </span>
+            )}
+          </div>
+          <div className="rooms-line">
+            {s.submitted ? (
+              <span className="rooms-sub-status is-submitted">
+                <CheckCircle2 aria-hidden="true" />
+                Sealed
+              </span>
+            ) : (
+              <span className="rooms-sub-status is-waiting">
+                <Clock3 aria-hidden="true" />
+                Waiting
+              </span>
+            )}
+            {s.submittedAt && (
+              <small className="muted">
+                <Timestamp value={s.submittedAt} />
+              </small>
+            )}
+          </div>
+        </header>
+        <div className="rooms-chat-body">
+          {s.submitted ? (
+            <p>
+              <LockKeyhole aria-hidden="true" /> {displayName} replied — sealed
+              until Round 1 is revealed
+            </p>
+          ) : (
+            <p className="muted">
+              <Clock3 aria-hidden="true" /> Waiting for {displayName} to submit
+              an independent position
+            </p>
+          )}
         </div>
       </div>
-      <p>{p.summary}</p>
-      <EvidenceList items={p.evidence} />
-      {p.proposedAction && proposedShort && (
-        <div className="rooms-action-note">
-          <b>Proposed action:</b>{' '}
-          {expandedAction || !proposedShort.truncated
-            ? p.proposedAction
-            : proposedShort.text}
-          {proposedShort.truncated && (
-            <>
-              {' '}
-              <button
-                type="button"
-                style={{
-                  background: 'transparent',
-                  border: 0,
-                  padding: 0,
-                  color: 'var(--gold)',
-                  fontSize: 'inherit',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  textDecoration: 'underline',
-                }}
-                onClick={() => setExpandedAction((prev) => !prev)}
-              >
-                {expandedAction ? 'Show less' : 'Show more'}
-              </button>
-            </>
-          )}
-        </div>
-      )}
-      <small>
-        Round {p.round} · <Timestamp value={p.submittedAt} />
-      </small>
     </article>
   )
 }
@@ -233,36 +312,50 @@ function DemoFeedbackCard({
   item: DemoFeedbackItem
   agentNames: AgentNameMap
 }) {
+  const displayName = resolveAgentName(item.authorId, agentNames)
   return (
     <article
       className={
-        'rooms-feedback' +
+        'rooms-chat-msg' +
         (item.kind === 'scope_change' ? ' scope-change' : '') +
         (item.kind === 'blocker' ? ' blocker' : '')
       }
     >
-      <div className="rooms-line spread">
-        <div className="rooms-line">
-          <span className={`rooms-fb-kind rooms-fb-${item.kind}`}>
-            {demoFeedbackLabels[item.kind]}
-          </span>
-          <strong>
-            <AgentName id={item.authorId} agentNames={agentNames} />
-          </strong>
-          <span className="rooms-role">{humanizeLabel(item.role)}</span>
+      <div className="rooms-chat-avatar" aria-hidden="true">
+        {avatarInitials(displayName)}
+      </div>
+      <div className="rooms-chat-bubble">
+        <header className="rooms-chat-meta">
+          <div className="rooms-line">
+            <strong>
+              <AgentName id={item.authorId} agentNames={agentNames} />
+            </strong>
+            <span className="rooms-role">{humanizeLabel(item.role)}</span>
+            <span className={`rooms-fb-kind rooms-fb-${item.kind}`}>
+              {demoFeedbackLabels[item.kind]}
+            </span>
+          </div>
+          <div className="rooms-line">
+            {item.reopensSpecGate && (
+              <span className="rooms-badge rooms-badge-danger">
+                <GitBranch aria-hidden="true" />
+                Reopens spec gate
+              </span>
+            )}
+            <small className="muted">
+              <Timestamp value={item.createdAt} />
+            </small>
+          </div>
+        </header>
+        <div className="rooms-chat-body">
+          <MarkdownBlock content={item.summary} />
         </div>
-        {item.reopensSpecGate && (
-          <span className="rooms-badge rooms-badge-danger">
-            <GitBranch aria-hidden="true" />
-            Reopens spec gate
-          </span>
+        {item.evidence.length > 0 && (
+          <div className="rooms-chat-evidence">
+            <EvidenceList items={item.evidence} />
+          </div>
         )}
       </div>
-      <p>{item.summary}</p>
-      <EvidenceList items={item.evidence} />
-      <small>
-        <Timestamp value={item.createdAt} />
-      </small>
     </article>
   )
 }
@@ -309,7 +402,7 @@ function IssueIntentCard({ intent }: { intent: IssueIntentRecord }) {
   )
 }
 
-function DecisionCard({
+function OwnerDecisionMessage({
   decision: d,
   intents,
   agentNames,
@@ -319,103 +412,108 @@ function DecisionCard({
   agentNames: AgentNameMap
 }) {
   const uniqueIntents = deduplicatedIntents(intents)
+  const deciderName = resolveAgentName(d.decidedBy, agentNames)
   return (
-    <section
-      className="rooms-section rooms-decision"
-      aria-label="Meeting decision"
-    >
-      <div className="rooms-line spread">
-        <h3>
-          <Scale aria-hidden="true" />
-          Decision record
-          <HelpTip
-            label="Decision record help"
-            content="Meeting decisions capture team alignment and dissent only. They never count as a pull request approval vote."
-          />
-        </h3>
-        <span className="rooms-badge rooms-badge-zero-pr">
-          <ShieldCheck aria-hidden="true" />
-          Meeting decision · No PR vote authority
-        </span>
+    <section className="rooms-chat-msg owner" aria-label="Meeting decision">
+      <div className="rooms-chat-avatar" aria-hidden="true">
+        {avatarInitials(deciderName)}
       </div>
-      <div className="rooms-line rooms-decision-meta">
-        <span className={`rooms-stance rooms-stance-${d.outcome}`}>
-          {stanceLabels[d.outcome]}
-        </span>
-        <span>
-          Decided by{' '}
-          <b>
-            <AgentName id={d.decidedBy} agentNames={agentNames} />
-          </b>{' '}
-          · <Timestamp value={d.decidedAt} />
-        </span>
-      </div>
-      <p className="rooms-rationale">{d.rationale}</p>
-      {d.dissent.length > 0 && (
-        <div className="rooms-dissent">
-          <h4>Recorded dissent</h4>
-          <ul>
-            {d.dissent.map((entry, idx) => (
-              <li key={idx}>{entry}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {d.revisitTrigger && (
-        <div className="rooms-revisit">
-          <b>Revisit trigger:</b> {d.revisitTrigger}
-        </div>
-      )}
-      {d.actionItems.length > 0 && (
-        <div className="rooms-actions-list">
-          <h4>Action items</h4>
-          <ul>
-            {d.actionItems.map((item, idx) => (
-              <li key={idx}>
-                <span className="rooms-role">
-                  <AgentName id={item.owner} agentNames={agentNames} />
-                </span>
-                <span>{item.summary}</span>
-                <small>{item.dueCondition}</small>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      <div className="rooms-pr-note">
-        <LockKeyhole aria-hidden="true" />
-        <span>
-          Meeting decisions never count as a PR approval vote.
-        </span>
-      </div>
-      <TechDetails label="Technical details">
-        <dl className="rooms-mini-dl">
-          <dt>Decision ID</dt>
-          <dd className="rooms-mono">{d.decisionId}</dd>
-        </dl>
-      </TechDetails>
-      {uniqueIntents.length > 0 && (
-        <div className="rooms-intents-group">
-          <div className="rooms-line spread">
-            <h4>
-              Queued follow-up issue intents{' '}
-              <HelpTip
-                label="Issue intents help"
-                content="Accepted planning decisions queue a single deduplicated follow-up issue intent for Delivery so repeated deliveries never create duplicates."
-              />
-            </h4>
-            <span className="rooms-badge rooms-badge-good">
-              {uniqueIntents.length}{' '}
-              {uniqueIntents.length === 1
-                ? 'unique intent (deduplicated)'
-                : 'unique intents'}
+      <div className="rooms-chat-bubble">
+        <header className="rooms-chat-meta">
+          <div className="rooms-line">
+            <strong>
+              <Scale aria-hidden="true" />{' '}
+              <AgentName id={d.decidedBy} agentNames={agentNames} />
+            </strong>
+            <span className="rooms-role">Owner decision</span>
+            <span className="rooms-badge rooms-badge-zero-pr">
+              <ShieldCheck aria-hidden="true" />
+              Meeting decision · No PR vote authority
             </span>
+            <HelpTip
+              label="Decision record help"
+              content="Meeting decisions capture team alignment and dissent only. They never count as a pull request approval vote."
+            />
           </div>
-          {uniqueIntents.map((intent) => (
-            <IssueIntentCard key={intent.intentId} intent={intent} />
-          ))}
+          <div className="rooms-line">
+            <span className={`rooms-stance rooms-stance-${d.outcome}`}>
+              {stanceLabels[d.outcome]}
+            </span>
+            <small className="muted">
+              <Timestamp value={d.decidedAt} />
+            </small>
+          </div>
+        </header>
+        <div className="rooms-chat-body">
+          <MarkdownBlock content={d.rationale} />
         </div>
-      )}
+        {d.dissent.length > 0 && (
+          <div className="rooms-chat-field rooms-dissent">
+            <span className="rooms-chat-field-label">Recorded dissent</span>
+            <ul>
+              {d.dissent.map((entry, idx) => (
+                <li key={idx}>
+                  <MarkdownBlock content={entry} />
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {d.revisitTrigger && (
+          <div className="rooms-chat-field rooms-revisit">
+            <span className="rooms-chat-field-label">Revisit trigger</span>
+            <MarkdownBlock content={d.revisitTrigger} />
+          </div>
+        )}
+        {d.actionItems.length > 0 && (
+          <div className="rooms-chat-field rooms-actions-list">
+            <span className="rooms-chat-field-label">Action items</span>
+            <ul>
+              {d.actionItems.map((item, idx) => (
+                <li key={idx}>
+                  <span className="rooms-role">
+                    <AgentName id={item.owner} agentNames={agentNames} />
+                  </span>
+                  <span>{item.summary}</span>
+                  <small>{item.dueCondition}</small>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <div className="rooms-pr-note">
+          <LockKeyhole aria-hidden="true" />
+          <span>Meeting decisions never count as a PR approval vote.</span>
+        </div>
+        <TechDetails label="Technical details">
+          <dl className="rooms-mini-dl">
+            <dt>Decision ID</dt>
+            <dd className="rooms-mono">{d.decisionId}</dd>
+          </dl>
+        </TechDetails>
+        {uniqueIntents.length > 0 && (
+          <div className="rooms-intents-group">
+            <div className="rooms-line spread">
+              <h4>
+                Queued follow-up issue intents{' '}
+                <HelpTip
+                  label="Issue intents help"
+                  content="Accepted planning decisions queue a single deduplicated follow-up issue intent for Delivery so repeated deliveries never create duplicates."
+                />
+              </h4>
+              <span className="rooms-badge rooms-badge-good">
+                {uniqueIntents.length}{' '}
+                {uniqueIntents.length === 1
+                  ? 'unique intent (deduplicated)'
+                  : 'unique intents'}
+              </span>
+            </div>
+            {uniqueIntents.map((intent) => (
+              <IssueIntentCard key={intent.intentId} intent={intent} />
+            ))}
+          </div>
+        )}
+      </div>
     </section>
   )
 }
@@ -424,18 +522,33 @@ function RoomDetail({
   room,
   agentNames,
   headerAction,
+  revealAction,
 }: {
   room: DesignRoomView
   agentNames: AgentNameMap
   headerAction?: ReactNode
+  revealAction?: ReactNode
 }) {
   const blind = isBlindRound(room)
   const deadlocked = isDeadlocked(room)
   const pausedForSpec = hasScopeChangePause(room)
   const vetoPresent = hasUnresolvedVeto(room)
   const summary = submissionSummary(room)
-  const { round1, round2 } = positionsByRound(room)
+  const grouped = positionsByRound(room)
+  const round1 = sortChronological(grouped.round1, (p) => p.submittedAt)
+  const round2 = sortChronological(grouped.round2, (p) => p.submittedAt)
   const totalRevealed = visiblePositions(room).length
+  const orderedSubmissions = [
+    ...sortChronological(
+      room.submissionStatuses.filter((s) => s.submitted),
+      (s) => s.submittedAt ?? '',
+    ),
+    ...room.submissionStatuses.filter((s) => !s.submitted),
+  ]
+  const orderedFeedback = sortChronological(
+    room.demoFeedback,
+    (item) => item.createdAt,
+  )
   const showDemoSection = room.kind === 'demo' || room.demoFeedback.length > 0
   const titleInfo = roomDisplayTitle(room)
   const inboxHref = `${window.location.pathname}${serializeNavSearch(
@@ -675,48 +788,83 @@ function RoomDetail({
               />
             )}
           </h3>
-          {!blind && (
+          {!blind ? (
             <span className="muted">
-              {totalRevealed} {totalRevealed === 1 ? 'position' : 'positions'}
+              {totalRevealed} {totalRevealed === 1 ? 'message' : 'messages'}
               {vetoPresent && ' · Unresolved veto present'}
+            </span>
+          ) : (
+            <span className="muted">
+              {summary.submitted}/{summary.total} sealed
             </span>
           )}
         </div>
         {blind ? (
-          <div className="rooms-sealed">
-            <LockKeyhole aria-hidden="true" />
-            <p>
-              No position content is rendered during Blind Round 1. Independent
-              responses unlock together at reveal.
-            </p>
+          <div className="rooms-chat" role="log" aria-label="Blind Round 1 room chat">
+            <div className="rooms-chat-divider">
+              <span>Round 1 · Independent positions</span>
+            </div>
+            {orderedSubmissions.map((status) => (
+              <SealedChatBubble
+                key={status.participantId}
+                status={status}
+                agentNames={agentNames}
+              />
+            ))}
+            <div className="rooms-sealed">
+              <LockKeyhole aria-hidden="true" />
+              <div className="rooms-stack">
+                <p>
+                  No position content is rendered during Blind Round 1.
+                  Independent responses unlock together at reveal.
+                </p>
+                {revealAction}
+              </div>
+            </div>
           </div>
-        ) : totalRevealed === 0 ? (
+        ) : totalRevealed === 0 && !room.decision ? (
           <p className="rooms-empty">No revealed positions yet.</p>
         ) : (
-          <div className="rooms-rounds">
+          <div className="rooms-chat" role="log" aria-label="Room chat transcript">
             {round1.length > 0 && (
-              <div className="rooms-round-group">
-                <h4>Round 1 · Independent positions ({round1.length})</h4>
+              <>
+                <div className="rooms-chat-divider">
+                  <span>Round 1 · Independent positions</span>
+                </div>
                 {round1.map((pos) => (
-                  <PositionCard
+                  <ChatPositionBubble
                     key={pos.id}
                     position={pos}
                     agentNames={agentNames}
                   />
                 ))}
-              </div>
+              </>
             )}
             {round2.length > 0 && (
-              <div className="rooms-round-group">
-                <h4>Round 2 · Rebuttal ({round2.length})</h4>
+              <>
+                <div className="rooms-chat-divider">
+                  <span>Round 2 · Discussion &amp; follow-ups</span>
+                </div>
                 {round2.map((pos) => (
-                  <PositionCard
+                  <ChatPositionBubble
                     key={pos.id}
                     position={pos}
                     agentNames={agentNames}
                   />
                 ))}
-              </div>
+              </>
+            )}
+            {room.decision && (
+              <>
+                <div className="rooms-chat-divider">
+                  <span>Owner decision</span>
+                </div>
+                <OwnerDecisionMessage
+                  decision={room.decision}
+                  intents={room.issueIntents}
+                  agentNames={agentNames}
+                />
+              </>
             )}
           </div>
         )}
@@ -738,11 +886,11 @@ function RoomDetail({
               {room.demoFeedback.length === 1 ? 'item' : 'items'}
             </span>
           </div>
-          {room.demoFeedback.length === 0 ? (
+          {orderedFeedback.length === 0 ? (
             <p className="rooms-empty">No demo feedback recorded yet.</p>
           ) : (
-            <div className="rooms-feedback-list">
-              {room.demoFeedback.map((item) => (
+            <div className="rooms-chat">
+              {orderedFeedback.map((item) => (
                 <DemoFeedbackCard
                   key={item.id}
                   item={item}
@@ -752,14 +900,6 @@ function RoomDetail({
             </div>
           )}
         </section>
-      )}
-
-      {room.decision && (
-        <DecisionCard
-          decision={room.decision}
-          intents={room.issueIntents}
-          agentNames={agentNames}
-        />
       )}
 
       <TechDetails label="Technical details">
@@ -1013,11 +1153,13 @@ function DemoFeedbackForm({
 
 function RoomsWorkspace({
   initialRoom,
+  projectId,
   live,
   fixtureName,
 }: {
   live: boolean
   initialRoom?: string
+  projectId?: string
   fixtureName: RoomFixtureName
 }) {
   const [client] = useState(() => createRoomsClient())
@@ -1026,9 +1168,12 @@ function RoomsWorkspace({
   )
   const [error, setError] = useState<RoomsApiError | null>(null)
   const [busy, setBusy] = useState(false)
-  const [projectFilter, setProjectFilter] = useState(() =>
-    live ? parseNavState(window.location.search).projectId : '',
-  )
+  const [projectFilter, setProjectFilter] = useState(() => {
+    if (!live) return ''
+    return projectId !== undefined
+      ? projectId
+      : parseNavState(window.location.search).projectId
+  })
   const [kindFilter, setKindFilter] = useState<MeetingRoomKind | 'all'>('all')
   const [selectedId, setSelectedId] = useState(initialRoom ?? '')
   const [agentNames, setAgentNames] = useState<AgentNameMap>({})
@@ -1040,15 +1185,28 @@ function RoomsWorkspace({
   } | null>(null)
   const [nowMs, setNowMs] = useState(Date.now)
   const current = useRef<AbortController | null>(null)
+  const prevPropProjectId = useRef<string | undefined>(projectId)
 
   useEffect(() => {
-    if (!live) return
+    if (!live || projectId === undefined) return
+    if (prevPropProjectId.current === projectId) return
+    prevPropProjectId.current = projectId
+    setProjectFilter(projectId)
+    setSelectedId('')
+    void load(undefined, projectId)
+  }, [live, projectId])
+
+  useEffect(() => {
+    if (!live || projectId !== undefined) return
     const handlePop = () => {
-      setProjectFilter(parseNavState(window.location.search).projectId)
+      const next = parseNavState(window.location.search).projectId
+      setProjectFilter(next)
+      setSelectedId('')
+      void load(undefined, next)
     }
     window.addEventListener('popstate', handlePop)
     return () => window.removeEventListener('popstate', handlePop)
-  }, [live])
+  }, [live, projectId])
 
   // Non-fatal lookup to resolve bindingId / damAgentId UUIDs to human names.
   useEffect(() => {
@@ -1350,105 +1508,114 @@ function RoomsWorkspace({
               )
             })}
           </aside>
-          {activeRoom && (
-            <div className="rooms-stack">
-              <RoomDetail
-                room={activeRoom}
-                agentNames={agentNames}
-                headerAction={
-                  live &&
+          {activeRoom && (() => {
+            const showBlindReveal =
+              live &&
+              !activeRoom.decision &&
+              !isDeadlocked(activeRoom) &&
+              isBlindRound(activeRoom)
+            const hasMissing = showBlindReveal
+              ? activeRoom.submissionStatuses.some((s) => !s.submitted)
+              : false
+            const pastDeadline = showBlindReveal
+              ? Date.parse(activeRoom.deadlineAt) <= nowMs
+              : false
+            const canForceReveal = hasMissing && pastDeadline
+            const revealAction = showBlindReveal ? (
+              <div className="rooms-stack">
+                <div className="rooms-line">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={busy || (hasMissing && !canForceReveal)}
+                    onClick={() =>
+                      void load(async (signal) => {
+                        await client.reveal(
+                          activeRoom.id,
+                          signal,
+                          canForceReveal,
+                        )
+                      })
+                    }
+                  >
+                    <Eye aria-hidden="true" />
+                    {canForceReveal
+                      ? 'Force reveal (past deadline)'
+                      : 'Reveal responses'}
+                  </button>
+                  <HelpTip
+                    label="Reveal responses help"
+                    content="Unlocks all submitted Blind Round 1 positions together once every required role responds. After the deadline passes, you can force reveal; missing roles are recorded as absent."
+                  />
+                </div>
+                {hasMissing && !canForceReveal && (
+                  <p className="muted">
+                    Waiting for all required roles to submit before reveal.
+                    Force reveal unlocks after the deadline.
+                  </p>
+                )}
+                {canForceReveal && (
+                  <p className="notice" role="status" style={{ margin: 0 }}>
+                    Deadline has passed. Forcing reveal unlocks submitted
+                    responses and marks missing roles absent (never counted as
+                    agreement).
+                  </p>
+                )}
+              </div>
+            ) : undefined
+            return (
+              <div className="rooms-stack">
+                <RoomDetail
+                  room={activeRoom}
+                  agentNames={agentNames}
+                  revealAction={revealAction}
+                  headerAction={
+                    live &&
+                    activeRoom.kind === 'planning' &&
+                    activeRoom.decision?.outcome === 'accept' ? (
+                      <button
+                        type="button"
+                        className="btn btn-cta"
+                        onClick={() =>
+                          setDraftModal({
+                            roomId: activeRoom.id,
+                            action: 'spec',
+                            nonce: Date.now(),
+                          })
+                        }
+                      >
+                        <Plus aria-hidden="true" />
+                        Draft spec
+                      </button>
+                    ) : undefined
+                  }
+                />
+                {live &&
                   activeRoom.kind === 'planning' &&
-                  activeRoom.decision?.outcome === 'accept' ? (
-                    <button
-                      type="button"
-                      className="btn btn-cta"
-                      onClick={() =>
+                  activeRoom.decision?.outcome === 'accept' && (
+                    <TeamWork
+                      key={activeRoom.id}
+                      room={activeRoom}
+                      agentNames={agentNames}
+                      modalRequest={
+                        draftModal?.roomId === activeRoom.id ? draftModal : null
+                      }
+                      onOpenModal={(action, source) =>
                         setDraftModal({
                           roomId: activeRoom.id,
-                          action: 'spec',
+                          action,
+                          source,
                           nonce: Date.now(),
                         })
                       }
-                    >
-                      <Plus aria-hidden="true" />
-                      Draft spec
-                    </button>
-                  ) : undefined
-                }
-              />
-              {live &&
-                activeRoom.kind === 'planning' &&
-                activeRoom.decision?.outcome === 'accept' && (
-                  <TeamWork
-                    key={activeRoom.id}
-                    room={activeRoom}
-                    agentNames={agentNames}
-                    modalRequest={
-                      draftModal?.roomId === activeRoom.id ? draftModal : null
-                    }
-                    onOpenModal={(action, source) =>
-                      setDraftModal({
-                        roomId: activeRoom.id,
-                        action,
-                        source,
-                        nonce: Date.now(),
-                      })
-                    }
-                    onCloseModal={() => setDraftModal(null)}
-                  />
-                )}
-              {live &&
-                !activeRoom.decision &&
-                !isDeadlocked(activeRoom) && (
-                  <section className="rooms-card">
-                    {isBlindRound(activeRoom) ? (() => {
-                      const hasMissing = activeRoom.submissionStatuses.some(
-                        (s) => !s.submitted,
-                      )
-                      const pastDeadline =
-                        Date.parse(activeRoom.deadlineAt) <= nowMs
-                      const canForceReveal = hasMissing && pastDeadline
-                      return (
-                        <div className="rooms-stack">
-                          <div className="rooms-line">
-                            <button
-                              className="btn"
-                              disabled={busy || (hasMissing && !canForceReveal)}
-                              onClick={() =>
-                                void load(async (signal) => {
-                                  await client.reveal(
-                                    activeRoom.id,
-                                    signal,
-                                    canForceReveal,
-                                  )
-                                })
-                              }
-                            >
-                              {canForceReveal
-                                ? 'Force reveal (past deadline)'
-                                : 'Reveal responses'}
-                            </button>
-                            <HelpTip
-                              label="Reveal responses help"
-                              content="Unlocks all submitted Blind Round 1 positions together once every required role responds. After the deadline passes, you can force reveal; missing roles are recorded as absent."
-                            />
-                          </div>
-                          {hasMissing && !canForceReveal && (
-                            <p className="muted">
-                              Waiting for all required roles to submit before
-                              reveal. Force reveal unlocks after the deadline.
-                            </p>
-                          )}
-                          {canForceReveal && (
-                            <p className="notice" role="status" style={{ margin: 0 }}>
-                              Deadline has passed. Forcing reveal unlocks
-                              submitted responses and marks missing roles absent
-                              (never counted as agreement).
-                            </p>
-                          )}
-                        </div>
-                      )
-                    })() : (
+                      onCloseModal={() => setDraftModal(null)}
+                    />
+                  )}
+                {live &&
+                  !activeRoom.decision &&
+                  !isDeadlocked(activeRoom) &&
+                  !isBlindRound(activeRoom) && (
+                    <section className="rooms-card">
                       <form
                         onSubmit={(e) => {
                           e.preventDefault()
@@ -1548,27 +1715,27 @@ function RoomsWorkspace({
                           />
                         </div>
                       </form>
-                    )}
-                  </section>
+                    </section>
+                  )}
+                {live && activeRoom.kind === 'demo' && (
+                  <DemoFeedbackForm
+                    key={`demo-fb-${activeRoom.id}`}
+                    room={activeRoom}
+                    busy={busy}
+                    onSubmit={(payload) =>
+                      load(async (signal) => {
+                        await client.submitDemoFeedback(
+                          activeRoom.id,
+                          payload,
+                          signal,
+                        )
+                      })
+                    }
+                  />
                 )}
-              {live && activeRoom.kind === 'demo' && (
-                <DemoFeedbackForm
-                  key={`demo-fb-${activeRoom.id}`}
-                  room={activeRoom}
-                  busy={busy}
-                  onSubmit={(payload) =>
-                    load(async (signal) => {
-                      await client.submitDemoFeedback(
-                        activeRoom.id,
-                        payload,
-                        signal,
-                      )
-                    })
-                  }
-                />
-              )}
-            </div>
-          )}
+              </div>
+            )
+          })()}
         </div>
       )}
 
@@ -1606,11 +1773,13 @@ function RoomsWorkspace({
 
 export function Rooms({
   initialRoom,
+  projectId,
   back,
   live: controlledLive,
   onLiveChange,
 }: {
   initialRoom?: string
+  projectId?: string
   back: () => void
   live?: boolean
   onLiveChange?: (live: boolean) => void
@@ -1641,6 +1810,7 @@ export function Rooms({
     >
       <RoomsWorkspace
         initialRoom={initialRoom}
+        projectId={projectId}
         key={live ? 'live' : scenario}
         live={live}
         fixtureName={scenario}
