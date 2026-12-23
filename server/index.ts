@@ -132,11 +132,23 @@ import {
   validateRunCommandRequest,
 } from './runs/validation.ts'
 import { createDeliveryStore } from './store/delivery-store.ts'
+import { createGovernanceStore } from './store/governance-store.ts'
 import { createMemoryInboxStore } from './store/memory-inbox-store.ts'
 import { createResearchStore } from './store/research-store.ts'
 import { createRoomsStore } from './store/rooms-store.ts'
 import { createRunControlStore } from './store/run-control-store.ts'
 import { openRegistryStore } from './store/sqlite-store.ts'
+import { createEvaluationsService, type EvaluationsService } from './evaluations/service.ts'
+import { handleEvaluationsRequest } from './evaluations/routes.ts'
+import { createLedgerService } from './governance/ledger-service.ts'
+import { createGovernanceService, type GovernanceService } from './governance/service.ts'
+import { handleGovernanceRequest } from './governance/routes.ts'
+import {
+  createSqliteEvaluationRepository,
+  createSqliteGovernanceControlStore,
+  createSqliteGovernanceExportStore,
+  createSqliteViewerGrantStore,
+} from './governance/sqlite-adapters.ts'
 
 export type OfficeServerOptions = {
   manager?: ReturnType<typeof createManager>
@@ -152,6 +164,9 @@ export type OfficeServerOptions = {
   rooms?: RoomsService
   delivery?: DeliveryService
   research?: ResearchService
+  governanceService?: GovernanceService
+  evaluationsService?: EvaluationsService
+  isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   host?: string
   port?: number
   allowedOrigins?: ReadonlySet<string>
@@ -1721,6 +1736,28 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (
+      options.governanceService &&
+      (await handleGovernanceRequest(req, res, {
+        service: options.governanceService,
+        sessionManager: options.sessionManager,
+      }))
+    ) {
+      return
+    }
+
+    if (
+      options.evaluationsService &&
+      (await handleEvaluationsRequest(req, res, {
+        evaluations: options.evaluationsService,
+        sessionManager: options.sessionManager,
+        isOwnerAuthorizedForProject: options.isOwnerAuthorizedForProject,
+        autoSeedRubrics: true,
+      }))
+    ) {
+      return
+    }
+
     sendJson(res, 404, { error: 'not_found' })
   }
 
@@ -1929,6 +1966,13 @@ async function main(): Promise<void> {
     dbPath: process.env.WATCHHOUSE_DB_PATH?.trim() || 'watchhouse.local.sqlite',
   })
   const isOwnerAuthorizedForProject = projectAccess(registryStore, ownerId)
+  const governanceStore = createGovernanceStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
+  const ledgerService = createLedgerService({
+    store: governanceStore,
+  })
   const bindingToAgentId: Record<string, string> = Object.create(null)
 
   const bobAvailable = process.env.WATCHHOUSE_DISABLE_BOB !== '1'
@@ -2039,6 +2083,7 @@ async function main(): Promise<void> {
   const baseRegistry = createRegistryService({
     store: registryStore,
     getDiscoveredAgents: () => poller.getDiscoveredAgents(),
+    ledger: ledgerService,
   })
   const mappings = () =>
     effectiveBindings(bindingsResult.value.bindings, baseRegistry.getSnapshot(), ownerId)
@@ -2109,6 +2154,7 @@ async function main(): Promise<void> {
     isOwnerAuthorizedForProject,
     registryStore,
     store: memoryInboxStore,
+    ledger: ledgerService,
   })
   const runMemoryHooks = createRunMemoryHooks(memoryService, ownerId)
   let manager: ReturnType<typeof createManager> | undefined
@@ -2134,6 +2180,7 @@ async function main(): Promise<void> {
           }
         : observerOnlyCapabilities(),
     enforceBudgetLimits: enforceBudgetLimits || bobAvailable,
+    ledger: ledgerService,
   })
   onBobSessionExit = (runId) => {
     void runSupervisor.reconcileRunInternal(runId).catch((error) => {
@@ -2183,6 +2230,7 @@ async function main(): Promise<void> {
     registryStore,
     runStore,
     store: memoryInboxStore,
+    ledger: ledgerService,
     ...inboxCallbacks,
   })
   let deliveryRef: DeliveryService | undefined
@@ -2192,6 +2240,7 @@ async function main(): Promise<void> {
     registryStore,
     inboxStore: memoryInboxStore,
     memoryStore: memoryInboxStore,
+    ledger: ledgerService,
     onRoomEvent: createRoomDeliveryMirrorHook(() => deliveryRef),
   })
   const deliveryStore = createDeliveryStore({
@@ -2223,6 +2272,7 @@ async function main(): Promise<void> {
     isOwnerAuthorizedForProject,
     store: deliveryStore,
     registryStore,
+    ledger: ledgerService,
     resolveAdapter: (projectId) => {
       const repo = resolveProjectGithubRepo(projectId)
       if (!repo) {
@@ -2304,6 +2354,7 @@ async function main(): Promise<void> {
       delivery,
       research,
       ownerId,
+      ledger: ledgerService,
     })
   const onboarding = createOnboarding({
     ownerId,
@@ -2328,6 +2379,108 @@ async function main(): Promise<void> {
     research,
     planning,
   })
+  const viewerGrantStore = createSqliteViewerGrantStore(registryStore.db)
+  const governanceControlStore = createSqliteGovernanceControlStore(registryStore.db)
+  const governanceExportStore = createSqliteGovernanceExportStore(registryStore.db)
+  const evaluationRepository = createSqliteEvaluationRepository(
+    registryStore.db,
+    governanceStore,
+  )
+  const evaluationsService = createEvaluationsService({
+    repository: evaluationRepository,
+    ledger: governanceStore,
+    isOwnerAuthorizedForProject,
+  })
+  const runProjectControlAdapter = (command: 'freeze' | 'unfreeze' | 'pause' | 'resume') =>
+    (req: import('../contracts/governance-v1.ts').GovernanceControlRequest, actor: import('../contracts/governance-v1.ts').LedgerActor) => {
+      if (command === 'freeze' && manager && req.targetKind === 'project') {
+        manager.command(actor.actorId, {
+          projectId: req.projectId,
+          action: 'freeze',
+          reason: req.rationale,
+          idempotencyKey: req.idempotencyKey,
+        })
+        return {
+          status: 'applied' as const,
+          verificationStatus: 'verified' as const,
+        }
+      }
+      if (command === 'unfreeze' && manager && req.targetKind === 'project') {
+        manager.command(actor.actorId, {
+          projectId: req.projectId,
+          action: 'unfreeze',
+          reason: req.rationale,
+          idempotencyKey: req.idempotencyKey,
+        })
+        return {
+          status: 'applied' as const,
+          verificationStatus: 'verified' as const,
+        }
+      }
+      const receipt = runSupervisor.executeProjectCommand(
+        req.projectId,
+        {
+          command,
+          reason: req.rationale,
+          confirmed: true,
+          idempotencyKey: req.idempotencyKey,
+        },
+        actor.actorId,
+      )
+      return {
+        status: receipt.accepted ? ('applied' as const) : ('denied' as const),
+        verificationStatus:
+          receipt.accepted && !receipt.requiresReconciliation
+            ? ('verified' as const)
+            : ('unverified' as const),
+      }
+    }
+  const governanceService = createGovernanceService({
+    ledgerStore: governanceStore,
+    grantStore: viewerGrantStore,
+    controlStore: governanceControlStore,
+    exportStore: governanceExportStore,
+    evaluationCountProvider: (projectId) => evaluationRepository.listEvaluations(projectId).length,
+    controlAdapters: {
+      freeze: runProjectControlAdapter('freeze'),
+      unfreeze: runProjectControlAdapter('unfreeze'),
+      pause: runProjectControlAdapter('pause'),
+      resume: runProjectControlAdapter('resume'),
+      rollback: async (req, actor) => {
+        await delivery.rollbackTrace(
+          req.targetId,
+          {
+            actor: 'owner',
+            reason: req.rationale,
+            idempotencyKey: req.idempotencyKey,
+          },
+          actor.actorId,
+        )
+        return {
+          status: 'rolled_back',
+          verificationStatus: 'verified',
+        }
+      },
+      approve: async (req, actor) => {
+        if (req.targetKind === 'inbox_request') {
+          await inboxService.replyToRequest(
+            req.targetId,
+            {
+              optionId: 'approve',
+              note: req.rationale,
+              idempotencyKey: req.idempotencyKey,
+            },
+            actor.actorId,
+          )
+        }
+        return {
+          status: 'applied',
+          verificationStatus: 'verified',
+        }
+      },
+    },
+  })
+
   const officeServer = createOfficeServer({
     manager,
     onboarding,
@@ -2342,6 +2495,9 @@ async function main(): Promise<void> {
     rooms,
     delivery,
     research,
+    governanceService,
+    evaluationsService,
+    isOwnerAuthorizedForProject,
     host: bindHost,
     port,
     allowedOrigins: buildDefaultAllowedOrigins(port, devPort),

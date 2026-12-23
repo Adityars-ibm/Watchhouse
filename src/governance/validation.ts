@@ -816,8 +816,15 @@ export function parseControlsResponse(
 export function parseRetentionResponse(
   value: unknown,
 ): LedgerRetentionPolicy | null {
-  const candidate = unwrapObject(value, 'retention') ?? unwrapObject(value, 'policy')
-  return isLedgerRetentionPolicy(candidate) ? candidate : null
+  if (isRecord(value)) {
+    if (isRecord(value.retention) && isLedgerRetentionPolicy(value.retention)) {
+      return value.retention
+    }
+    if (isRecord(value.policy) && isLedgerRetentionPolicy(value.policy)) {
+      return value.policy
+    }
+  }
+  return isLedgerRetentionPolicy(value) ? value : null
 }
 
 export function parseGrantsResponse(value: unknown): ViewerGrant[] | null {

@@ -567,6 +567,7 @@ export function Governance({
         input.grantId,
         { reason: input.reason, idempotencyKey: makeIdempotencyKey('revoke') },
         new AbortController().signal,
+        activeProjectId,
       )
       setNotice('Viewer grant revoked immediately and audited.')
       await loadLive()
@@ -711,6 +712,7 @@ export function Governance({
         rubricId,
         { idempotencyKey: makeIdempotencyKey('rubpub') },
         new AbortController().signal,
+        activeProjectId,
       )
       setNotice('Rubric approved, published, and audited in ledger.')
       await loadLive()
@@ -769,6 +771,7 @@ export function Governance({
           idempotencyKey: makeIdempotencyKey('disp'),
         },
         new AbortController().signal,
+        activeProjectId,
       )
       setNotice('Dispute recorded and audited in ledger.')
       await loadLive()
@@ -849,6 +852,7 @@ export function Governance({
           idempotencyKey: makeIdempotencyKey('ecorr'),
         },
         new AbortController().signal,
+        activeProjectId,
       )
       setNotice('Attributed evaluation correction recorded and audited.')
       await loadLive()

@@ -309,10 +309,12 @@ export function createGovernanceClient(fetchImpl: typeof fetch = fetch) {
       grantId: string,
       body: ViewerGrantRevokeRequest,
       signal: AbortSignal,
+      projectId?: string,
     ): Promise<unknown> {
+      const qs = buildQuery({ projectId })
       return json(
         await send(
-          `/api/v1/governance/grants/${encodeURIComponent(grantId)}/revoke`,
+          `/api/v1/governance/grants/${encodeURIComponent(grantId)}/revoke${qs}`,
           signal,
           { method: 'POST', body },
         ),
@@ -334,10 +336,12 @@ export function createGovernanceClient(fetchImpl: typeof fetch = fetch) {
       rubricId: string,
       body: EvaluationRubricPublishRequest,
       signal: AbortSignal,
+      projectId?: string,
     ): Promise<unknown> {
+      const qs = buildQuery({ projectId })
       return json(
         await send(
-          `/api/v1/evaluations/rubrics/${encodeURIComponent(rubricId)}/publish`,
+          `/api/v1/evaluations/rubrics/${encodeURIComponent(rubricId)}/publish${qs}`,
           signal,
           { method: 'POST', body },
         ),
@@ -359,10 +363,12 @@ export function createGovernanceClient(fetchImpl: typeof fetch = fetch) {
       evaluationId: string,
       body: EvaluationDisputeCreateRequest,
       signal: AbortSignal,
+      projectId?: string,
     ): Promise<unknown> {
+      const qs = buildQuery({ projectId })
       return json(
         await send(
-          `/api/v1/evaluations/${encodeURIComponent(evaluationId)}/disputes`,
+          `/api/v1/evaluations/${encodeURIComponent(evaluationId)}/disputes${qs}`,
           signal,
           { method: 'POST', body },
         ),
@@ -373,10 +379,12 @@ export function createGovernanceClient(fetchImpl: typeof fetch = fetch) {
       evaluationId: string,
       body: EvaluationCorrectionCreateRequest,
       signal: AbortSignal,
+      projectId?: string,
     ): Promise<unknown> {
+      const qs = buildQuery({ projectId })
       return json(
         await send(
-          `/api/v1/evaluations/${encodeURIComponent(evaluationId)}/corrections`,
+          `/api/v1/evaluations/${encodeURIComponent(evaluationId)}/corrections${qs}`,
           signal,
           { method: 'POST', body },
         ),
