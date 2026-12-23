@@ -43,11 +43,22 @@ import {
   type Edit,
 } from './Editors.tsx'
 
+const UUID_LIKE_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function safeProjectLabel(name: string | undefined, fallback: string): string {
+  const trimmed = name?.trim() ?? ''
+  if (!trimmed || UUID_LIKE_RE.test(trimmed)) return fallback
+  return trimmed
+}
+
 export function Registry({
+  projectId,
   back,
   live: controlledLive,
   onLiveChange,
 }: {
+  projectId?: string
   back: () => void
   live?: boolean
   onLiveChange?: (live: boolean) => void
@@ -108,8 +119,9 @@ export function Registry({
       )}
       <main>
         <Workspace
-          key={(live ? 'live' : scenario) + version}
+          key={(live ? `live-${projectId ?? ''}` : scenario) + version}
           live={live}
+          projectId={live ? (projectId ?? '').trim() : ''}
           scenario={scenario}
           reload={() => reset((v) => v + 1)}
         />
@@ -129,10 +141,12 @@ type Tab = (typeof tabs)[number]
 
 function Workspace({
   live,
+  projectId,
   scenario,
   reload,
 }: {
   live: boolean
+  projectId: string
   scenario: Scenario
   reload: () => void
 }) {
@@ -158,6 +172,11 @@ function Workspace({
   const [error, fail] = useState('')
   const [message, tell] = useState('')
   const [requestKey, key] = useState('')
+  const [showAllProjects, setShowAllProjects] = useState(false)
+
+  useEffect(() => {
+    setShowAllProjects(false)
+  }, [projectId])
   const close = () => {
     open(null)
     confirm(null)
@@ -264,11 +283,29 @@ function Workspace({
   const dirty = !same(draft, proposal(snapshot))
   const current = draft.bindings.filter((b) => b.status !== 'retired')
   const retired = draft.bindings.filter((b) => b.status === 'retired')
+  const hasScopedProject = live && Boolean(projectId)
+  const isFiltered = hasScopedProject && !showAllProjects
+  const scopedProjectName = hasScopedProject
+    ? safeProjectLabel(
+        draft.projects.find((p) => p.id === projectId)?.name ??
+          snapshot.projects.find((p) => p.id === projectId)?.name,
+        'Selected project',
+      )
+    : ''
+  const visibleBindings = isFiltered
+    ? current.filter((b) => b.projectId === projectId)
+    : current
+  const visibleProjects = isFiltered
+    ? draft.projects.filter((p) => p.id === projectId)
+    : draft.projects
+  const visibleRetired = isFiltered
+    ? retired.filter((b) => b.projectId === projectId)
+    : retired
   const views = {
-    Bindings: current,
-    Projects: draft.projects,
+    Bindings: visibleBindings,
+    Projects: visibleProjects,
     Profiles: draft.profiles,
-    Retired: retired,
+    Retired: visibleRetired,
   }
   const project = (id: string) => draft.projects.find((x) => x.id === id)
   const profile = (id: string) => draft.profiles.find((x) => x.id === id)
@@ -384,6 +421,30 @@ function Workspace({
               </button>
             ))}
           </div>
+          {hasScopedProject && (
+            <div style={{ padding: '0 0 10px' }}>
+              <button
+                type="button"
+                className={
+                  isFiltered ? 'wh-scope-pill active' : 'wh-scope-pill'
+                }
+                aria-pressed={isFiltered}
+                onClick={() => setShowAllProjects((prev) => !prev)}
+              >
+                <span>
+                  {isFiltered
+                    ? `Filtered to ${scopedProjectName}`
+                    : 'Showing all projects'}
+                </span>
+                <span className="wh-scope-pill-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="wh-scope-pill-action">
+                  {isFiltered ? 'Show all' : `Filter to ${scopedProjectName}`}
+                </span>
+              </button>
+            </div>
+          )}
           {tab !== 'Retired' && (
             <div className="rg-heading">
               <h2>
@@ -418,7 +479,7 @@ function Workspace({
             </div>
           )}
           {tab === 'Projects' &&
-            draft.projects.map((p) => (
+            visibleProjects.map((p) => (
               <button
                 disabled={busy}
                 key={p.id}
@@ -443,6 +504,9 @@ function Workspace({
           {tab === 'Profiles' &&
             draft.profiles.map((p, i) => {
               const activeBindings = current.filter((b) => b.profileId === p.id)
+              const boundToScoped = hasScopedProject
+                ? activeBindings.some((b) => b.projectId === projectId)
+                : false
               const projectNames = [
                 ...new Set(
                   activeBindings.map(
@@ -473,6 +537,18 @@ function Workspace({
                   </span>
                   <span>
                     <b>{p.name}</b> · {title(p.defaultRole)}
+                    {hasScopedProject && (
+                      <>
+                        {' '}
+                        <span
+                          className={boundToScoped ? 'rg-tag ok' : 'rg-tag'}
+                        >
+                          {boundToScoped
+                            ? `In ${scopedProjectName}`
+                            : 'Not in project'}
+                        </span>
+                      </>
+                    )}
                     <small>
                       {title(p.preset)} · Personality v{p.personality.version} ·{' '}
                       {p.skills.length} skills
@@ -489,7 +565,7 @@ function Workspace({
               )
             })}
           {tab === 'Bindings' &&
-            current.map((b) => (
+            visibleBindings.map((b) => (
               <article key={b.bindingId} className="rg-binding">
                 <button
                   disabled={busy}
@@ -571,7 +647,7 @@ function Workspace({
                 Bindings retired from active projects stay here for audit
                 history.
               </p>
-              {retired.map((b) => (
+              {visibleRetired.map((b) => (
                 <article key={b.bindingId} className="rg-history" title={b.bindingId}>
                   <h3>
                     {profile(b.profileId)?.name} · {project(b.projectId)?.name}{' '}
@@ -585,6 +661,13 @@ function Workspace({
                   <Timestamp value={b.retiredAt} />
                 </article>
               ))}
+              {!visibleRetired.length && (
+                <p className="empty">
+                  {isFiltered
+                    ? `No retired bindings for ${scopedProjectName}.`
+                    : 'No retired bindings.'}
+                </p>
+              )}
             </>
           )}
           {!views[tab].length && tab !== 'Retired' && (
