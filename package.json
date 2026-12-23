@@ -7,6 +7,7 @@
     "dam:ask": "node --env-file-if-exists=.env scripts/ask-dam.mjs",
     "dev": "vite --host 127.0.0.1",
     "dev:all": "node scripts/dev-all.mjs",
+    "start": "node scripts/dev-all.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "server:live": "node --env-file-if-exists=.env --experimental-strip-types server/index.ts",

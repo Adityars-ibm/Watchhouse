@@ -13,7 +13,14 @@ import {
   parseInlineMarkdown,
   parseMarkdownBlocks,
 } from '../src/ui/markdown.ts'
-import { formatAuthError, formatSignOutNotice } from '../src/ui/auth.ts'
+import {
+  DEV_FIXTURES_STORAGE_KEY,
+  fixturesEnabled,
+  formatAuthError,
+  formatSignOutNotice,
+  notifyAuthStatus,
+  subscribeAuthStatus,
+} from '../src/ui/auth.ts'
 
 describe('ui/navigation URL query helpers', () => {
   it('defines all 8 primary tabs in order', () => {
@@ -264,5 +271,67 @@ describe('ui/auth plain operator copy & safety invariants', () => {
       assert.doesNotMatch(content, /dangerouslySetInnerHTML/)
       assert.doesNotMatch(content, /httponly/i)
     }
+  })
+
+  it('notifies auth status subscribers and supports unsubscribing', () => {
+    const events = []
+    const unsub = subscribeAuthStatus((status) => events.push(status))
+    notifyAuthStatus('signed_in')
+    notifyAuthStatus('signed_out')
+    unsub()
+    notifyAuthStatus('signed_in')
+    assert.deepEqual(events, ['signed_in', 'signed_out'])
+  })
+
+  it('gates fixture preview mode behind dev, query param, or localStorage flag', () => {
+    const makeStorage = (value) => ({
+      getItem: (key) => (key === DEV_FIXTURES_STORAGE_KEY ? value : null),
+    })
+
+    assert.equal(fixturesEnabled(), false)
+    assert.equal(
+      fixturesEnabled({ dev: false, search: '', storage: makeStorage(null) }),
+      false,
+    )
+    assert.equal(
+      fixturesEnabled({ dev: true, search: '', storage: makeStorage(null) }),
+      true,
+    )
+    assert.equal(
+      fixturesEnabled({
+        dev: false,
+        search: '?tab=office&fixtures=1',
+        storage: makeStorage(null),
+      }),
+      true,
+    )
+    assert.equal(
+      fixturesEnabled({
+        dev: false,
+        search: '?fixtures=0',
+        storage: makeStorage(null),
+      }),
+      false,
+    )
+    assert.equal(
+      fixturesEnabled({
+        dev: false,
+        search: '',
+        storage: makeStorage('1'),
+      }),
+      true,
+    )
+    assert.equal(
+      fixturesEnabled({
+        dev: false,
+        search: '',
+        storage: {
+          getItem() {
+            throw new Error('storage blocked')
+          },
+        },
+      }),
+      false,
+    )
   })
 })

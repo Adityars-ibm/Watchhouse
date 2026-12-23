@@ -10,6 +10,7 @@ import { createResearchClient } from '../research/client.ts'
 import { ApiError } from '../memory/shared.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
+import { MeetingPreview } from './MeetingPreview.tsx'
 import './workflow.css'
 
 class WorkflowError extends Error {
@@ -235,20 +236,11 @@ export function PlanPitch({
   return (
     <div className="workflow">
       {m && (
-        <>
-          <strong>{m.participants.join(' · ')}</strong>
-          {m.blockers.length ? (
-            <ul>
-              {m.blockers.map((b) => (
-                <li key={b}>{b}</li>
-              ))}
-            </ul>
-          ) : (
-            <p>
-              Two blind positions · {m.spend ? '$'+m.spend+' reserved' : 'no spend cap'} · {m.tokens ? m.tokens.toLocaleString()+' tokens reserved' : 'no token cap'} per participant.
-            </p>
-          )}
-        </>
+        <MeetingPreview
+          meeting={m}
+          projectId={pitch.projectId}
+          leadText="Two blind positions · "
+        />
       )}
       {error && <p role="alert">{error}</p>}
       {authRequired && (

@@ -109,6 +109,39 @@ function decisionButtonLabel(
   return live ? 'Send decision' : 'Preview decision'
 }
 
+type StatusFilter =
+  | 'all'
+  | 'waiting'
+  | 'verification_failed'
+  | 'expired_parked'
+  | 'resolved'
+
+const STATUS_FILTERS: Array<{ id: StatusFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'waiting', label: 'Waiting' },
+  { id: 'verification_failed', label: 'Verification failed' },
+  { id: 'expired_parked', label: 'Expired / parked' },
+  { id: 'resolved', label: 'Resolved' },
+]
+
+function matchesStatusFilter(
+  status: OwnerInboxRequest['status'],
+  filter: StatusFilter,
+): boolean {
+  switch (filter) {
+    case 'all':
+      return true
+    case 'waiting':
+      return status === 'waiting_owner' || status === 'verification_pending'
+    case 'verification_failed':
+      return status === 'verification_failed'
+    case 'expired_parked':
+      return status === 'expired_parked'
+    case 'resolved':
+      return status === 'resolved' || status === 'proceeded_reversible'
+  }
+}
+
 type Decision = { request: OwnerInboxRequest; option?: DecisionOption }
 
 export function Inbox({
@@ -168,6 +201,11 @@ function Queue({
   const [error, setError] = useState('')
   const [decision, setDecision] = useState<Decision | null>(null)
   const [note, setNote] = useState('')
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [projectFilter, setProjectFilter] = useState('')
+  const [priorityFilter, setPriorityFilter] = useState<
+    OwnerInboxRequest['priority'] | 'all'
+  >('all')
   const current = useRef<AbortController | null>(null)
   const retryKeys = useRef(new Map<string, string>())
   const [focus, setFocus] = useState('')
@@ -270,8 +308,47 @@ function Queue({
     }
   }, [live])
 
+  const projectOptions = data
+    ? [
+        ...new Map(
+          data.requests.map((r) => [r.projectId, r.projectName]),
+        ).entries(),
+      ].sort((a, b) => a[1].localeCompare(b[1]))
+    : []
+  const filteredRequests = data
+    ? data.requests.filter(
+        (r) =>
+          matchesStatusFilter(r.status, statusFilter) &&
+          (!projectFilter || r.projectId === projectFilter) &&
+          (priorityFilter === 'all' || r.priority === priorityFilter),
+      )
+    : []
+  const hasFilters = Boolean(
+    statusFilter !== 'all' || projectFilter || priorityFilter !== 'all',
+  )
+  const requestById = data
+    ? new Map(data.requests.map((r) => [r.id, r]))
+    : new Map<string, OwnerInboxRequest>()
+
   return (
     <div className="inbox-queue">
+      <style>{`
+        .inbox-queue,
+        .inbox-card,
+        .inbox-options,
+        .inbox-project,
+        .inbox-projects,
+        .inbox-digest {
+          overflow-wrap: break-word;
+          word-break: normal;
+        }
+        .inbox-project h2,
+        .inbox-card h3 {
+          overflow-wrap: break-word;
+          word-break: normal;
+          hyphens: none;
+        }
+      `}</style>
       <div className="inbox-toolbar">
         <span role="status">
           {busy ? (
@@ -305,11 +382,108 @@ function Queue({
       {data && (
         <>
           <Digest digest={data.digest} />
+          {data.requests.length > 0 && (
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <div
+                className="rooms-kind-filters"
+                role="group"
+                aria-label="Filter requests by status"
+              >
+                {STATUS_FILTERS.map((f) => {
+                  const count = data.requests.filter(
+                    (r) =>
+                      matchesStatusFilter(r.status, f.id) &&
+                      (!projectFilter || r.projectId === projectFilter) &&
+                      (priorityFilter === 'all' ||
+                        r.priority === priorityFilter),
+                  ).length
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className="rooms-pill"
+                      aria-pressed={statusFilter === f.id}
+                      onClick={() => setStatusFilter(f.id)}
+                    >
+                      {f.label} ({count})
+                    </button>
+                  )
+                })}
+              </div>
+              {projectOptions.length > 0 && (
+                <select
+                  aria-label="Filter requests by project"
+                  value={projectFilter}
+                  onChange={(e) => setProjectFilter(e.target.value)}
+                  style={{
+                    width: 'auto',
+                    minWidth: 150,
+                    height: 34,
+                    padding: '0 10px',
+                    borderRadius: 8,
+                  }}
+                >
+                  <option value="">All projects</option>
+                  {projectOptions.map(([id, name]) => (
+                    <option key={id} value={id}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <select
+                aria-label="Filter requests by priority"
+                value={priorityFilter}
+                onChange={(e) =>
+                  setPriorityFilter(
+                    e.target.value as OwnerInboxRequest['priority'] | 'all',
+                  )
+                }
+                style={{
+                  width: 'auto',
+                  minWidth: 135,
+                  height: 34,
+                  padding: '0 10px',
+                  borderRadius: 8,
+                }}
+              >
+                <option value="all">All priorities</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="normal">Normal</option>
+                <option value="low">Low</option>
+              </select>
+              {hasFilters && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ minHeight: 30, padding: '4px 10px', fontSize: 12 }}
+                  onClick={() => {
+                    setStatusFilter('all')
+                    setProjectFilter('')
+                    setPriorityFilter('all')
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
           {data.requests.length === 0 && (
             <p className="empty">No owner requests.</p>
           )}
+          {data.requests.length > 0 && filteredRequests.length === 0 && (
+            <p className="empty">No owner requests match the current filters.</p>
+          )}
           <div className="inbox-projects">
-            {projectGroups(data.requests).map((group) => (
+            {projectGroups(filteredRequests).map((group) => (
               <section className="inbox-project" key={group[0].projectId}>
                 <h2>
                   {group[0].projectName}
@@ -331,6 +505,53 @@ function Queue({
               </section>
             ))}
           </div>
+          {data.receipts.length > 0 && (
+            <details className="inbox-card" open>
+              <summary
+                style={{
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  listStyle: 'revert',
+                }}
+              >
+                <ReceiptText aria-hidden="true" style={{ width: 15, height: 15 }} />
+                Resolved receipts ({data.receipts.length})
+              </summary>
+              <div style={{ display: 'grid', gap: 10, marginTop: 12 }}>
+                {data.receipts.map((rec) => {
+                  const req = requestById.get(rec.requestId)
+                  const optionLabel = req?.options.find(
+                    (o) => o.id === rec.optionId,
+                  )?.label
+                  return (
+                    <div className="inbox-receipt" key={rec.receiptId}>
+                      <strong>
+                        <ReceiptText aria-hidden="true" />{' '}
+                        {req?.title ?? rec.requestId} ·{' '}
+                        <Timestamp value={rec.recordedAt} />
+                      </strong>
+                      <p>
+                        {rec.actor}
+                        {optionLabel ? ` · ${optionLabel}` : ''} ·{' '}
+                        <code>{rec.receiptId}</code>
+                      </p>
+                      <p>{rec.summary}</p>
+                      {rec.resumeCommandId ? (
+                        <strong className="inbox-good">
+                          <CheckCircle2 aria-hidden="true" /> Work resumed once
+                        </strong>
+                      ) : (
+                        <small>No resume dispatched</small>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </details>
+          )}
         </>
       )}
       {decision && (

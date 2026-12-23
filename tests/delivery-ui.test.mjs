@@ -293,3 +293,135 @@ test('recordVerdict forwards server-valid payload and surfaces HTTP 422 detail',
       err.message === 'dam/peer-review requires 2 eligible approvals.',
   )
 })
+
+test('delivery UI decomposition defines stage filter, manual disclosure, and non-redundant Sync CI banner helper', async () => {
+  const { readFileSync } = await import('node:fs')
+  const ts = (await import('typescript')).default
+  const vm = await import('node:vm')
+
+  const read = (rel) => readFileSync(new URL(`../src/delivery/${rel}`, import.meta.url), 'utf8')
+  const deliverySrc = read('Delivery.tsx')
+  const traceListSrc = read('TraceList.tsx')
+  const traceDetailSrc = read('TraceDetail.tsx')
+  const candidateSrc = read('CandidateCard.tsx')
+  const verdictSrc = read('VerdictRow.tsx')
+  const receiptSrc = read('ReceiptList.tsx')
+
+  // Slim Delivery.tsx imports all decomposed modules.
+  assert.match(deliverySrc, /from '\.\/TraceList\.tsx'/)
+  assert.match(deliverySrc, /from '\.\/TraceDetail\.tsx'/)
+  assert.match(traceDetailSrc, /from '\.\/CandidateCard\.tsx'/)
+  assert.match(traceDetailSrc, /from '\.\/ReceiptList\.tsx'/)
+  assert.match(candidateSrc, /from '\.\/VerdictRow\.tsx'/)
+  assert.ok(verdictSrc.includes('export function VerdictRow'))
+  assert.ok(receiptSrc.includes('export function ReceiptList'))
+
+  // Manual/harness forms and raw merge_service pickers are gated behind collapsed disclosure.
+  assert.match(deliverySrc, /Manual \/ developer registration/)
+  assert.match(traceDetailSrc, /Manual \/ developer registration/)
+  assert.ok(
+    !deliverySrc.includes('delivery-manual-disclosure" open') &&
+      !deliverySrc.includes('delivery-manual-disclosure open'),
+    'Delivery manual disclosure must start collapsed',
+  )
+  assert.ok(
+    !traceDetailSrc.includes('delivery-manual-disclosure" open') &&
+      !traceDetailSrc.includes('delivery-manual-disclosure open'),
+    'TraceDetail manual disclosure must start collapsed',
+  )
+  // TraceActions should not render a visible raw Actor <select>.
+  const traceActionsBlock = traceDetailSrc.match(
+    /export function TraceActions[\s\S]*?\nexport function TraceDetail/,
+  )?.[0]
+  assert.ok(traceActionsBlock, 'TraceActions block not found')
+  assert.ok(
+    !traceActionsBlock.includes('<select'),
+    'TraceActions must not expose raw merge_service actor pickers outside manual disclosure',
+  )
+
+  // Stage filter helper behavior tested directly via transpiled pure function.
+  const filterFnSrc = traceListSrc.match(
+    /export function filterTracesByStage[\s\S]*?\n\}/,
+  )?.[0]
+  assert.ok(filterFnSrc, 'filterTracesByStage not found in TraceList.tsx')
+  const transpiledFilter = ts.transpileModule(
+    filterFnSrc.replace('export ', ''),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+  ).outputText
+  const filterTracesByStage = vm.runInNewContext(`(function(){ ${transpiledFilter}; return filterTracesByStage })()`)
+  const sampleTraces = [
+    { changeId: 't1', stage: 'spec_pr' },
+    { changeId: 't2', stage: 'implementation_pr' },
+    { changeId: 't3', stage: 'merge_queue' },
+    { changeId: 't4', stage: 'archived' },
+    { changeId: 't5', stage: 'rolled_back' },
+  ]
+  assert.equal(filterTracesByStage(sampleTraces, 'all').length, 5)
+  assert.deepEqual(
+    filterTracesByStage(sampleTraces, 'merge_queue').map((t) => t.changeId),
+    ['t3'],
+  )
+  assert.deepEqual(
+    filterTracesByStage(sampleTraces, 'archived').map((t) => t.changeId),
+    ['t4'],
+  )
+  assert.deepEqual(
+    filterTracesByStage(sampleTraces, 'rolled_back').map((t) => t.changeId),
+    ['t5'],
+  )
+
+  // Stage filter options include all required labels.
+  for (const label of [
+    'All stages',
+    'deliveryStageLabels.spec_pr',
+    'deliveryStageLabels.implementation_pr',
+    'deliveryStageLabels.merge_queue',
+    'deliveryStageLabels.archived',
+    'deliveryStageLabels.rolled_back',
+  ]) {
+    assert.ok(traceListSrc.includes(label), `Missing stage option ${label}`)
+  }
+
+  // formatCiSyncBanner avoids duplicating "(N checks)" when summary already contains check counts.
+  const ciFnSrc = candidateSrc.match(
+    /export function formatCiSyncBanner[\s\S]*?\n\}/,
+  )?.[0]
+  assert.ok(ciFnSrc, 'formatCiSyncBanner not found in CandidateCard.tsx')
+  const transpiledCi = ts.transpileModule(
+    ciFnSrc.replace('export ', ''),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+  ).outputText
+  const formatCiSyncBanner = vm.runInNewContext(`(function(){ ${transpiledCi}; return formatCiSyncBanner })()`)
+  assert.equal(
+    formatCiSyncBanner('CI passed (2/2 checks completed successfully).', 2, false),
+    'CI passed (2/2 checks completed successfully).',
+  )
+  assert.equal(
+    formatCiSyncBanner('CI passed (2/2 checks completed successfully).', 2, true),
+    'CI passed (2/2 checks completed successfully). PR state updated.',
+  )
+  assert.equal(
+    formatCiSyncBanner('CI failed (1/2): build (failure)', 2, false),
+    'CI failed (1/2): build (failure)',
+  )
+  assert.equal(
+    formatCiSyncBanner('CI status could not be determined (2 checks).', 2, false),
+    'CI status could not be determined (2 checks).',
+  )
+  assert.equal(
+    formatCiSyncBanner('All workflows green', 2, false),
+    'All workflows green (2 checks)',
+  )
+  assert.equal(
+    formatCiSyncBanner('Single workflow green', 1, true),
+    'Single workflow green (1 check) — PR state updated.',
+  )
+  assert.ok(
+    candidateSrc.includes('formatCiSyncBanner(ciSync.summary, ciSync.checkCount)'),
+    'CandidateCard TechDetails must use formatCiSyncBanner',
+  )
+  assert.ok(
+    deliverySrc.includes('formatCiSyncBanner('),
+    'Delivery handleSyncCi must use formatCiSyncBanner',
+  )
+})

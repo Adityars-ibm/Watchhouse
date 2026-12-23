@@ -7,9 +7,14 @@ import type {
   RegistryPlanDiff,
 } from '../../contracts/registry-v1.ts'
 import { registryClient, RegistryError } from '../registry/client.ts'
-import { Editor, title, type Edit } from '../registry/Editors.tsx'
-import { Comparison, Policies } from '../registry/Comparison.tsx'
+import { applyEnabled } from '../registry/validation.ts'
 import { Pixel } from '../office/presentation.tsx'
+
+function roleLabel(value: string): string {
+  return value === 'qa' || value === 'ui'
+    ? value.toUpperCase()
+    : value.replaceAll('_', ' ').replace(/^./, (x) => x.toUpperCase())
+}
 
 export function Team({
   home,
@@ -28,11 +33,11 @@ export function Team({
   const [api] = useState(() => registryClient(controller.signal))
   const [snapshot, load] = useState<RegistrySnapshot>()
   const [draft, stage] = useState<RegistryPlanRequest>()
-  const [edit, open] = useState<Edit>()
   const [plan, preview] = useState<RegistryPlanDiff | null>(null)
   const [key, setKey] = useState('')
   const [error, fail] = useState('')
   const [busy, work] = useState(false)
+
   async function run(fn: () => Promise<void>) {
     fail('')
     work(true)
@@ -57,6 +62,7 @@ export function Team({
       work(false)
     }
   }
+
   useEffect(() => {
     void run(async () => {
       const snap = await api.load()
@@ -73,6 +79,7 @@ export function Team({
     })
     return () => controller.abort()
   }, [])
+
   const project = draft?.projects.find((p) => p.id === home.id)
   const desk =
     draft?.bindings.filter(
@@ -91,6 +98,8 @@ export function Team({
     ui ? 'UI' : 'Backend',
     'QA',
   ]
+  const canApply = applyEnabled(plan)
+
   return (
     <div className="registry intake-team">
       <p>Suggested roles for {home.name}</p>
@@ -118,21 +127,16 @@ export function Team({
           )}
           <h3>Desk preview · {desk.length} assigned</h3>
           {desk.map((b, i) => (
-            <button
-              className="intake-desk"
-              disabled={busy}
-              key={b.bindingId}
-              onClick={() => open({ kind: 'binding', item: b })}
-            >
+            <div className="intake-desk" key={b.bindingId}>
               <Pixel look={i % 10} />
               <span>
                 {draft.profiles.find((p) => p.id === b.profileId)?.name} ·{' '}
-                {title(b.role)}
+                {roleLabel(b.role)}
                 <small>
                   {b.flavour.label} · {b.reviewMode}
                 </small>
               </span>
-            </button>
+            </div>
           ))}
           {!snapshot.discoveredAgents.length && (
             <p>
@@ -140,33 +144,11 @@ export function Team({
               assigning profiles.
             </p>
           )}
-          <div className="intake-actions">
-            <button
-              className="btn"
-              disabled={busy}
-              onClick={() => open({ kind: 'profile' })}
-            >
-              New profile
-            </button>
-            <button
-              className="btn"
-              disabled={
-                busy ||
-                !draft.profiles.length ||
-                !snapshot.discoveredAgents.length
-              }
-              onClick={() => open({ kind: 'binding' })}
-            >
-              Assign profile
-            </button>
-            <button
-              className="btn"
-              disabled={busy}
-              onClick={() => open({ kind: 'project', item: project })}
-            >
-              Edit permissions and limits
-            </button>
-          </div>
+          <p>
+            Need to create profiles, assign agents individually, edit
+            permissions or limits, or inspect a full dry-run diff? Use the
+            Registry tab.
+          </p>
           <details>
             <summary>How much can agents do?</summary>
             {[
@@ -181,51 +163,71 @@ export function Team({
               </p>
             ))}
             <p>
-              For planning, allow the plan action, choose optional limits and allow two concurrent runs.
+              For planning, allow the plan action, choose optional limits and
+              allow two concurrent runs.
             </p>
           </details>
           {key && (
-            <>
-              <Comparison
-                plan={plan}
-                busy={busy}
-                dryRun={() =>
-                  void run(async () => preview(await api.plan(draft)))
-                }
-                apply={() =>
-                  void run(async () => {
-                    await api.apply({ ...draft, idempotencyKey: key }, plan)
-                    close()
-                  })
-                }
-              />
-              <Policies
-                draft={draft}
-                previews={plan?.effectivePreviews ?? []}
-              />
-            </>
-          )}
-          {edit && (
-            <Editor
-              edit={edit}
-              draft={draft}
-              snapshot={snapshot}
-              close={() => open(undefined)}
-              stage={(next) => {
-                stage(next)
-                preview(null)
-                open(undefined)
-                setKey(crypto.randomUUID())
-              }}
-            />
+            <div className="intake-fact">
+              <strong>
+                Starter team staged · {desk.length} assigned · Develop (L2)
+              </strong>
+              <p>
+                Validate the draft below to apply it now, or open Registry to
+                inspect full policy previews and diffs.
+              </p>
+              {plan && (
+                <>
+                  <p>
+                    {!plan.hasChanges
+                      ? 'No changes detected.'
+                      : canApply
+                        ? `Ready to apply (revision ${plan.baseRevision} → ${plan.targetRevision}).`
+                        : 'Apply blocked — fix the issues below or review in Registry.'}
+                  </p>
+                  {plan.violations.length > 0 && (
+                    <ul>
+                      {plan.violations.map((v, i) => (
+                        <li key={`${v.code}-${i}`}>{v.message}</li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
+              <div className="intake-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => preview(await api.plan(draft)))
+                  }
+                >
+                  Dry-run plan
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy || !canApply}
+                  onClick={() =>
+                    void run(async () => {
+                      await api.apply({ ...draft, idempotencyKey: key }, plan)
+                      close()
+                    })
+                  }
+                >
+                  Apply starter team
+                </button>
+              </div>
+            </div>
           )}
         </>
       )}
       <div className="intake-actions">
-        <button className="btn" onClick={close}>
+        <button type="button" className="btn" onClick={close}>
           {key ? 'Discard draft' : 'Skip for now'}
         </button>
-        <button className="btn" onClick={registry}>
+        <button type="button" className="btn" onClick={registry}>
           Open Registry
         </button>
       </div>

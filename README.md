@@ -2,6 +2,22 @@
 
 Control room for running a reusable team of AI agents across isolated projects — using either **local Bob Shell** or **remote DAM** — from project intake and planning rooms through specs, prototypes, independent peer review, and GitHub delivery.
 
+## Quick Start
+
+Requires **Node.js `22.15+`** and **npm**. No `.env` file or external tokens are needed to get started.
+
+```sh
+git clone https://github.com/Adityars-ibm/Watchhouse.git && cd Watchhouse && npm ci && npm start
+```
+
+1. Open `http://127.0.0.1:5173`.
+2. Click **Sign in** and paste the owner secret printed in your terminal.
+3. Click **Add project** (start from an idea with zero extra config, or import from GitHub).
+
+`npm start` (also available as `npm run dev:all`) verifies your Node version, auto-detects local Bob Shell (`bob` on `PATH`) or starts in **Observe mode**, generates a session secret when one isn't already configured, prints your UI/API URLs and secret in a startup banner, and runs both API (`http://127.0.0.1:8787`) and UI (`http://127.0.0.1:5173`) together. Press `Ctrl+C` to stop both cleanly.
+
+Want to explore the UI first without signing in or connecting an agent runtime? Switch **Live** → **Fixture** in the top bar.
+
 ![Watchhouse office](docs/office.png)
 
 ## What You Can Do
@@ -15,37 +31,19 @@ Control room for running a reusable team of AI agents across isolated projects �
 
 ---
 
-## Quick Start
+## Setup Guides
 
-### Prerequisites
-
-- **Node.js `22.15+`** and **npm**
-- **Agent runtime** (pick one or both):
-  - **Local Bob Shell:** Signed-in `bob` CLI on your machine (default when `DAM_SERVER` is not set).
-  - **Remote DAM:** Signed-in `dam` CLI (`dam auth login`) or a `DAM_TOKEN`, plus your `DAM_SERVER` URL.
-- **Optional:** Authenticated `gh` CLI for GitHub delivery actions, and `openspec` CLI on `PATH` if using Manager spec validation.
-
-### Install & Run
+If you want to customize runtimes, workspaces, GitHub access, or Manager mode, copy the template first:
 
 ```sh
-npm ci
-cp .env.example .env   # optional — edit for DAM, GitHub, or custom Bob workspaces
-npm run dev:all
+cp .env.example .env
 ```
 
-This starts the loopback API (`http://127.0.0.1:8787`) and the UI (`http://127.0.0.1:5173`). *(You can also run `npm run server:live` and `npm run dev` in separate terminals.)*
-
-1. Open `http://127.0.0.1:5173`.
-2. Sign in with `WATCHHOUSE_OWNER_SECRET`. If you didn't set one in `.env`, the API prints a temporary secret once in the terminal at startup.
-3. Want to explore the UI first without signing in or connecting an agent runtime? Switch **Live** → **Fixture** in the top bar.
-
----
-
-## Setup Guides
+*(You can also run `npm run server:live` and `npm run dev` in separate terminals.)*
 
 ### Option A: Local Bob Shell (Fastest Setup)
 
-No remote server required. Make sure the `bob` CLI is signed in locally, then start `npm run dev:all` without setting `DAM_SERVER` (or set `WATCHHOUSE_PROVIDER=bob`).
+No remote server required. Make sure the `bob` CLI is signed in locally, then run `npm start` without setting `DAM_SERVER` — Watchhouse automatically detects `bob` on `PATH` and selects `WATCHHOUSE_PROVIDER=bob`.
 
 By default, Watchhouse exposes `bob-manager`, `bob-researcher`, `bob-builder`, and `bob-reviewer` (plus `bob-architect` when Manager mode is enabled). To map projects to local directories and restrict where Bob can run, add to `.env`:
 
@@ -57,6 +55,8 @@ WATCHHOUSE_BOB_ALLOWED_ROOTS=/abs/path/to/workspaces,/abs/path/to/repo
 ```
 
 ### Option B: Remote DAM
+
+Requires a signed-in `dam` CLI (`dam auth login`) or a `DAM_TOKEN`, plus your `DAM_SERVER` URL.
 
 1. Add `DAM_SERVER=https://<your-dam-host>` to `.env` and make sure `dam auth login` is active (or set `DAM_TOKEN`).
 2. **Read-only observation** works out of the box. To map pre-existing DAM agents at startup, create an untracked `bindings.local.json` and set `WATCHHOUSE_BINDINGS_FILE=bindings.local.json`:
@@ -130,10 +130,10 @@ WATCHHOUSE_BOB_ALLOWED_ROOTS=/abs/path/to/workspaces,/abs/path/to/repo
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
-| `WATCHHOUSE_OWNER_SECRET` | Owner sign-in secret (min 16 chars) | Generated & printed once at startup |
+| `WATCHHOUSE_OWNER_SECRET` | Owner sign-in secret (min 16 chars) | Generated (`wh-...`) & printed in startup banner |
 | `WATCHHOUSE_DB_PATH` | SQLite database file path | `watchhouse.local.sqlite` |
 | `WATCHHOUSE_API_PORT` / `WATCHHOUSE_DEV_PORT` | Loopback API & Vite ports (`127.0.0.1` only) | `8787` / `5173` |
-| `WATCHHOUSE_PROVIDER` | Default runtime (`bob` or `dam`) | `dam` if `DAM_SERVER` set, else `bob` |
+| `WATCHHOUSE_PROVIDER` | Default runtime (`bob` or `dam`) | `dam` if `DAM_SERVER` set, `bob` if `bob` CLI found, else Observe mode |
 | `WATCHHOUSE_DISABLE_BOB` | Set `1` to disable local Bob Shell | unset |
 | `WATCHHOUSE_BOB_AGENTS` | Comma-separated Bob agent IDs | `bob-manager,bob-researcher,bob-builder,bob-reviewer` |
 | `WATCHHOUSE_BOB_WORKSPACE_ROOT` / `WATCHHOUSE_BOB_PROJECT_WORKSPACES` / `WATCHHOUSE_BOB_ALLOWED_ROOTS` | Bob working directory & path allowlist config | unset |
@@ -153,7 +153,7 @@ See `.env.example` for the full template (including polling/timeout tuning).
 ## Useful Commands
 
 ```sh
-npm run dev:all           # Run API + UI together
+npm start                 # Run API + UI together (alias: npm run dev:all)
 npm test                  # Run test suite (requires `openspec` CLI on PATH for manager spec tests)
 npm run typecheck:server  # Type-check backend
 npm run build             # Type-check frontend & build production bundle
