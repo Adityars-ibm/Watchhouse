@@ -580,3 +580,51 @@ test('BobRunProvider uses resolveProjectWorkspace for managed worktrees and inje
   assert.equal(calls.length, 2)
   assert.equal(calls[1].env, undefined)
 })
+
+test('bootstrapWorkspace redirects package manager caches and UV_PROJECT_ENVIRONMENT into base env dir', async (t) => {
+  const db = createMemoryDb(t)
+  const { bareDir } = createLocalBareRepo(t)
+  const workspaceRoot = makeTempDir(t, 'wh-cache-ws-')
+
+  await cloneAndInspectWorkspace(db, {
+    projectId: 'proj-cache',
+    repoFullName: 'acme/cache-demo',
+    workspaceRoot,
+    remoteUrlOverride: bareDir,
+  })
+
+  const boot = await bootstrapWorkspace(db, {
+    projectId: 'proj-cache',
+    repoFullName: 'acme/cache-demo',
+    workspaceRoot,
+    approved: true,
+    setupCommand: [
+      'mkdir -p "$UV_PROJECT_ENVIRONMENT/bin" "$UV_CACHE_DIR" "$PIP_CACHE_DIR" "$npm_config_cache" "$XDG_CACHE_HOME"',
+      'echo ok > "$UV_CACHE_DIR/probe"',
+      'echo ok > "$PIP_CACHE_DIR/probe"',
+      'echo ok > "$npm_config_cache/probe"',
+      'echo ok > "$XDG_CACHE_HOME/probe"',
+      'printf "UV_PROJECT_ENVIRONMENT=%s\\nXDG_CACHE_HOME=%s\\nUV_CACHE_DIR=%s\\nPIP_CACHE_DIR=%s\\nnpm_config_cache=%s\\n" "$UV_PROJECT_ENVIRONMENT" "$XDG_CACHE_HOME" "$UV_CACHE_DIR" "$PIP_CACHE_DIR" "$npm_config_cache"',
+    ].join(' && '),
+    sandboxMode: 'stripped_env',
+  })
+
+  assert.equal(boot.status, 'ready', boot.lastLog ?? boot.lastError ?? '')
+  assert.equal(boot.baseEnvReadonly, true)
+
+  const expectedBaseDir = join(resolve(workspaceRoot), 'envs', 'proj-cache', 'base')
+  const expectedCacheDir = join(expectedBaseDir, '.cache')
+  const expectedVenvDir = join(expectedBaseDir, '.venv')
+
+  assert.equal(boot.baseEnvPath, expectedVenvDir)
+  assert.ok(boot.lastLog.includes(`UV_PROJECT_ENVIRONMENT=${expectedVenvDir}`))
+  assert.ok(boot.lastLog.includes(`XDG_CACHE_HOME=${expectedCacheDir}`))
+  assert.ok(boot.lastLog.includes(`UV_CACHE_DIR=${join(expectedCacheDir, 'uv')}`))
+  assert.ok(boot.lastLog.includes(`PIP_CACHE_DIR=${join(expectedCacheDir, 'pip')}`))
+  assert.ok(boot.lastLog.includes(`npm_config_cache=${join(expectedCacheDir, 'npm')}`))
+
+  // Cache directory must remain writable even after base/.venv is locked read-only.
+  const reWriteFile = join(expectedCacheDir, 'uv', 'rewrite-check')
+  writeFileSync(reWriteFile, 'still-writable', 'utf8')
+  assert.equal(readFileSync(reWriteFile, 'utf8'), 'still-writable')
+})
