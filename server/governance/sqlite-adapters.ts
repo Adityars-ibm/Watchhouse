@@ -27,7 +27,7 @@ import {
 } from '../../contracts/governance-v1.ts'
 import type { RegistryRole } from '../../contracts/registry-v1.ts'
 import type { EvaluationRepository } from '../evaluations/service.ts'
-import type { GovernanceStore } from '../store/governance-store.ts'
+import { redactSensitiveValue, type GovernanceStore } from '../store/governance-store.ts'
 import type {
   GovernanceControlStore,
   GovernanceExportStore,
@@ -540,7 +540,8 @@ export function createSqliteEvaluationRepository(
           updated_at = excluded.updated_at,
           approved_by = excluded.approved_by,
           published_at = excluded.published_at,
-          ledger_event_id = excluded.ledger_event_id`,
+          ledger_event_id = excluded.ledger_event_id
+        WHERE evaluation_rubrics.project_id = excluded.project_id`,
       ).run(
         rubric.id,
         rubric.projectId,
@@ -610,16 +611,37 @@ export function createSqliteEvaluationRepository(
         ledgerEventId: record.ledgerEventId,
         idempotencyKey: replayKey,
       })
+      const pristineSnapshot = { ...record, disputes: [], corrections: [] }
+      db.prepare(
+        `UPDATE agent_evaluations
+         SET original_snapshot_json = COALESCE(original_snapshot_json, ?)
+         WHERE project_id = ? AND id = ?`,
+      ).run(JSON.stringify(pristineSnapshot), record.projectId, record.id)
     },
 
     updateEvaluation(record) {
-      const key = scopedKey(record.projectId, record.id)
-      if (!originalSnapshots.has(key)) {
-        const existing = this.getEvaluation(record.projectId, record.id)
-        if (existing) {
+      const existing = this.getEvaluation(record.projectId, record.id)
+      const originalSnapshotJson = existing ? JSON.stringify(existing) : null
+      if (existing) {
+        const key = scopedKey(record.projectId, record.id)
+        if (!originalSnapshots.has(key)) {
           originalSnapshots.set(key, structuredClone(existing))
         }
       }
+      const redactedDimensions = redactSensitiveValue(record.dimensions, 'dimensions').value
+      const redactedWithheld =
+        record.scoreWithheldReason !== null
+          ? redactSensitiveValue(record.scoreWithheldReason, 'scoreWithheldReason').value
+          : null
+      const redactedCalibration =
+        record.calibrationNote !== null
+          ? redactSensitiveValue(record.calibrationNote, 'calibrationNote').value
+          : null
+      const redactedExcluded = redactSensitiveValue(
+        record.excludedDimensions,
+        'excludedDimensions',
+      ).value
+
       db.prepare(
         `UPDATE agent_evaluations
          SET status = ?,
@@ -629,17 +651,19 @@ export function createSqliteEvaluationRepository(
              score_withheld_reason = ?,
              dimensions_json = ?,
              scoring_mode = ?,
-             calibration_note = ?
+             calibration_note = ?,
+             original_snapshot_json = COALESCE(original_snapshot_json, ?)
          WHERE project_id = ? AND id = ?`,
       ).run(
         record.status,
         record.evidenceCoveragePercent,
-        JSON.stringify(record.excludedDimensions),
+        JSON.stringify(redactedExcluded),
         record.normalizedTotalScore,
-        record.scoreWithheldReason,
-        JSON.stringify(record.dimensions),
+        redactedWithheld,
+        JSON.stringify(redactedDimensions),
         record.scoringMode,
-        record.calibrationNote,
+        redactedCalibration,
+        originalSnapshotJson,
         record.projectId,
         record.id,
       )
@@ -650,34 +674,29 @@ export function createSqliteEvaluationRepository(
     },
 
     getOriginalEvaluation(projectId, evaluationId) {
+      const row = db
+        .prepare(
+          'SELECT original_snapshot_json FROM agent_evaluations WHERE project_id = ? AND id = ? LIMIT 1',
+        )
+        .get(projectId, evaluationId) as { original_snapshot_json: string | null } | undefined
+      if (!row) return null
+      if (row.original_snapshot_json) {
+        try {
+          const parsed = JSON.parse(row.original_snapshot_json) as EvaluationRecord
+          return {
+            ...parsed,
+            corrections: [],
+          }
+        } catch {
+          // Fall through to in-memory cache / current record if JSON is corrupted.
+        }
+      }
+
       const key = scopedKey(projectId, evaluationId)
       const cached = originalSnapshots.get(key)
       if (cached) return structuredClone(cached)
 
-      const current = governanceStore.getEvaluation(projectId, evaluationId)
-      if (!current) return null
-      const corrections = governanceStore.listEvaluationCorrections(projectId, evaluationId)
-      if (corrections.length === 0) return current
-
-      // Reconstruct pre-correction baseline from the earliest correction delta after restart.
-      const first = corrections[0]
-      const reversedDims = current.dimensions.map((dim) => {
-        const delta = first.changedDimensions.find((d) => d.key === dim.key)
-        if (!delta) return dim
-        return {
-          ...dim,
-          rawScore: delta.previousRawScore,
-          status: delta.previousStatus,
-        }
-      })
-      return {
-        ...current,
-        status: first.previousStatus,
-        normalizedTotalScore: first.previousTotalScore,
-        dimensions: reversedDims,
-        scoringMode: 'deterministic',
-        corrections: [],
-      }
+      return governanceStore.getEvaluation(projectId, evaluationId)
     },
 
     findEvaluationByReplayKey(projectId, replayKey) {
@@ -731,6 +750,57 @@ export function createSqliteEvaluationRepository(
 
     listCorrections(projectId, evaluationId) {
       return governanceStore.listEvaluationCorrections(projectId, evaluationId)
+    },
+
+    findPublishedRubricByIdempotencyKey(projectId, rubricId, idempotencyKey) {
+      const rubric = this.getRubric(projectId, rubricId)
+      if (!rubric) return null
+      const ledgerKey = `rubric-publish:${projectId}:${rubricId}:v${rubric.version}:${idempotencyKey}`
+      const row = db
+        .prepare(
+          `SELECT id FROM ledger_events
+           WHERE project_id = ? AND source = 'evaluations' AND action = 'rubric.published'
+             AND idempotency_key = ?
+           LIMIT 1`,
+        )
+        .get(projectId, ledgerKey) as { id: string } | undefined
+      return row ? rubric : null
+    },
+
+    findDisputeByIdempotencyKey(projectId, evaluationId, idempotencyKey) {
+      const ledgerKey = `eval-dispute:${projectId}:${evaluationId}:${idempotencyKey}`
+      const row = db
+        .prepare(
+          `SELECT payload_json FROM ledger_events
+           WHERE project_id = ? AND source = 'evaluations' AND action = 'evaluation.disputed'
+             AND idempotency_key = ?
+           LIMIT 1`,
+        )
+        .get(projectId, ledgerKey) as { payload_json: string | null } | undefined
+      if (!row?.payload_json) return null
+      let disputeId = ''
+      try {
+        const parsed = JSON.parse(row.payload_json) as { disputeId?: unknown }
+        if (typeof parsed.disputeId === 'string') disputeId = parsed.disputeId
+      } catch {
+        return null
+      }
+      if (!disputeId) return null
+      const disputes = this.listDisputes(projectId, evaluationId)
+      return disputes.find((d) => d.id === disputeId) ?? null
+    },
+
+    findCorrectionByIdempotencyKey(projectId, evaluationId, idempotencyKey) {
+      const row = db
+        .prepare(
+          `SELECT id FROM evaluation_corrections
+           WHERE project_id = ? AND evaluation_id = ? AND idempotency_key = ?
+           LIMIT 1`,
+        )
+        .get(projectId, evaluationId, idempotencyKey) as { id: string } | undefined
+      if (!row) return null
+      const corrections = governanceStore.listEvaluationCorrections(projectId, evaluationId)
+      return corrections.find((c) => c.id === row.id) ?? null
     },
   }
 }

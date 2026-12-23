@@ -584,6 +584,19 @@ export function sanitizeAndMaskEvent(
     }
   }
 
+  const actorIdRes = redactSensitiveText(event.actor.actorId, 200)
+  if (actorIdRes.redacted) redactedSet.add('actor.actorId')
+  const actorDisplayRes =
+    event.actor.displayName !== undefined && event.actor.displayName !== null
+      ? redactSensitiveText(event.actor.displayName, 200)
+      : null
+  if (actorDisplayRes?.redacted) redactedSet.add('actor.displayName')
+  const safeActor: LedgerActor = {
+    actorId: actorIdRes.text,
+    actorKind: event.actor.actorKind,
+    ...(actorDisplayRes !== null ? { displayName: actorDisplayRes.text } : {}),
+  }
+
   if (masked) {
     const safePayload: Record<string, unknown> = { blindMasked: true }
     if (event.payload) {
@@ -606,6 +619,7 @@ export function sanitizeAndMaskEvent(
       blindMasked: true,
       event: {
         ...event,
+        actor: safeActor,
         summary: BLIND_MASKED_SUMMARY,
         statedRationale: null,
         evidenceRefs: safeRefs,
@@ -630,6 +644,7 @@ export function sanitizeAndMaskEvent(
     blindMasked: false,
     event: {
       ...event,
+      actor: safeActor,
       summary: summaryRes.text,
       statedRationale,
       evidenceRefs: sanitizeEvidenceRefs(event.evidenceRefs),
@@ -1191,8 +1206,15 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       const projectId = safeId(input.projectId, 'projectId')
       const idempotencyKey = nonEmptyString(input.idempotencyKey, 'idempotencyKey', 200)
       const action = nonEmptyString(input.action, 'action', 160)
-      const summaryRes = redactSensitiveText(nonEmptyString(input.summary, 'summary', 600), 600)
-      const redactedFields = new Set<string>()
+      if (typeof input.summary !== 'string' || input.summary.trim().length === 0) {
+        throw new GovernanceRequestError('summary must be a non-empty string')
+      }
+      const summaryRes = redactSensitiveText(input.summary, 600)
+      const redactedFields = new Set<string>(
+        Array.isArray(input.redactedFields)
+          ? input.redactedFields.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+          : [],
+      )
       if (summaryRes.redacted) redactedFields.add('summary')
 
       let statedRationale: string | null = null
@@ -1204,13 +1226,14 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       const payloadRes = sanitizeRecord(input.payload, 'payload')
       for (const f of payloadRes.redactedFields) redactedFields.add(f)
 
+      const redactedList = [...redactedFields].sort()
       const gap: LedgerGapMarker | null =
         input.gap ??
-        (redactedFields.size > 0
+        (redactedList.length > 0
           ? {
               code: 'redacted_secret',
-              field: [...redactedFields][0],
-              message: `Sensitive field(s) removed prior to ledger write: ${[...redactedFields].join(', ')}.`,
+              field: redactedList[0],
+              message: `Sensitive field(s) removed prior to ledger write: ${redactedList.join(', ')}.`,
             }
           : null)
 
@@ -1226,6 +1249,7 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
         evidenceRefs: sanitizeEvidenceRefs(input.evidenceRefs),
         gap,
         payload: payloadRes.sanitized,
+        ...(redactedList.length > 0 ? { redactedFields: redactedList } : {}),
       })
 
       const revealed = collectRevealedRoomIds(projectId)
@@ -1588,6 +1612,9 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
         if (Number.isNaN(parsedMs)) {
           throw new GovernanceRequestError('expiresAt must be a valid ISO timestamp')
         }
+        if (parsedMs <= clock()) {
+          throw new GovernanceRequestError('expiresAt must be in the future')
+        }
         expiresAt = new Date(parsedMs).toISOString()
       }
 
@@ -1682,6 +1709,10 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       }
       if (actor.actorKind === 'owner') {
         assertOwnerAuthorized(actor.actorId, existing.projectId)
+      }
+
+      if (existing.status === 'revoked') {
+        return { grant: stripGrantSecrets(existing), ledgerEventId: '' }
       }
 
       const revokedAt = existing.revokedAt ?? nowIso()

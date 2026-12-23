@@ -41,6 +41,7 @@ import {
 } from '../../contracts/governance-v1.ts'
 import type { RegistryRole } from '../../contracts/registry-v1.ts'
 import {
+  RUBRIC_DIMENSION_ORDER,
   RubricValidationError,
   createDefaultRoleRubric,
   seedDefaultRoleRubrics,
@@ -121,6 +122,21 @@ export interface EvaluationRepository {
   listDisputes(projectId: string, evaluationId?: string): EvaluationDispute[]
   saveCorrection(correction: EvaluationCorrection): void
   listCorrections(projectId: string, evaluationId?: string): EvaluationCorrection[]
+  findPublishedRubricByIdempotencyKey?(
+    projectId: string,
+    rubricId: string,
+    idempotencyKey: string,
+  ): EvaluationRubric | null
+  findDisputeByIdempotencyKey?(
+    projectId: string,
+    evaluationId: string,
+    idempotencyKey: string,
+  ): EvaluationDispute | null
+  findCorrectionByIdempotencyKey?(
+    projectId: string,
+    evaluationId: string,
+    idempotencyKey: string,
+  ): EvaluationCorrection | null
 }
 
 function clone<T>(value: T): T {
@@ -325,7 +341,7 @@ export function computeEvidenceHash(input: {
   criticalIncidents?: readonly CriticalGovernanceIncident[]
   calibrationNote?: string | null
 }): string {
-  const sortedDims = [...input.dimensions]
+  const sortedDims = [...(Array.isArray(input.dimensions) ? input.dimensions : [])]
     .sort((a, b) => a.key.localeCompare(b.key))
     .map((dim) => ({
       key: dim.key,
@@ -387,7 +403,9 @@ function sanitizeEvidenceRefs(refs: readonly LedgerEvidenceRef[] | undefined): L
       id: ref.id.trim(),
       ...(ref.label !== undefined ? { label: redactSensitiveText(String(ref.label)) } : {}),
       ...(ref.digest !== undefined ? { digest: ref.digest } : {}),
-      ...(ref.uri !== undefined ? { uri: ref.uri } : {}),
+      ...(ref.uri !== undefined
+        ? { uri: typeof ref.uri === 'string' ? redactSensitiveText(ref.uri) : ref.uri }
+        : {}),
     }))
     .filter((ref) => ref.kind.length > 0 && ref.id.length > 0)
 }
@@ -399,6 +417,11 @@ function normalizeIncidents(
   const byId = new Map<string, CriticalGovernanceIncident>()
   for (const inc of incidents) {
     if (!inc || typeof inc.incidentId !== 'string' || !inc.incidentId.trim()) continue
+    if (typeof inc.title !== 'string' || typeof inc.summary !== 'string' || typeof inc.occurredAt !== 'string') {
+      throw new EvaluationRequestError(
+        `Critical incident "${inc.incidentId}" must include string title, summary, and occurredAt`,
+      )
+    }
     byId.set(inc.incidentId, {
       incidentId: inc.incidentId.trim(),
       ledgerEventId: inc.ledgerEventId,
@@ -484,6 +507,7 @@ function computeDeterministicScore(
 
   const drafts: DraftDim[] = []
   let scoredWeightSum = 0
+  let notApplicableWeightSum = 0
 
   for (const def of rubric.dimensions) {
     const inp = inputByKey.get(def.key)
@@ -510,6 +534,7 @@ function computeDeterministicScore(
           ? 'Runtime reported 0 / unreported token usage; marked not_applicable and remaining weights re-normalized.'
           : `Metric unreported or inapplicable for ${def.key}; marked not_applicable and remaining weights re-normalized.`)
 
+      notApplicableWeightSum += def.weight
       excludedDimensions.push({
         key: def.key,
         baseWeight: def.weight,
@@ -546,12 +571,18 @@ function computeDeterministicScore(
         (!hasValidScore
           ? `No verified score recorded for ${def.key}.`
           : `Missing verified evidence references for ${def.key}.`)
+      const redactedReason = redactSensitiveText(reason)
+      excludedDimensions.push({
+        key: def.key,
+        baseWeight: def.weight,
+        reason: redactedReason,
+      })
       drafts.push({
         def,
         status: 'missing_evidence',
         rawScore: null,
         evidenceRefs,
-        exclusionReason: redactSensitiveText(reason),
+        exclusionReason: redactedReason,
         notes,
       })
       continue
@@ -568,6 +599,10 @@ function computeDeterministicScore(
     })
   }
 
+  // Re-normalize ONLY for explicitly excluded `not_applicable` dimensions.
+  // `missing_evidence` dimensions remain in the denominator so omitting evidence
+  // on a mandatory dimension cannot inflate remaining weights to 100.
+  const applicableWeightSum = totalRubricWeight - notApplicableWeightSum
   const evidenceCoveragePercent =
     totalRubricWeight > 0 ? round1((scoredWeightSum / totalRubricWeight) * 100) : 0
 
@@ -584,7 +619,7 @@ function computeDeterministicScore(
       `only ${evidenceCoveragePercent}% of rubric weight has evidence (minimum ${rubric.minEvidenceWeightPercent}% required)`,
     )
   }
-  if (scoredWeightSum <= 0) {
+  if (scoredWeightSum <= 0 || applicableWeightSum <= 0) {
     withholdReasons.push('no scored dimensions have applicable verified evidence')
   }
 
@@ -630,14 +665,14 @@ function computeDeterministicScore(
       }
     }
     const rawContribution = (d.rawScore * d.def.weight) / totalRubricWeight
-    const normalizedContribution = (d.rawScore * d.def.weight) / scoredWeightSum
+    const normalizedContribution = (d.rawScore * d.def.weight) / applicableWeightSum
     rawSum += rawContribution
     weightedSum += normalizedContribution
     return {
       key: d.def.key,
       label: d.def.label,
       baseWeight: d.def.weight,
-      normalizedWeight: round1((d.def.weight / scoredWeightSum) * 100),
+      normalizedWeight: round1((d.def.weight / applicableWeightSum) * 100),
       status: 'scored',
       rawScore: d.rawScore,
       weightedScore: round1(normalizedContribution),
@@ -827,11 +862,23 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
     const cleanProjectId = assertNonEmptyString(projectId, 'projectId')
     ensureOwner(actor, cleanProjectId)
     const idemKey = assertNonEmptyString(request.idempotencyKey, 'idempotencyKey')
+    const scopedIdemKey = `${cleanProjectId}::${rubricId}::${idemKey}`
 
-    const priorRubricId = publishedIdempotencyKeys.get(`${cleanProjectId}::${idemKey}`)
+    const priorRubricId = publishedIdempotencyKeys.get(scopedIdemKey)
     if (priorRubricId) {
       const prior = repository.getRubric(cleanProjectId, priorRubricId)
       if (prior) return { rubric: prior, deduplicated: true }
+    }
+    if (repository.findPublishedRubricByIdempotencyKey) {
+      const persistedPrior = repository.findPublishedRubricByIdempotencyKey(
+        cleanProjectId,
+        rubricId,
+        idemKey,
+      )
+      if (persistedPrior) {
+        publishedIdempotencyKeys.set(scopedIdemKey, persistedPrior.id)
+        return { rubric: persistedPrior, deduplicated: true }
+      }
     }
 
     const rubric = repository.getRubric(cleanProjectId, rubricId)
@@ -846,21 +893,8 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
     validateRubricDimensions(rubric.dimensions)
 
     const ts = nowIso()
-    // Supersede any previously published rubric for this (projectId, role).
-    for (const candidate of repository.listRubrics(cleanProjectId)) {
-      if (
-        candidate.role === rubric.role &&
-        candidate.id !== rubric.id &&
-        candidate.status === 'published'
-      ) {
-        repository.saveRubric({
-          ...candidate,
-          status: 'superseded',
-          updatedAt: ts,
-        })
-      }
-    }
-
+    // Emit ledger event BEFORE superseding prior published rubric so a ledger failure
+    // never leaves a role with zero published rubrics.
     const ledgerEventId = emitLedgerEvent({
       projectId: cleanProjectId,
       idempotencyKey: `rubric-publish:${cleanProjectId}:${rubric.id}:v${rubric.version}:${idemKey}`,
@@ -885,6 +919,21 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
       },
     })
 
+    // Supersede any previously published rubric for this (projectId, role).
+    for (const candidate of repository.listRubrics(cleanProjectId)) {
+      if (
+        candidate.role === rubric.role &&
+        candidate.id !== rubric.id &&
+        candidate.status === 'published'
+      ) {
+        repository.saveRubric({
+          ...candidate,
+          status: 'superseded',
+          updatedAt: ts,
+        })
+      }
+    }
+
     const published: EvaluationRubric = {
       ...rubric,
       status: 'published',
@@ -894,7 +943,7 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
       ledgerEventId,
     }
     repository.saveRubric(published)
-    publishedIdempotencyKeys.set(`${cleanProjectId}::${idemKey}`, published.id)
+    publishedIdempotencyKeys.set(scopedIdemKey, published.id)
     return { rubric: published, deduplicated: false }
   }
 
@@ -908,6 +957,12 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
     const assignmentId = assertNonEmptyString(input.assignmentId, 'assignmentId')
     const agentProfileId = assertNonEmptyString(input.agentProfileId, 'agentProfileId')
     const agentDisplayName = assertNonEmptyString(input.agentDisplayName, 'agentDisplayName')
+    const redactedAgentDisplayName = redactSensitiveText(agentDisplayName)
+    assertNonEmptyString(input.periodStart, 'periodStart')
+    assertNonEmptyString(input.periodEnd, 'periodEnd')
+    if (!Array.isArray(input.dimensions)) {
+      throw new EvaluationRequestError('dimensions must be an array')
+    }
     if (!isValidRole(input.role)) {
       throw new EvaluationRequestError(`Unsupported role: ${String(input.role)}`)
     }
@@ -998,8 +1053,8 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
       eventType: 'outcome',
       summary:
         computed.status === 'insufficient_evidence'
-          ? `Evaluation withheld (${computed.scoreWithheldReason}) for ${agentDisplayName} (${input.role}).`
-          : `Evaluation scored ${computed.normalizedTotalScore}/100 for ${agentDisplayName} (${input.role}) with ${criticalIncidents.length} critical incident(s).`,
+          ? `Evaluation withheld (${computed.scoreWithheldReason}) for ${redactedAgentDisplayName} (${input.role}).`
+          : `Evaluation scored ${computed.normalizedTotalScore}/100 for ${redactedAgentDisplayName} (${input.role}) with ${criticalIncidents.length} critical incident(s).`,
       statedRationale: calibrationNote,
       result: 'recorded',
       evidenceRefs: [
@@ -1115,8 +1170,9 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
     ensureOwner(actor, cleanProjectId)
     const reason = assertNonEmptyString(request.reason, 'reason')
     const idemKey = assertNonEmptyString(request.idempotencyKey, 'idempotencyKey')
+    const scopedIdemKey = `${cleanProjectId}::${evaluationId}::${idemKey}`
 
-    const existingDisputeId = disputeIdempotencyKeys.get(`${cleanProjectId}::${idemKey}`)
+    const existingDisputeId = disputeIdempotencyKeys.get(scopedIdemKey)
     if (existingDisputeId) {
       const existingEval = repository.getEvaluation(cleanProjectId, evaluationId)
       const existingDispute = repository
@@ -1130,12 +1186,35 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
         }
       }
     }
+    if (repository.findDisputeByIdempotencyKey) {
+      const persistedDispute = repository.findDisputeByIdempotencyKey(
+        cleanProjectId,
+        evaluationId,
+        idemKey,
+      )
+      if (persistedDispute) {
+        const existingEval = repository.getEvaluation(cleanProjectId, evaluationId)
+        if (existingEval) {
+          disputeIdempotencyKeys.set(scopedIdemKey, persistedDispute.id)
+          return {
+            dispute: persistedDispute,
+            evaluation: hydrateEvaluation(cleanProjectId, existingEval),
+            deduplicated: true,
+          }
+        }
+      }
+    }
 
     const evaluation = repository.getEvaluation(cleanProjectId, evaluationId)
     if (!evaluation) throw new EvaluationNotFoundError(`Evaluation not found: ${evaluationId}`)
 
     if (!Array.isArray(request.contestedDimensions) || request.contestedDimensions.length === 0) {
       throw new EvaluationRequestError('contestedDimensions must be a non-empty array')
+    }
+    for (const dimKey of request.contestedDimensions) {
+      if (typeof dimKey !== 'string' || !RUBRIC_DIMENSION_ORDER.includes(dimKey as EvaluationDimensionKey)) {
+        throw new EvaluationRequestError(`Unknown contested dimension key: ${String(dimKey)}`)
+      }
     }
 
     const ts = nowIso()
@@ -1189,7 +1268,7 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
       status: 'disputed',
     }
     repository.updateEvaluation(updatedEval)
-    disputeIdempotencyKeys.set(`${cleanProjectId}::${idemKey}`, dispute.id)
+    disputeIdempotencyKeys.set(scopedIdemKey, dispute.id)
 
     return {
       dispute,
@@ -1213,8 +1292,9 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
     ensureOwner(actor, cleanProjectId)
     const reason = assertNonEmptyString(request.reason, 'reason')
     const idemKey = assertNonEmptyString(request.idempotencyKey, 'idempotencyKey')
+    const scopedIdemKey = `${cleanProjectId}::${evaluationId}::${idemKey}`
 
-    const existingCorrId = correctionIdempotencyKeys.get(`${cleanProjectId}::${idemKey}`)
+    const existingCorrId = correctionIdempotencyKeys.get(scopedIdemKey)
     if (existingCorrId) {
       const existingEval = repository.getEvaluation(cleanProjectId, evaluationId)
       const originalEval = repository.getOriginalEvaluation(cleanProjectId, evaluationId)
@@ -1227,6 +1307,26 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
           evaluation: hydrateEvaluation(cleanProjectId, existingEval),
           originalEvaluation: originalEval,
           deduplicated: true,
+        }
+      }
+    }
+    if (repository.findCorrectionByIdempotencyKey) {
+      const persistedCorr = repository.findCorrectionByIdempotencyKey(
+        cleanProjectId,
+        evaluationId,
+        idemKey,
+      )
+      if (persistedCorr) {
+        const existingEval = repository.getEvaluation(cleanProjectId, evaluationId)
+        const originalEval = repository.getOriginalEvaluation(cleanProjectId, evaluationId)
+        if (existingEval && originalEval) {
+          correctionIdempotencyKeys.set(scopedIdemKey, persistedCorr.id)
+          return {
+            correction: persistedCorr,
+            evaluation: hydrateEvaluation(cleanProjectId, existingEval),
+            originalEvaluation: originalEval,
+            deduplicated: true,
+          }
         }
       }
     }
@@ -1246,6 +1346,25 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
       throw new EvaluationRequestError('dimensionOverrides must be a non-empty array')
     }
 
+    const validStatuses: ReadonlySet<string> = new Set([
+      'scored',
+      'not_applicable',
+      'missing_evidence',
+    ])
+    for (const ov of request.dimensionOverrides) {
+      if (!ov || typeof ov !== 'object') {
+        throw new EvaluationRequestError('Each dimensionOverride must be an object')
+      }
+      if (typeof ov.key !== 'string' || !RUBRIC_DIMENSION_ORDER.includes(ov.key as EvaluationDimensionKey)) {
+        throw new EvaluationRequestError(`Unknown dimensionOverride key: ${String(ov.key)}`)
+      }
+      if (typeof ov.status !== 'string' || !validStatuses.has(ov.status)) {
+        throw new EvaluationRequestError(
+          `Invalid dimensionOverride status for "${ov.key}": ${String(ov.status)}`,
+        )
+      }
+    }
+
     const overrideMap = new Map(request.dimensionOverrides.map((o) => [o.key, o]))
     const changedDimensions: EvaluationDimensionDelta[] = []
     const evidenceRefs = sanitizeEvidenceRefs(request.evidenceRefs)
@@ -1262,6 +1381,13 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
           notes: dim.notes,
         }
       }
+      const combinedRefs =
+        evidenceRefs.length > 0 ? [...dim.evidenceRefs, ...evidenceRefs] : dim.evidenceRefs
+      if (ov.status === 'scored' && combinedRefs.length === 0) {
+        throw new EvaluationRequestError(
+          `Dimension "${dim.key}" cannot be corrected to scored without evidenceRefs`,
+        )
+      }
       changedDimensions.push({
         key: dim.key,
         previousRawScore: dim.rawScore,
@@ -1269,8 +1395,6 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
         previousStatus: dim.status,
         correctedStatus: ov.status,
       })
-      const combinedRefs =
-        evidenceRefs.length > 0 ? [...dim.evidenceRefs, ...evidenceRefs] : dim.evidenceRefs
       return {
         key: dim.key,
         status: ov.status,
@@ -1280,6 +1404,10 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
         notes: ov.notes !== undefined ? ov.notes : dim.notes,
       }
     })
+
+    if (changedDimensions.length === 0) {
+      throw new EvaluationRequestError('dimensionOverrides did not match any rubric dimension')
+    }
 
     const recomputed = computeDeterministicScore(
       rubric,
@@ -1319,6 +1447,9 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
       },
     })
 
+    const nextStatus =
+      recomputed.status === 'insufficient_evidence' ? 'insufficient_evidence' : 'corrected'
+
     const correction: EvaluationCorrection = {
       id: correctionId,
       evaluationId,
@@ -1327,7 +1458,7 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
       previousTotalScore: currentEval.normalizedTotalScore,
       correctedTotalScore: recomputed.normalizedTotalScore,
       previousStatus: currentEval.status,
-      correctedStatus: 'corrected',
+      correctedStatus: nextStatus,
       changedDimensions,
       reason: redactSensitiveText(reason),
       actor,
@@ -1341,7 +1472,7 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
     // Keep original `rawWeightedTotal` verbatim so reviewers can compare original vs corrected.
     const updatedEval: EvaluationRecord = {
       ...currentEval,
-      status: 'corrected',
+      status: nextStatus,
       rawWeightedTotal: originalEval.rawWeightedTotal,
       normalizedTotalScore: recomputed.normalizedTotalScore,
       evidenceCoveragePercent: recomputed.evidenceCoveragePercent,
@@ -1354,7 +1485,7 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
       ),
     }
     repository.updateEvaluation(updatedEval)
-    correctionIdempotencyKeys.set(`${cleanProjectId}::${idemKey}`, correction.id)
+    correctionIdempotencyKeys.set(scopedIdemKey, correction.id)
 
     return {
       correction,

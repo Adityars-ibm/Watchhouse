@@ -175,8 +175,10 @@ export function renderMarkdownExport(payload: GovernanceExportPayload): string {
     lines.push('| Time | Action | Target | Scope | Impact | Verification | Status |')
     lines.push('|---|---|---|---|---|---|---|')
     for (const ctrl of payload.controls) {
+      const mdCell = (val: string, max: number) =>
+        safeText(val, max).replace(/[\r\n]+/g, ' ').replaceAll('|', '/')
       lines.push(
-        `| ${safeText(ctrl.createdAt, 40)} | ${safeText(ctrl.kind, 24)} | ${safeText(ctrl.targetKind, 24)}:${safeText(ctrl.targetId, 80)} | ${safeText(ctrl.scope, 120).replaceAll('|', '/')} | ${safeText(ctrl.impact, 160).replaceAll('|', '/')} | ${safeText(ctrl.verificationStatus, 24)} | ${safeText(ctrl.status, 24)} |`,
+        `| ${mdCell(ctrl.createdAt, 40)} | ${mdCell(ctrl.kind, 24)} | ${mdCell(ctrl.targetKind, 24)}:${mdCell(ctrl.targetId, 80)} | ${mdCell(ctrl.scope, 120)} | ${mdCell(ctrl.impact, 160)} | ${mdCell(ctrl.verificationStatus, 24)} | ${mdCell(ctrl.status, 24)} |`,
       )
     }
   }
@@ -421,8 +423,11 @@ function buildPdfLines(payload: GovernanceExportPayload): PdfLine[] {
     9,
     98,
   )
+  const verificationDetail = payload.verification.valid
+    ? ''
+    : ` | brokenAtSequence=${payload.verification.brokenAtSequence ?? 'unknown'} | reason=${safeText(payload.verification.failureReason ?? 'unspecified', 160)}`
   pushWrapped(
-    `Chain verification: ${payload.verification.valid ? 'VALID' : 'INVALID'} | checked=${payload.verification.checkedCount} | tombstoned=${payload.verification.tombstonedCount} | head=${safeText(payload.verification.headHash ?? 'none', 64)}`,
+    `Chain verification: ${payload.verification.valid ? 'VALID' : 'INVALID'} | checked=${payload.verification.checkedCount} | tombstoned=${payload.verification.tombstonedCount} | head=${safeText(payload.verification.headHash ?? 'none', 64)}${verificationDetail}`,
     'F1',
     9,
     98,

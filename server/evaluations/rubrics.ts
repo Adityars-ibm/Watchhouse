@@ -213,6 +213,9 @@ export function validateRubricDimensions(dimensions: readonly EvaluationRubricDi
 
   const seen = new Set<EvaluationDimensionKey>()
   for (const dim of dimensions) {
+    if (!dim || typeof dim !== 'object' || Array.isArray(dim)) {
+      throw new RubricValidationError('Each evaluation dimension must be an object')
+    }
     if (!RUBRIC_DIMENSION_ORDER.includes(dim.key)) {
       throw new RubricValidationError(`Unknown evaluation dimension key: ${String(dim.key)}`)
     }
@@ -234,6 +237,13 @@ export function validateRubricDimensions(dimensions: readonly EvaluationRubricDi
       throw new RubricValidationError(
         `Dimension ${dim.key} requiredEvidenceKinds must be an array`,
       )
+    }
+    for (const kind of dim.requiredEvidenceKinds) {
+      if (typeof kind !== 'string' || kind.trim().length === 0) {
+        throw new RubricValidationError(
+          `Dimension ${dim.key} requiredEvidenceKinds entries must be non-empty strings`,
+        )
+      }
     }
     if (typeof dim.allowNotApplicable !== 'boolean') {
       throw new RubricValidationError(`Dimension ${dim.key} allowNotApplicable must be boolean`)

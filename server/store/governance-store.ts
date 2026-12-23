@@ -496,7 +496,7 @@ function computeEventHash(fields: {
       actor: {
         actorId: fields.actor.actorId,
         actorKind: fields.actor.actorKind,
-        ...(fields.actor.displayName !== undefined
+        ...(fields.actor.displayName !== undefined && fields.actor.displayName !== null
           ? { displayName: fields.actor.displayName }
           : {}),
       },
@@ -858,8 +858,8 @@ function createDefaultTransaction(db: DatabaseSync): <T>(fn: () => T) => T {
   return <T>(fn: () => T): T => {
     const isOuter = depth === 0
     const savepoint = `gov_sp_${depth}`
-    depth += 1
     db.exec(isOuter ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${savepoint}`)
+    depth += 1
     try {
       const result = fn()
       db.exec(isOuter ? 'COMMIT' : `RELEASE SAVEPOINT ${savepoint}`)
@@ -925,6 +925,14 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
       // Strict redaction before persistence.
       const redactedFields = new Set<string>()
       let hadSecret = false
+      if (Array.isArray(input.redactedFields)) {
+        for (const field of input.redactedFields) {
+          if (typeof field === 'string' && field.trim().length > 0) {
+            redactedFields.add(field.trim())
+            hadSecret = true
+          }
+        }
+      }
 
       const summaryRes = redactSensitiveValue(input.summary, 'summary')
       summaryRes.redactedFields.forEach((f) => redactedFields.add(f))
@@ -1044,7 +1052,7 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
         idempotencyKey: input.idempotencyKey,
         timestamp,
         actor:
-          input.actor.displayName !== undefined
+          input.actor.displayName !== undefined && input.actor.displayName !== null
             ? {
                 actorId: input.actor.actorId,
                 actorKind: input.actor.actorKind,
@@ -1132,7 +1140,7 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
         idempotencyKey: input.idempotencyKey,
         timestamp,
         actor:
-          input.actor.displayName !== undefined
+          input.actor.displayName !== undefined && input.actor.displayName !== null
             ? {
                 actorId: input.actor.actorId,
                 actorKind: input.actor.actorKind,
@@ -1324,8 +1332,12 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
 
       const isTombstoned = row.is_tombstoned === 1
       if (isTombstoned) {
-        tombstonedCount += 1
-        if (payload !== null || row.stated_rationale !== null || evidenceRefs.length !== 0) {
+        if (
+          row.tombstoned_at === null ||
+          payload !== null ||
+          row.stated_rationale !== null ||
+          evidenceRefs.length !== 0
+        ) {
           return {
             projectId,
             valid: false,
@@ -1335,10 +1347,11 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
             headHash: rows[rows.length - 1]!.event_hash,
             tombstonedCount,
             brokenAtSequence: row.sequence,
-            failureReason: `Invalid tombstone state at sequence ${row.sequence}: redacted payload fields must be empty/null`,
+            failureReason: `Invalid tombstone state at sequence ${row.sequence}: redacted payload fields must be empty/null and tombstoned_at must be set`,
             verifiedAt,
           }
         }
+        tombstonedCount += 1
       } else {
         const recomputedPayloadHash = computePayloadHash({
           summary: row.summary,
@@ -1516,7 +1529,7 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
       for (const candidate of candidates) {
         const existingRedacted = JSON.parse(candidate.redacted_fields_json) as string[]
         const mergedRedacted = Array.from(
-          new Set([...existingRedacted, 'evidenceRefs', 'payload', 'statedRationale']),
+          new Set([...existingRedacted, 'evidenceRefs', 'payload', 'statedRationale', 'summary']),
         ).sort()
         updateStmt.run(
           tombstoneSummary,
@@ -2220,7 +2233,7 @@ export function createGovernanceStore(options: GovernanceStoreOptions): Governan
         changedDimensions: input.changedDimensions,
         reason,
         actor:
-          input.actor.displayName !== undefined
+          input.actor.displayName !== undefined && input.actor.displayName !== null
             ? {
                 actorId: input.actor.actorId,
                 actorKind: input.actor.actorKind,

@@ -2464,17 +2464,21 @@ async function main(): Promise<void> {
         }
       },
       approve: async (req, actor) => {
-        if (req.targetKind === 'inbox_request') {
-          await inboxService.replyToRequest(
-            req.targetId,
-            {
-              optionId: 'approve',
-              note: req.rationale,
-              idempotencyKey: req.idempotencyKey,
-            },
-            actor.actorId,
-          )
+        if (req.targetKind !== 'inbox_request') {
+          return {
+            status: 'denied',
+            verificationStatus: 'unverified',
+          }
         }
+        await inboxService.replyToRequest(
+          req.targetId,
+          {
+            optionId: 'approve',
+            note: req.rationale,
+            idempotencyKey: req.idempotencyKey,
+          },
+          actor.actorId,
+        )
         return {
           status: 'applied',
           verificationStatus: 'verified',

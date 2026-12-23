@@ -1065,6 +1065,41 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
         actionItems: input.actionItems,
         prVoteAuthority: false,
       }
+
+      const willCreateIssueIntent = room.kind === 'planning' && decision.outcome === 'accept'
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: room.projectId,
+          idempotencyKey: buildIdempotencyKey('rooms', 'decision_recorded', input.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: room.id,
+          source: 'rooms',
+          action: 'rooms.decision_recorded',
+          eventType: 'human_intervention',
+          summary: `Recorded ${decision.outcome} decision ${decision.decisionId} for room ${room.id}.`,
+          statedRationale: decision.rationale,
+          result:
+            decision.outcome === 'accept'
+              ? 'allowed'
+              : decision.outcome === 'decline'
+                ? 'denied'
+                : 'recorded',
+          highRisk: willCreateIssueIntent,
+          evidenceRefs: [
+            { kind: 'room', id: room.id },
+            { kind: 'decision', id: decision.decisionId },
+          ],
+          payload: {
+            roomId: room.id,
+            decisionId: decision.decisionId,
+            outcome: decision.outcome,
+            dissentCount: decision.dissent.length,
+            prVoteAuthority: false,
+          },
+        })
+      }
+
       store.insertDecision(room.id, decision)
 
       if (memoryStore) {
@@ -1105,7 +1140,7 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
       }
 
       let issueIntent: IssueIntentRecord | null = null
-      if (room.kind === 'planning' && decision.outcome === 'accept') {
+      if (willCreateIssueIntent) {
         const existingIntent = store.getIssueIntentByDecision(decision.decisionId)
         if (existingIntent) {
           issueIntent = existingIntent
@@ -1131,63 +1166,30 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
       }
       store.updateRoom(updatedRoom)
 
-      const isHighRiskAccept = decision.outcome === 'accept' && issueIntent !== null
-      if (ledger) {
+      if (ledger && issueIntent) {
         ledger.recordLedgerEvent({
           projectId: room.projectId,
-          idempotencyKey: buildIdempotencyKey('rooms', 'decision_recorded', input.idempotencyKey),
+          idempotencyKey: buildIdempotencyKey('rooms', 'issue_intent_queued', issueIntent.intentId),
           timestamp: nowIso,
           actor: { actorId: ownerId, actorKind: 'owner' },
           correlationId: room.id,
           source: 'rooms',
-          action: 'rooms.decision_recorded',
-          eventType: 'human_intervention',
-          summary: `Recorded ${decision.outcome} decision ${decision.decisionId} for room ${room.id}.`,
-          statedRationale: decision.rationale,
-          result:
-            decision.outcome === 'accept'
-              ? 'allowed'
-              : decision.outcome === 'decline'
-                ? 'denied'
-                : 'recorded',
-          highRisk: isHighRiskAccept,
+          action: 'rooms.issue_intent_queued',
+          eventType: 'handoff',
+          summary: `Queued issue intent ${issueIntent.intentId} from planning decision ${decision.decisionId}.`,
+          result: 'recorded',
+          highRisk: false,
           evidenceRefs: [
             { kind: 'room', id: room.id },
-            { kind: 'decision', id: decision.decisionId },
+            { kind: 'issue_intent', id: issueIntent.intentId },
           ],
           payload: {
             roomId: room.id,
             decisionId: decision.decisionId,
-            outcome: decision.outcome,
-            dissentCount: decision.dissent.length,
-            prVoteAuthority: false,
+            intentId: issueIntent.intentId,
+            status: issueIntent.status,
           },
         })
-        if (issueIntent) {
-          ledger.recordLedgerEvent({
-            projectId: room.projectId,
-            idempotencyKey: buildIdempotencyKey('rooms', 'issue_intent_queued', issueIntent.intentId),
-            timestamp: nowIso,
-            actor: { actorId: ownerId, actorKind: 'owner' },
-            correlationId: room.id,
-            source: 'rooms',
-            action: 'rooms.issue_intent_queued',
-            eventType: 'handoff',
-            summary: `Queued issue intent ${issueIntent.intentId} from planning decision ${decision.decisionId}.`,
-            result: 'recorded',
-            highRisk: false,
-            evidenceRefs: [
-              { kind: 'room', id: room.id },
-              { kind: 'issue_intent', id: issueIntent.intentId },
-            ],
-            payload: {
-              roomId: room.id,
-              decisionId: decision.decisionId,
-              intentId: issueIntent.intentId,
-              status: issueIntent.status,
-            },
-          })
-        }
       }
 
       store.saveIdempotency(input.idempotencyKey, 'record_decision', payloadHash, {

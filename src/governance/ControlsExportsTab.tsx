@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import {
   CheckCircle2,
   Download,
@@ -88,6 +88,11 @@ export function ControlsExportsTab({
   const [impact, setImpact] = useState('')
   const [rationale, setRationale] = useState('')
   const [formError, setFormError] = useState('')
+
+  useEffect(() => {
+    setTargetId(projectId)
+    setScope(`project:${projectId}`)
+  }, [projectId])
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()

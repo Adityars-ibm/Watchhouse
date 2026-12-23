@@ -213,6 +213,8 @@ export type LedgerEventAppendInput = {
   gap?: LedgerGapMarker | null
   pinnedVersions?: LedgerPinnedVersions
   payload?: Record<string, unknown> | null
+  /** Optional list of field paths already redacted by an upstream sanitizer before store persistence. */
+  redactedFields?: string[]
 }
 
 export type LedgerCorrectionInput = {

@@ -62,6 +62,9 @@ export type DownloadedExport = {
   fileName: string
   contentType: string
   byteLength: number
+  exportId: string | null
+  sha256: string | null
+  ledgerEventId: string | null
 }
 
 function buildQuery(params: Record<string, string | boolean | number | undefined>) {
@@ -116,10 +119,23 @@ export function createGovernanceClient(fetchImpl: typeof fetch = fetch) {
       try {
         const errBody: unknown = await response.clone().json()
         if (errBody && typeof errBody === 'object') {
-          const msg =
-            (errBody as { error?: unknown; message?: unknown }).error ??
-            (errBody as { message?: unknown }).message
-          if (typeof msg === 'string' && msg.trim()) detail = msg.trim()
+          const parsed = errBody as { error?: unknown; message?: unknown }
+          const rawMessage = typeof parsed.message === 'string' ? parsed.message.trim() : ''
+          const rawError = typeof parsed.error === 'string' ? parsed.error.trim() : ''
+          const bareMachineCodes = new Set([
+            'unauthorized',
+            'forbidden',
+            'not_found',
+            'invalid_request',
+            'conflict',
+            'policy_violation',
+            'unavailable',
+          ])
+          if (rawMessage) {
+            detail = rawMessage
+          } else if (rawError && !bareMachineCodes.has(rawError)) {
+            detail = rawError
+          }
         }
       } catch {
         // Ignore non-JSON error bodies.
@@ -242,7 +258,15 @@ export function createGovernanceClient(fetchImpl: typeof fetch = fetch) {
         response.headers.get('Content-Disposition'),
         fallback,
       )
-      return { blob, fileName, contentType, byteLength: blob.size }
+      return {
+        blob,
+        fileName,
+        contentType,
+        byteLength: blob.size,
+        exportId: response.headers.get('X-Watchhouse-Export-Id'),
+        sha256: response.headers.get('X-Watchhouse-Export-Sha256'),
+        ledgerEventId: response.headers.get('X-Watchhouse-Ledger-Event-Id'),
+      }
     },
 
     async getRetention(

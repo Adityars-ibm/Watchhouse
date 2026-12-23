@@ -868,7 +868,8 @@ const MIGRATIONS: Migration[] = [
         visibility TEXT NOT NULL DEFAULT 'owner_only' CHECK (visibility = 'owner_only'),
         evaluated_at TEXT NOT NULL,
         ledger_event_id TEXT,
-        idempotency_key TEXT
+        idempotency_key TEXT,
+        original_snapshot_json TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_agent_evaluations_project_agent

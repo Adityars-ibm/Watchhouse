@@ -177,13 +177,26 @@ export function Governance({
     setNotice('')
   }, [])
 
-  const loadLive = useCallback(async () => {
+  const loadLive = useCallback(async (opts?: { resetTransient?: boolean }) => {
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
     setLoading(true)
     setError('')
     setAuthRequired(false)
+    if (opts?.resetTransient) {
+      setExportsList([])
+      setLastSweep(null)
+      setIssuedToken(null)
+      setNotice('')
+      setTimeline([])
+      setVerification(null)
+      setControls([])
+      setRetention(null)
+      setGrants([])
+      setRubrics([])
+      setEvaluations([])
+    }
 
     try {
       const [
@@ -215,9 +228,9 @@ export function Governance({
     } catch (err) {
       if (controller.signal.aborted) return
       if (err instanceof GovernanceApiError) {
-        if (err.status === 401 || err.status === 403) {
+        if (err.status === 401) {
           setAuthRequired(true)
-          if (err.status === 401) notifyAuthStatus('signed_out')
+          notifyAuthStatus('signed_out')
           setError(err.message)
         } else {
           setError(err.message)
@@ -232,7 +245,7 @@ export function Governance({
 
   useEffect(() => {
     if (live) {
-      void loadLive()
+      void loadLive({ resetTransient: true })
     } else {
       abortRef.current?.abort()
       setLoading(false)
@@ -248,9 +261,9 @@ export function Governance({
 
   function handleMutationError(err: unknown, fallback: string) {
     if (err instanceof GovernanceApiError) {
-      if (err.status === 401 || err.status === 403) {
+      if (err.status === 401) {
         setAuthRequired(true)
-        if (err.status === 401) notifyAuthStatus('signed_out')
+        notifyAuthStatus('signed_out')
       }
       setError(err.message)
       return
@@ -472,6 +485,32 @@ export function Governance({
         new AbortController().signal,
       )
       triggerDownload(downloaded.blob, downloaded.fileName)
+      if (downloaded.exportId && downloaded.sha256 && downloaded.ledgerEventId) {
+        const mimeType: GovernanceExportReceipt['mimeType'] =
+          format === 'pdf'
+            ? 'application/pdf'
+            : format === 'html'
+              ? 'text/html'
+              : 'text/markdown'
+        setExportsList((prev) => [
+          {
+            exportId: downloaded.exportId!,
+            projectId: activeProjectId,
+            format,
+            mimeType,
+            fileName: downloaded.fileName,
+            byteLength: downloaded.byteLength,
+            sha256: downloaded.sha256!,
+            includedEventCount: timeline.length,
+            includedEvaluationCount: evaluations.length,
+            redacted: true,
+            generatedBy: { actorId: 'owner', actorKind: 'owner' },
+            generatedAt: new Date().toISOString(),
+            ledgerEventId: downloaded.ledgerEventId!,
+          },
+          ...prev,
+        ])
+      }
       setNotice(
         `Exported ${downloaded.fileName} (${downloaded.byteLength} bytes). Export recorded in audit ledger.`,
       )
@@ -619,32 +658,31 @@ export function Governance({
       const nowIso = new Date().toISOString()
       const cutoffMs = Date.now() - retentionDays * 86_400_000
       let newlyTombstoned = 0
-      setTimeline((prev) =>
-        prev.map((entry) => {
-          if (
-            !entry.event.isTombstoned &&
-            Date.parse(entry.event.timestamp) < cutoffMs
-          ) {
-            newlyTombstoned += 1
-            return {
-              ...entry,
-              event: {
-                ...entry.event,
-                isTombstoned: true,
-                tombstonedAt: nowIso,
-                payload: null,
-                statedRationale: null,
-                gap: {
-                  code: 'retention_tombstone',
-                  field: 'payload',
-                  message: `Payload redacted under ${retentionDays}-day retention policy; hash chain metadata preserved.`,
-                },
+      const nextTimeline = timeline.map((entry) => {
+        if (
+          !entry.event.isTombstoned &&
+          Date.parse(entry.event.timestamp) < cutoffMs
+        ) {
+          newlyTombstoned += 1
+          return {
+            ...entry,
+            event: {
+              ...entry.event,
+              isTombstoned: true,
+              tombstonedAt: nowIso,
+              payload: null,
+              statedRationale: null,
+              gap: {
+                code: 'retention_tombstone' as const,
+                field: 'payload',
+                message: `Payload redacted under ${retentionDays}-day retention policy; hash chain metadata preserved.`,
               },
-            }
+            },
           }
-          return entry
-        }),
-      )
+        }
+        return entry
+      })
+      setTimeline(nextTimeline)
       setLastSweep({
         projectId: activeProjectId,
         cutoffTimestamp: new Date(cutoffMs).toISOString(),
@@ -674,7 +712,11 @@ export function Governance({
       )
       if (res.retention) setRetention(res.retention)
       if (res.sweep) setLastSweep(res.sweep)
-      setNotice('Retention tombstoning sweep completed and verified.')
+      setNotice(
+        res.sweep?.verifiedAfterSweep === false
+          ? 'Retention tombstoning sweep completed, but chain verification reported an issue. Inspect Chain status.'
+          : 'Retention tombstoning sweep completed and verified.',
+      )
       await loadLive()
       return true
     } catch (err) {

@@ -404,6 +404,7 @@ export async function handleGovernanceRequest(
       }
       const auth = resolveAuth(req, ctx)
       const projectId = requireProjectId(searchParams.get('projectId'))
+      if (auth.kind === 'owner') requireOwnerProjectAccess(auth.ownerId, projectId, ctx)
       ctx.service.authorizeGovernanceRead(auth, projectId, 'timeline:read')
       const query = parseTimelineQuery(searchParams, projectId)
       const timeline = ctx.service.getTimeline(query)
@@ -420,6 +421,7 @@ export async function handleGovernanceRequest(
       if (method === 'GET') {
         const auth = resolveAuth(req, ctx)
         const projectId = requireProjectId(searchParams.get('projectId'))
+        if (auth.kind === 'owner') requireOwnerProjectAccess(auth.ownerId, projectId, ctx)
         ctx.service.authorizeGovernanceRead(auth, projectId, 'audit:read')
         const query = parseTimelineQuery(searchParams, projectId)
         sendJson(res, 200, {
@@ -437,17 +439,29 @@ export async function handleGovernanceRequest(
           typeof body.projectId === 'string' ? body.projectId : null,
         )
         requireOwnerProjectAccess(ownerId, projectId, ctx)
+        const normalizedActor: LedgerActor = (() => {
+          if (rawActor && typeof rawActor === 'object') {
+            if (typeof rawActor.actorId !== 'string' || rawActor.actorId.trim().length === 0) {
+              throw new GovernanceRequestError('actor.actorId must be a non-empty string')
+            }
+            if (!VALID_ACTOR_KINDS.has(rawActor.actorKind)) {
+              throw new GovernanceRequestError(`Invalid actor.actorKind: ${String(rawActor.actorKind)}`)
+            }
+            return {
+              actorId: rawActor.actorId.trim(),
+              actorKind: rawActor.actorKind,
+              ...(typeof rawActor.displayName === 'string'
+                ? { displayName: rawActor.displayName }
+                : {}),
+            }
+          }
+          return actor
+        })()
         const input: LedgerEventAppendInput = {
           projectId,
           idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
           timestamp: typeof body.timestamp === 'string' ? body.timestamp : undefined,
-          actor:
-            rawActor &&
-            typeof rawActor === 'object' &&
-            typeof rawActor.actorId === 'string' &&
-            VALID_ACTOR_KINDS.has(rawActor.actorKind)
-              ? rawActor
-              : actor,
+          actor: normalizedActor,
           correlationId:
             typeof body.correlationId === 'string' ? body.correlationId : null,
           source: body.source as LedgerSource,
@@ -532,6 +546,7 @@ export async function handleGovernanceRequest(
       }
       const auth = resolveAuth(req, ctx)
       const projectId = requireProjectId(searchParams.get('projectId'))
+      if (auth.kind === 'owner') requireOwnerProjectAccess(auth.ownerId, projectId, ctx)
       ctx.service.authorizeGovernanceRead(auth, projectId, 'audit:read')
       const verification = ctx.service.verifyChain(projectId)
       sendJson(res, 200, verification)
@@ -543,6 +558,7 @@ export async function handleGovernanceRequest(
       if (method === 'GET') {
         const auth = resolveAuth(req, ctx)
         const projectId = requireProjectId(searchParams.get('projectId'))
+        if (auth.kind === 'owner') requireOwnerProjectAccess(auth.ownerId, projectId, ctx)
         ctx.service.authorizeGovernanceRead(auth, projectId, 'controls:read')
         sendJson(res, 200, {
           projectId,
@@ -587,6 +603,7 @@ export async function handleGovernanceRequest(
       }
       const auth = resolveAuth(req, ctx)
       const projectId = requireProjectId(searchParams.get('projectId'))
+      if (auth.kind === 'owner') requireOwnerProjectAccess(auth.ownerId, projectId, ctx)
       ctx.service.authorizeGovernanceRead(auth, projectId, 'export:read')
       const format = parseExportFormat(searchParams.get('format'))
       const query = parseTimelineQuery(searchParams, projectId)
@@ -697,6 +714,9 @@ export async function handleGovernanceRequest(
         idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
       }
       const revoked = ctx.service.revokeGrant(projectId, grantId, reqBody, actor)
+      if (projectId === null && ctx.isOwnerAuthorizedForProject) {
+        requireOwnerProjectAccess(ownerId, revoked.grant.projectId, ctx)
+      }
       sendJson(res, 200, revoked)
       return true
     }

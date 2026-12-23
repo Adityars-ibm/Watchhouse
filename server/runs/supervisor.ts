@@ -1502,57 +1502,18 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       if (request.command === 'pause') {
         nextDispatchState = 'paused'
         eventKind = 'paused'
-        // Pause stops new dispatches while keeping existing running runs active & visible.
-        for (const run of projectRuns) {
-          if (run.state === 'queued') {
-            runStore.updateRun(run.runId, {
-              state: 'paused',
-              blocker: 'Project dispatches paused by owner',
-            })
-          }
-        }
         summary = `Owner paused new ${project.name} dispatches; existing active runs continue visibly.`
       } else if (request.command === 'resume') {
         nextDispatchState = 'active'
         eventKind = 'resumed'
-        for (const run of projectRuns) {
-          if (run.state === 'paused') {
-            runStore.updateRun(run.runId, {
-              state: 'queued',
-              blocker: null,
-            })
-          }
-        }
         summary = `Owner resumed ${project.name} dispatches.`
       } else if (request.command === 'freeze') {
         nextDispatchState = 'frozen'
         eventKind = 'frozen'
-        for (const run of projectRuns) {
-          if (run.state === 'queued') {
-            runStore.updateRun(run.runId, {
-              state: 'paused',
-              blocker: 'Project frozen by owner',
-            })
-          } else if (run.state === 'running') {
-            runStore.updateRun(run.runId, {
-              state: 'reconciling',
-              requiresReconciliation: true,
-              blocker: 'Project frozen; reconciling in-flight run before resuming writes.',
-            })
-          }
-        }
         summary = `Owner froze ${project.name}; new dispatches and writes halted pending reconciliation.`
       } else {
         nextDispatchState = 'active'
         eventKind = 'unfrozen'
-        for (const run of projectRuns) {
-          if (run.state === 'paused') {
-            runStore.updateRun(run.runId, {
-              state: 'queued',
-              blocker: null,
-            })
-          }
-        }
         summary = `Owner unfroze ${project.name}; eligible queued runs restored.`
       }
 
@@ -1577,6 +1538,51 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
             confirmed: Boolean(request.confirmed),
           },
         })
+      }
+
+      if (request.command === 'pause') {
+        // Pause stops new dispatches while keeping existing running runs active & visible.
+        for (const run of projectRuns) {
+          if (run.state === 'queued') {
+            runStore.updateRun(run.runId, {
+              state: 'paused',
+              blocker: 'Project dispatches paused by owner',
+            })
+          }
+        }
+      } else if (request.command === 'resume') {
+        for (const run of projectRuns) {
+          if (run.state === 'paused') {
+            runStore.updateRun(run.runId, {
+              state: 'queued',
+              blocker: null,
+            })
+          }
+        }
+      } else if (request.command === 'freeze') {
+        for (const run of projectRuns) {
+          if (run.state === 'queued') {
+            runStore.updateRun(run.runId, {
+              state: 'paused',
+              blocker: 'Project frozen by owner',
+            })
+          } else if (run.state === 'running') {
+            runStore.updateRun(run.runId, {
+              state: 'reconciling',
+              requiresReconciliation: true,
+              blocker: 'Project frozen; reconciling in-flight run before resuming writes.',
+            })
+          }
+        }
+      } else {
+        for (const run of projectRuns) {
+          if (run.state === 'paused') {
+            runStore.updateRun(run.runId, {
+              state: 'queued',
+              blocker: null,
+            })
+          }
+        }
       }
 
       runStore.setProjectDispatchState(projectId, nextDispatchState)
@@ -1726,6 +1732,24 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
 
       const nowIso = new Date(clock()).toISOString()
       runStore.transaction(() => {
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: existing.projectId,
+            idempotencyKey: buildIdempotencyKey('runs', 'cancel_requested', request.idempotencyKey),
+            timestamp: nowIso,
+            actor: { actorId: ownerId, actorKind: 'owner' },
+            correlationId: runId,
+            source: 'runs',
+            action: 'runs.cancel_requested',
+            eventType: 'human_intervention',
+            summary: 'Cancellation requested; provider confirmation still pending.',
+            statedRationale: request.reason,
+            result: 'recorded',
+            highRisk: true,
+            evidenceRefs: [{ kind: 'run', id: runId }],
+            payload: { runId, state: 'cancel_requested' },
+          })
+        }
         runStore.updateRun(runId, {
           state: 'cancel_requested',
           cancelRequestedAt: existing.cancelRequestedAt ?? nowIso,
@@ -1740,24 +1764,6 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           bindingId: existing.bindingId,
           summary: 'Cancellation requested; provider confirmation still pending.',
         })
-        if (ledger) {
-          ledger.recordLedgerEvent({
-            projectId: existing.projectId,
-            idempotencyKey: buildIdempotencyKey('runs', 'cancel_requested', request.idempotencyKey),
-            timestamp: nowIso,
-            actor: { actorId: ownerId, actorKind: 'owner' },
-            correlationId: runId,
-            source: 'runs',
-            action: 'runs.cancel_requested',
-            eventType: 'human_intervention',
-            summary: 'Cancellation requested; provider confirmation still pending.',
-            statedRationale: request.reason,
-            result: 'recorded',
-            highRisk: false,
-            evidenceRefs: [{ kind: 'run', id: runId }],
-            payload: { runId, state: 'cancel_requested' },
-          })
-        }
       })
 
       let cancelResult: Awaited<ReturnType<RunProviderAdapter['cancel']>> | null = null

@@ -260,6 +260,17 @@ export function sanitizeLedgerInput(input: LedgerEventAppendInput): {
     }
   })
 
+  let pinnedVersions = input.pinnedVersions
+  if (input.pinnedVersions && typeof input.pinnedVersions === 'object' && !Array.isArray(input.pinnedVersions)) {
+    pinnedVersions = redactUnknown(
+      input.pinnedVersions,
+      'pinnedVersions',
+      redactedFields,
+      seen,
+      0,
+    ) as LedgerEventAppendInput['pinnedVersions']
+  }
+
   let payload: Record<string, unknown> | null = null
   if (input.payload && typeof input.payload === 'object' && !Array.isArray(input.payload)) {
     payload = redactUnknown(input.payload, 'payload', redactedFields, seen, 0) as Record<
@@ -268,7 +279,12 @@ export function sanitizeLedgerInput(input: LedgerEventAppendInput): {
     >
   }
 
-  const redactedList = Array.from(redactedFields).sort()
+  const redactedList = Array.from(
+    new Set([
+      ...(Array.isArray(input.redactedFields) ? input.redactedFields : []),
+      ...redactedFields,
+    ]),
+  ).sort()
   const gap: LedgerGapMarker | null =
     input.gap ??
     (redactedList.length > 0
@@ -285,8 +301,10 @@ export function sanitizeLedgerInput(input: LedgerEventAppendInput): {
       summary: summaryRes.value,
       statedRationale,
       evidenceRefs,
+      ...(pinnedVersions !== undefined ? { pinnedVersions } : {}),
       payload,
       gap,
+      ...(redactedList.length > 0 ? { redactedFields: redactedList } : {}),
     },
     redactedFields: redactedList,
   }
