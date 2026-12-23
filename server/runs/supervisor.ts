@@ -20,6 +20,11 @@ import { hashRequestPayload } from '../registry/validation.ts'
 import type { MemoryInboxStore } from '../store/memory-inbox-store.ts'
 import type { RunControlStore, RunRecord } from '../store/run-control-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
+import {
+  buildIdempotencyKey,
+  buildPinnedVersions,
+  type LedgerService,
+} from '../governance/ledger-service.ts'
 import type { ProfileConfig, ProjectBindingConfig } from '../../contracts/registry-v1.ts'
 import type {
   PlanningContext,
@@ -82,6 +87,7 @@ export type RunSupervisorOptions = {
     taskLabel: string
     finalText: string
   }) => void
+  ledger?: LedgerService
 }
 
 export type RunSupervisor = {
@@ -337,6 +343,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     leaseTtlMs = 60_000,
     isOwnerAuthorizedForProject = () => true,
     enforceBudgetLimits = true,
+    ledger,
   } = options
   const getCapabilities = (): ServerCapabilities =>
     typeof capabilities === 'function' ? capabilities() : capabilities
@@ -540,6 +547,27 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
             ? `Token budget exhausted for ${project.name}; dispatch rejected.`
             : `Spend budget exhausted for ${project.name}; dispatch rejected.`,
         })
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: project.id,
+            idempotencyKey: buildIdempotencyKey('runs', 'dispatch_budget_blocked', request.idempotencyKey),
+            actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+            correlationId: binding.bindingId,
+            source: 'runs',
+            action: 'runs.dispatch_blocked',
+            eventType: 'cost',
+            summary: tokenLimitExceeded
+              ? `Token budget exhausted for ${project.name}; dispatch rejected.`
+              : `Spend budget exhausted for ${project.name}; dispatch rejected.`,
+            result: 'blocked',
+            highRisk: false,
+            pinnedVersions: buildPinnedVersions({ profile, binding }),
+            payload: {
+              bindingId: binding.bindingId,
+              reason: tokenLimitExceeded ? 'token_budget_exhausted' : 'spend_budget_exhausted',
+            },
+          })
+        }
         throw new RunControlPolicyError(
           tokenLimitExceeded
             ? `Token budget exhausted for project "${project.id}"`
@@ -654,6 +682,42 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           ? `${profile.name} queued (${blocker}) without blocking other eligible profiles.`
           : sanitizeSummary(`Dispatched "${request.taskLabel}" for ${profile.name}.`),
       })
+
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: project.id,
+          idempotencyKey: buildIdempotencyKey('runs', 'dispatch', request.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: runId,
+          source: 'runs',
+          action: 'runs.dispatch',
+          eventType: 'assignment',
+          summary: event.summary,
+          result: 'recorded',
+          highRisk: false,
+          evidenceRefs: [
+            { kind: 'run', id: runId },
+            { kind: 'assignment', id: assignmentId },
+          ],
+          pinnedVersions: buildPinnedVersions({
+            profile,
+            binding,
+            policy: `registry@r${pinnedRevision}`,
+          }),
+          payload: {
+            runId,
+            assignmentId,
+            bindingId: binding.bindingId,
+            profileId: profile.id,
+            room: request.room ?? null,
+            isReviewTask: Boolean(request.isReviewTask),
+            estimatedSpendUsd: estSpend,
+            estimatedTokens: estTokens,
+            queuedWithBlocker: Boolean(blocker),
+          },
+        })
+      }
 
       const receipt: CommandReceipt = {
         schemaVersion: 2,
@@ -876,6 +940,33 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
             summary: blocker,
           })
 
+          if (ledger) {
+            ledger.recordLedgerEvent({
+              projectId: current.projectId,
+              idempotencyKey: buildIdempotencyKey('runs', 'submit_timeout', current.runId, claimed.outboxAttempts),
+              actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+              correlationId: current.runId,
+              source: 'runs',
+              action: 'runs.submit_timeout',
+              eventType: 'retry',
+              summary: blocker,
+              result: 'unknown',
+              highRisk: false,
+              gap: {
+                code: 'provider_unavailable',
+                field: 'providerResult',
+                message: 'Provider submission timed out; outcome remains unknown until reconciled.',
+              },
+              evidenceRefs: [{ kind: 'run', id: current.runId }],
+              payload: {
+                runId: current.runId,
+                bindingId: current.bindingId,
+                state: 'reconciling',
+                attempts: claimed.outboxAttempts,
+              },
+            })
+          }
+
           return parked
         }
 
@@ -910,6 +1001,28 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           bindingId: current.bindingId,
           summary: blocker,
         })
+
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: current.projectId,
+            idempotencyKey: buildIdempotencyKey('runs', 'submit_failed', current.runId, claimed.outboxAttempts),
+            actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+            correlationId: current.runId,
+            source: 'runs',
+            action: 'runs.submit_failed',
+            eventType: 'outcome',
+            summary: blocker,
+            result: 'failed',
+            highRisk: false,
+            evidenceRefs: [{ kind: 'run', id: current.runId }],
+            payload: {
+              runId: current.runId,
+              bindingId: current.bindingId,
+              state: 'failed',
+              attempts: claimed.outboxAttempts,
+            },
+          })
+        }
 
         return failedRun
       })
@@ -997,6 +1110,27 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           tokensUsed: submitResult.usage.tokensUsed,
           zeroCostModel: submitResult.usage.zeroCostModel,
         })
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: current.projectId,
+            idempotencyKey: buildIdempotencyKey('runs', 'submit_usage', current.runId, claimed.outboxAttempts),
+            actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+            correlationId: current.runId,
+            source: 'runs',
+            action: 'runs.usage_recorded',
+            eventType: 'cost',
+            summary: `Recorded provider usage for run ${current.runId}.`,
+            result: 'recorded',
+            highRisk: false,
+            evidenceRefs: [{ kind: 'run', id: current.runId }],
+            payload: {
+              runId: current.runId,
+              spendUsd: submitResult.usage.costMicros / 1_000_000,
+              tokensUsed: submitResult.usage.tokensUsed,
+              zeroCostModel: submitResult.usage.zeroCostModel,
+            },
+          })
+        }
       }
 
       return runStore.getRun(updated.runId) ?? updated
@@ -1056,6 +1190,32 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           summary:
             'Worker restarted after submit; parked for reconciliation without duplicate dispatch.',
         })
+
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: run.projectId,
+            idempotencyKey: buildIdempotencyKey('runs', 'recover_orphaned', run.runId, run.leaseFencingToken ?? 0),
+            actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+            correlationId: run.runId,
+            source: 'runs',
+            action: 'runs.recover_orphaned',
+            eventType: 'retry',
+            summary: 'Worker restarted after submit; outcome unknown and parked for reconciliation without duplicate dispatch.',
+            result: 'unknown',
+            highRisk: false,
+            gap: {
+              code: 'unknown',
+              field: 'providerResult',
+              message: 'Provider outcome unknown after worker restart; awaiting reconciliation.',
+            },
+            evidenceRefs: [{ kind: 'run', id: run.runId }],
+            payload: {
+              runId: run.runId,
+              bindingId: run.bindingId,
+              state: 'reconciling',
+            },
+          })
+        }
 
         if (inboxStore) {
           if (!existingInboxIds) {
@@ -1203,6 +1363,36 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           tokensUsed: update.tokensUsed ?? run.tokensUsed,
           zeroCostModel: update.zeroCostModel ?? run.zeroCostModel,
         })
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: run.projectId,
+            idempotencyKey: buildIdempotencyKey(
+              'runs',
+              'usage_updated',
+              runId,
+              leaseFencingToken,
+              update.costMicros ?? '',
+              update.tokensUsed ?? '',
+            ),
+            timestamp: nowIso,
+            actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+            correlationId: runId,
+            source: 'runs',
+            action: 'runs.usage_updated',
+            eventType: 'cost',
+            summary: `Updated usage metrics for run ${runId}.`,
+            result: 'recorded',
+            highRisk: false,
+            evidenceRefs: [{ kind: 'run', id: runId }],
+            payload: {
+              runId,
+              spendUsd:
+                update.costMicros !== undefined ? update.costMicros / 1_000_000 : run.spendUsd,
+              tokensUsed: update.tokensUsed ?? run.tokensUsed,
+              zeroCostModel: update.zeroCostModel ?? run.zeroCostModel,
+            },
+          })
+        }
       }
 
       if (update.finalText) {
@@ -1219,6 +1409,30 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           bindingId: run.bindingId,
           summary: `Run ${nextState}.`,
         })
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: run.projectId,
+            idempotencyKey: buildIdempotencyKey('runs', 'terminal', runId, nextState),
+            timestamp: nowIso,
+            actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+            correlationId: runId,
+            source: 'runs',
+            action: `runs.${nextState}`,
+            eventType: 'outcome',
+            summary: `Run ${runId} reached terminal state: ${nextState}.`,
+            result: nextState === 'completed' ? 'succeeded' : 'failed',
+            highRisk: false,
+            evidenceRefs: [{ kind: 'run', id: runId }],
+            payload: {
+              runId,
+              bindingId: run.bindingId,
+              state: nextState,
+              spendUsd:
+                update.costMicros !== undefined ? update.costMicros / 1_000_000 : run.spendUsd,
+              tokensUsed: update.tokensUsed ?? run.tokensUsed,
+            },
+          })
+        }
       }
 
       return runStore.getRun(runId)!
@@ -1288,6 +1502,45 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       if (request.command === 'pause') {
         nextDispatchState = 'paused'
         eventKind = 'paused'
+        summary = `Owner paused new ${project.name} dispatches; existing active runs continue visibly.`
+      } else if (request.command === 'resume') {
+        nextDispatchState = 'active'
+        eventKind = 'resumed'
+        summary = `Owner resumed ${project.name} dispatches.`
+      } else if (request.command === 'freeze') {
+        nextDispatchState = 'frozen'
+        eventKind = 'frozen'
+        summary = `Owner froze ${project.name}; new dispatches and writes halted pending reconciliation.`
+      } else {
+        nextDispatchState = 'active'
+        eventKind = 'unfrozen'
+        summary = `Owner unfroze ${project.name}; eligible queued runs restored.`
+      }
+
+      if (ledger) {
+        const isHighRiskCmd = request.command === 'freeze' || request.command === 'unfreeze'
+        ledger.recordLedgerEvent({
+          projectId,
+          idempotencyKey: buildIdempotencyKey('runs', `project_${request.command}`, request.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: projectId,
+          source: 'runs',
+          action: `runs.project_${request.command}`,
+          eventType: 'human_intervention',
+          summary,
+          statedRationale: request.reason,
+          result: 'succeeded',
+          highRisk: isHighRiskCmd,
+          payload: {
+            command: request.command,
+            dispatchState: nextDispatchState,
+            confirmed: Boolean(request.confirmed),
+          },
+        })
+      }
+
+      if (request.command === 'pause') {
         // Pause stops new dispatches while keeping existing running runs active & visible.
         for (const run of projectRuns) {
           if (run.state === 'queued') {
@@ -1297,10 +1550,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
             })
           }
         }
-        summary = `Owner paused new ${project.name} dispatches; existing active runs continue visibly.`
       } else if (request.command === 'resume') {
-        nextDispatchState = 'active'
-        eventKind = 'resumed'
         for (const run of projectRuns) {
           if (run.state === 'paused') {
             runStore.updateRun(run.runId, {
@@ -1309,10 +1559,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
             })
           }
         }
-        summary = `Owner resumed ${project.name} dispatches.`
       } else if (request.command === 'freeze') {
-        nextDispatchState = 'frozen'
-        eventKind = 'frozen'
         for (const run of projectRuns) {
           if (run.state === 'queued') {
             runStore.updateRun(run.runId, {
@@ -1327,10 +1574,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
             })
           }
         }
-        summary = `Owner froze ${project.name}; new dispatches and writes halted pending reconciliation.`
       } else {
-        nextDispatchState = 'active'
-        eventKind = 'unfrozen'
         for (const run of projectRuns) {
           if (run.state === 'paused') {
             runStore.updateRun(run.runId, {
@@ -1339,7 +1583,6 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
             })
           }
         }
-        summary = `Owner unfroze ${project.name}; eligible queued runs restored.`
       }
 
       runStore.setProjectDispatchState(projectId, nextDispatchState)
@@ -1428,6 +1671,24 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           (runStore.getOutboxForRun(runId, 'submit_run')?.payload.planning as PlanningContext | undefined)?.managerId) {
         return runStore.transaction(() => {
           const now = new Date(clock()).toISOString()
+          if (ledger) {
+            ledger.recordLedgerEvent({
+              projectId: existing.projectId,
+              idempotencyKey: buildIdempotencyKey('runs', 'cancel_queued', request.idempotencyKey),
+              timestamp: now,
+              actor: { actorId: ownerId, actorKind: 'owner' },
+              correlationId: runId,
+              source: 'runs',
+              action: 'runs.cancel',
+              eventType: 'human_intervention',
+              summary: 'Cancelled queued run before submission.',
+              statedRationale: request.reason,
+              result: 'succeeded',
+              highRisk: true,
+              evidenceRefs: [{ kind: 'run', id: runId }],
+              payload: { runId, state: 'cancelled', beforeSubmission: true },
+            })
+          }
           runStore.updateRun(runId, { state: 'cancelled', terminalConfirmedAt: now, cancelRequestedAt: now })
           runStore.settleReservation(runId)
           const outbox = runStore.getOutboxForRun(runId, 'submit_run')!
@@ -1471,6 +1732,24 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
 
       const nowIso = new Date(clock()).toISOString()
       runStore.transaction(() => {
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: existing.projectId,
+            idempotencyKey: buildIdempotencyKey('runs', 'cancel_requested', request.idempotencyKey),
+            timestamp: nowIso,
+            actor: { actorId: ownerId, actorKind: 'owner' },
+            correlationId: runId,
+            source: 'runs',
+            action: 'runs.cancel_requested',
+            eventType: 'human_intervention',
+            summary: 'Cancellation requested; provider confirmation still pending.',
+            statedRationale: request.reason,
+            result: 'recorded',
+            highRisk: true,
+            evidenceRefs: [{ kind: 'run', id: runId }],
+            payload: { runId, state: 'cancel_requested' },
+          })
+        }
         runStore.updateRun(runId, {
           state: 'cancel_requested',
           cancelRequestedAt: existing.cancelRequestedAt ?? nowIso,
@@ -1523,6 +1802,23 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
               cancelResult.summary ?? `Provider confirmed terminal state: ${cancelResult.terminalState}.`,
             ),
           })
+          if (ledger) {
+            ledger.recordLedgerEvent({
+              projectId: current.projectId,
+              idempotencyKey: buildIdempotencyKey('runs', 'cancel_confirmed', request.idempotencyKey),
+              timestamp: confirmedAt,
+              actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+              correlationId: runId,
+              source: 'runs',
+              action: 'runs.cancel_confirmed',
+              eventType: 'outcome',
+              summary: event.summary,
+              result: 'succeeded',
+              highRisk: false,
+              evidenceRefs: [{ kind: 'run', id: runId }],
+              payload: { runId, state: updated.state },
+            })
+          }
           const receipt: CommandReceipt = {
             schemaVersion: 2,
             receiptId: `rcpt-${randomUUID()}`,
@@ -1554,6 +1850,27 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           terminalConfirmedAt: null,
           blocker: 'Cancel request timed out; awaiting provider confirmation of terminal state.',
         })
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: current.projectId,
+            idempotencyKey: buildIdempotencyKey('runs', 'cancel_unconfirmed', request.idempotencyKey),
+            actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+            correlationId: runId,
+            source: 'runs',
+            action: 'runs.cancel_unconfirmed',
+            eventType: 'outcome',
+            summary: 'Cancel request timed out; provider outcome remains unknown pending confirmation.',
+            result: 'unknown',
+            highRisk: false,
+            gap: {
+              code: 'provider_unavailable',
+              field: 'cancelConfirmation',
+              message: 'Cancel confirmation timed out; terminal state remains unknown.',
+            },
+            evidenceRefs: [{ kind: 'run', id: runId }],
+            payload: { runId, state: updated.state },
+          })
+        }
         const projectState = runStore.getProjectControlState(current.projectId)
         const receipt: CommandReceipt = {
           schemaVersion: 2,
@@ -1724,6 +2041,46 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
               : 'Reconciliation did not locate provider run; marked unknown.'),
         ),
       })
+
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: current.projectId,
+          idempotencyKey: buildIdempotencyKey('runs', 'reconciled', request.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: runId,
+          source: 'runs',
+          action: 'runs.reconciled',
+          eventType: 'outcome',
+          summary: event.summary,
+          result: !reconcileResult.found
+            ? 'unknown'
+            : nextState === 'completed'
+              ? 'succeeded'
+              : nextState === 'failed'
+                ? 'failed'
+                : nextState === 'blocked'
+                  ? 'blocked'
+                  : 'recorded',
+          highRisk: false,
+          gap: !reconcileResult.found
+            ? {
+                code: 'unknown',
+                field: 'providerResult',
+                message: 'Provider could not locate run during reconciliation; outcome remains unknown.',
+              }
+            : null,
+          evidenceRefs: [{ kind: 'run', id: runId }],
+          payload: {
+            runId,
+            found: reconcileResult.found,
+            state: nextState,
+            requiresReconciliation,
+            spendUsd: refreshed.spendUsd,
+            tokensUsed: refreshed.tokensUsed,
+          },
+        })
+      }
 
       const receipt: CommandReceipt = {
         schemaVersion: 2,
@@ -1948,19 +2305,60 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         refreshed.tokensUsed !== initialTokensUsed
 
       if (stateChanged || usageChanged) {
+        const recSummary = sanitizeSummary(
+          reconcileResult.summary ??
+            (reconcileResult.found
+              ? `Reconciled run state from provider: ${nextState}.`
+              : 'Reconciliation did not locate provider run; marked unknown.'),
+        )
         runStore.appendActivityEvent({
           projectId: current.projectId,
           kind: 'reconciled',
           actor: 'supervisor',
           runId,
           bindingId: current.bindingId,
-          summary: sanitizeSummary(
-            reconcileResult.summary ??
-              (reconcileResult.found
-                ? `Reconciled run state from provider: ${nextState}.`
-                : 'Reconciliation did not locate provider run; marked unknown.'),
-          ),
+          summary: recSummary,
         })
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: current.projectId,
+            idempotencyKey: buildIdempotencyKey('runs', 'reconcile_internal', runId, nowIso, nextState, refreshed.tokensUsed),
+            timestamp: nowIso,
+            actor: { actorId: 'supervisor', actorKind: 'supervisor' },
+            correlationId: runId,
+            source: 'runs',
+            action: 'runs.reconciled',
+            eventType: stateChanged ? 'outcome' : 'cost',
+            summary: recSummary,
+            result: !reconcileResult.found
+              ? 'unknown'
+              : nextState === 'completed'
+                ? 'succeeded'
+                : nextState === 'failed'
+                  ? 'failed'
+                  : nextState === 'blocked'
+                    ? 'blocked'
+                    : 'recorded',
+            highRisk: false,
+            gap: !reconcileResult.found
+              ? {
+                  code: 'unknown',
+                  field: 'providerResult',
+                  message: 'Provider could not locate run during internal reconciliation; outcome remains unknown.',
+                }
+              : null,
+            evidenceRefs: [{ kind: 'run', id: runId }],
+            payload: {
+              runId,
+              found: reconcileResult.found,
+              state: nextState,
+              stateChanged,
+              usageChanged,
+              spendUsd: refreshed.spendUsd,
+              tokensUsed: refreshed.tokensUsed,
+            },
+          })
+        }
       }
 
       return updated

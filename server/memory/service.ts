@@ -13,6 +13,10 @@ import { sanitizeSummary } from '../runs/validation.ts'
 import type { MemoryInboxStore } from '../store/memory-inbox-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
 import {
+  buildIdempotencyKey,
+  type LedgerService,
+} from '../governance/ledger-service.ts'
+import {
   MemoryConflictError,
   MemoryForbiddenError,
   MemoryNotFoundError,
@@ -32,6 +36,7 @@ export type MemoryServiceOptions = {
   store: MemoryInboxStore
   clock?: () => number
   isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
+  ledger?: LedgerService
 }
 
 export type MemoryService = {
@@ -136,6 +141,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
     store,
     clock = Date.now,
     isOwnerAuthorizedForProject = () => true,
+    ledger,
   } = options
 
   function ensureProjectAccess(ownerId: string, projectId: string): void {
@@ -247,7 +253,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
     if (limit === 0) return []
     const nowMs = clock()
     const allRecords = sweepExpiredRecords(nowMs)
-    return allRecords
+    const notes = allRecords
       .filter(
         (record) =>
           record.layer === 'private_note' &&
@@ -257,6 +263,28 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       )
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
       .slice(0, limit)
+    if (ledger) {
+      ledger.recordLedgerEvent({
+        projectId: params.projectId,
+        idempotencyKey: buildIdempotencyKey('memory', 'private_notes_read', params.projectId, bindingId, nowMs, notes.length),
+        timestamp: new Date(nowMs).toISOString(),
+        actor: { actorId: ownerId, actorKind: 'owner' },
+        correlationId: bindingId,
+        source: 'memory',
+        action: 'memory.private_notes_read',
+        eventType: 'memory_read',
+        summary: `Read ${notes.length} private note reference${notes.length === 1 ? '' : 's'} (content excluded).`,
+        result: 'allowed',
+        highRisk: false,
+        payload: {
+          bindingId,
+          count: notes.length,
+          recordIds: notes.map((n) => n.id),
+          contentRedacted: true,
+        },
+      })
+    }
+    return notes
   }
 
   function recall(params: {
@@ -305,7 +333,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       .listDriftConflicts(params.projectId)
       .filter((c) => c.status === 'unresolved')
 
-    return {
+    const bundle: RecallBundle = {
       schemaVersion: 1,
       projectId: params.projectId,
       query,
@@ -318,6 +346,39 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       orgLessons,
       driftConflicts,
     }
+    if (ledger) {
+      ledger.recordLedgerEvent({
+        projectId: params.projectId,
+        idempotencyKey: buildIdempotencyKey(
+          'memory',
+          'recall',
+          params.projectId,
+          ownerId,
+          nowMs,
+          handoffs.length,
+          decisions.length,
+        ),
+        timestamp: bundle.generatedAt,
+        actor: { actorId: ownerId, actorKind: 'owner' },
+        source: 'memory',
+        action: 'memory.recall',
+        eventType: 'memory_read',
+        summary: `Recalled project memory (${handoffs.length} handoffs, ${decisions.length} decisions, private notes excluded).`,
+        result: 'allowed',
+        highRisk: false,
+        payload: {
+          hasQuery: Boolean(query),
+          handoffCount: handoffs.length,
+          decisionCount: decisions.length,
+          failedApproachCount: failedApproaches.length,
+          openQuestionCount: openQuestions.length,
+          orgLessonCount: orgLessons.length,
+          driftConflictCount: driftConflicts.length,
+          privateNotesExcluded: true,
+        },
+      })
+    }
+    return bundle
   }
 
   function createHandoff(
@@ -395,6 +456,30 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
         payloadHash,
         record,
       )
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: request.projectId,
+          idempotencyKey: buildIdempotencyKey('memory', 'handoff_created', request.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: request.assignmentId,
+          source: 'memory',
+          action: 'memory.handoff_created',
+          eventType: 'memory_change',
+          summary: `Recorded handoff memory entry ${record.id}.`,
+          result: 'succeeded',
+          highRisk: false,
+          evidenceRefs: [{ kind: 'memory_record', id: record.id }],
+          payload: {
+            recordId: record.id,
+            layer: record.layer,
+            kind: record.kind,
+            bindingId: binding.bindingId,
+            assignmentId: request.assignmentId,
+            sourceCount: record.sources.length,
+          },
+        })
+      }
       return record
     })
   }
@@ -479,6 +564,33 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
         expiresAt: null,
         reviewedBy: ownerId,
         reviewedAt: nowIso,
+      }
+
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: existing.projectId ?? 'org',
+          idempotencyKey: buildIdempotencyKey('memory', 'record_promoted', request.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: existing.id,
+          source: 'memory',
+          action: 'memory.record_promoted',
+          eventType: 'memory_change',
+          summary: `Promoted memory record ${existing.id} to ${request.targetLayer} (${promoted.id}).`,
+          result: 'succeeded',
+          highRisk: request.targetLayer === 'org_lesson',
+          evidenceRefs: [
+            { kind: 'memory_record', id: existing.id },
+            { kind: 'memory_record', id: promoted.id },
+          ],
+          payload: {
+            sourceRecordId: existing.id,
+            promotedRecordId: promoted.id,
+            sourceLayer: existing.layer,
+            targetLayer: request.targetLayer,
+            sanitizedForCrossProject: request.sanitizedForCrossProject,
+          },
+        })
       }
 
       if (existing.layer === request.targetLayer) {
@@ -585,6 +697,31 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       reviewedAt: null,
     }
     store.upsertMemoryRecord(record)
+    if (ledger) {
+      ledger.recordLedgerEvent({
+        projectId: record.projectId ?? input.projectId,
+        idempotencyKey: buildIdempotencyKey('memory', 'private_note_recorded', record.id),
+        timestamp: createdAt,
+        actor: { actorId: input.ownerId ?? 'system', actorKind: input.ownerId ? 'owner' : 'system' },
+        correlationId: record.assignmentId ?? record.bindingId,
+        source: 'memory',
+        action: 'memory.private_note_recorded',
+        eventType: 'memory_change',
+        summary: `Recorded private note metadata for ${record.id} (content redacted).`,
+        result: 'recorded',
+        highRisk: false,
+        evidenceRefs: [{ kind: 'memory_record', id: record.id }],
+        payload: {
+          recordId: record.id,
+          layer: record.layer,
+          kind: record.kind,
+          bindingId: record.bindingId,
+          assignmentId: record.assignmentId,
+          trustStatus: record.trustStatus,
+          contentRedacted: true,
+        },
+      })
+    }
     return record
   }
 
@@ -639,6 +776,29 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       }
       store.upsertMemoryRecord(record)
       rebuildIndex()
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: input.projectId,
+          idempotencyKey: buildIdempotencyKey('memory', 'decision_recorded', record.id),
+          timestamp: nowIso,
+          actor: { actorId: input.reviewerId ?? 'local-owner', actorKind: 'owner' },
+          correlationId: record.id,
+          source: 'memory',
+          action: 'memory.decision_recorded',
+          eventType: 'memory_change',
+          summary: `Recorded reviewed project decision ${record.id}.`,
+          result: 'succeeded',
+          highRisk: false,
+          evidenceRefs: [{ kind: 'memory_record', id: record.id }],
+          payload: {
+            recordId: record.id,
+            layer: record.layer,
+            bindingId: record.bindingId,
+            confidence: record.confidence,
+            supersedesId: record.supersedesId,
+          },
+        })
+      }
       return record
     })
   }
@@ -661,6 +821,25 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       detectedAt: new Date(clock()).toISOString(),
     }
     store.upsertDriftConflict(conflict)
+    if (ledger) {
+      ledger.recordLedgerEvent({
+        projectId: conflict.projectId,
+        idempotencyKey: buildIdempotencyKey('memory', 'drift_recorded', conflict.id),
+        timestamp: conflict.detectedAt,
+        actor: { actorId: input.ownerId ?? 'system', actorKind: input.ownerId ? 'owner' : 'system' },
+        correlationId: conflict.id,
+        source: 'memory',
+        action: 'memory.drift_recorded',
+        eventType: 'memory_change',
+        summary: `Memory drift conflict ${conflict.id} recorded (${conflict.status}).`,
+        result: 'recorded',
+        highRisk: false,
+        payload: {
+          conflictId: conflict.id,
+          status: conflict.status,
+        },
+      })
+    }
     return conflict
   }
 
@@ -674,6 +853,24 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
     }
     const updated: DriftConflict = { ...existing, status: 'resolved' }
     store.upsertDriftConflict(updated)
+    if (ledger) {
+      ledger.recordLedgerEvent({
+        projectId: updated.projectId,
+        idempotencyKey: buildIdempotencyKey('memory', 'drift_resolved', updated.id),
+        actor: { actorId: ownerId ?? 'local-owner', actorKind: 'owner' },
+        correlationId: updated.id,
+        source: 'memory',
+        action: 'memory.drift_resolved',
+        eventType: 'memory_change',
+        summary: `Memory drift conflict ${updated.id} resolved.`,
+        result: 'succeeded',
+        highRisk: false,
+        payload: {
+          conflictId: updated.id,
+          status: updated.status,
+        },
+      })
+    }
     return updated
   }
 

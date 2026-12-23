@@ -23,7 +23,7 @@ import {
 } from '../src/ui/auth.ts'
 
 describe('ui/navigation URL query helpers', () => {
-  it('defines all 8 primary tabs in order', () => {
+  it('defines all 9 primary tabs in order', () => {
     assert.deepEqual(
       APP_TABS.map((t) => [t.id, t.label]),
       [
@@ -35,9 +35,11 @@ describe('ui/navigation URL query helpers', () => {
         ['rooms', 'Rooms'],
         ['delivery', 'Delivery'],
         ['research', 'Research'],
+        ['governance', 'Governance'],
       ],
     )
     assert.equal(isAppTab('delivery'), true)
+    assert.equal(isAppTab('governance'), true)
     assert.equal(isAppTab('unknown'), false)
     assert.equal(isAppTab(null), false)
   })
