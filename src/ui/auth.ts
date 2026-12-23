@@ -1,4 +1,10 @@
 export type AuthStatus = 'checking' | 'signed_in' | 'signed_out'
+export type AuthMode = 'env' | 'local'
+export type AuthStateInfo = {
+  mode: AuthMode
+  setupRequired: boolean
+  authenticated: boolean
+}
 
 export const DEV_FIXTURES_STORAGE_KEY = 'watchhouse_dev_fixtures'
 
@@ -71,6 +77,25 @@ export function formatAuthError(status: number | null): string {
     return "Couldn't reach the Watchhouse server. Make sure it's running and try again."
   }
   return "Couldn't sign in right now. Try again in a moment."
+}
+
+export function formatSetupError(
+  status: number | null,
+  serverMessage?: string,
+): string {
+  if (status === 409) {
+    return (
+      serverMessage ||
+      'An owner secret is already configured. Sign in with that secret instead.'
+    )
+  }
+  if (status === 403) {
+    return 'Setup is only allowed from this local Watchhouse address.'
+  }
+  if (status === null) {
+    return "Couldn't reach the Watchhouse server. Make sure it's running and try again."
+  }
+  return "Couldn't create the owner secret right now. Try again in a moment."
 }
 
 export function formatSignOutNotice(status: number | null): string {

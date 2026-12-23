@@ -1,13 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { createSessionManager } from '../server/auth.ts'
+import { DatabaseSync } from 'node:sqlite'
+import {
+  createSessionManager,
+  createSqliteOwnerSecretStore,
+  createSqliteOwnerSessionStore,
+} from '../server/auth.ts'
 import { createDamPoller } from '../server/dam/poller.ts'
 import { createOfficeServer, parseBobTimeoutMs } from '../server/index.ts'
+import { runMigrations } from '../server/store/migrations.ts'
+import { buildStartupPlan } from '../scripts/dev-all.mjs'
 
 const SECRET = 'test-bootstrap-secret-1234567890'
 
-function request(port, { method = 'GET', path = '/', headers = {} } = {}) {
+function request(port, { method = 'GET', path = '/', headers = {}, body = undefined } = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -33,6 +40,9 @@ function request(port, { method = 'GET', path = '/', headers = {} } = {}) {
       },
     )
     req.on('error', reject)
+    if (body !== undefined) {
+      req.write(body)
+    }
     req.end()
   })
 }
@@ -210,4 +220,327 @@ test('server enforces 401/403/503, cookie auth, Host/Origin checks, no-store, an
   } finally {
     await handle.close()
   }
+})
+
+test('local owner auth generates secrets server-side, supports remember-me, rotation, and sign-out', async () => {
+  const db = new DatabaseSync(':memory:')
+  runMigrations(db)
+  const secretStore = createSqliteOwnerSecretStore(db)
+  const sessionStore = createSqliteOwnerSessionStore(db)
+  const poller = makePoller()
+  const sessionManager = createSessionManager({ secretStore, sessionStore })
+  const handle = createOfficeServer({ poller, sessionManager, port: 0 })
+  const { port } = await handle.listen()
+
+  let firstSecret = ''
+  let secondSecret = ''
+  let rememberedCookie = ''
+
+  try {
+    // 1. Starts in setup_required mode
+    const initialStatus = await request(port, { path: '/api/v1/auth/status' })
+    assert.equal(initialStatus.status, 200)
+    assert.deepEqual(JSON.parse(initialStatus.body), {
+      mode: 'local',
+      setupRequired: true,
+      authenticated: false,
+    })
+
+    // 2. Bearer login fails before setup
+    const preSetupLogin = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/session',
+      headers: { Authorization: 'Bearer wh-00000000000000000000000000000000' },
+    })
+    assert.equal(preSetupLogin.status, 401)
+
+    // 3. Reject spoofed Origin, malformed JSON, and oversized payload on setup
+    const spoofedSetup = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/setup',
+      headers: { Origin: 'https://evil.example.com' },
+    })
+    assert.equal(spoofedSetup.status, 403)
+
+    const badJsonSetup = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/setup',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        'Content-Type': 'application/json',
+      },
+      body: '{not-json',
+    })
+    assert.equal(badJsonSetup.status, 400)
+
+    const hugeSetup = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/setup',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ pad: 'a'.repeat(5000) }),
+    })
+    assert.equal(hugeSetup.status, 413)
+
+    // 4. First setup with empty body auto-generates secret (no user-supplied secret required)
+    const setupOk = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/setup',
+      headers: { Origin: 'http://127.0.0.1:5173' },
+    })
+    assert.equal(setupOk.status, 200)
+    const setupJson = JSON.parse(setupOk.body)
+    assert.equal(setupJson.ok, true)
+    assert.equal(setupJson.replaced, false)
+    assert.match(setupJson.secret, /^wh-[0-9a-f]{32}$/)
+    firstSecret = setupJson.secret
+
+    const setCookie = String(setupOk.headers['set-cookie']?.[0] ?? '')
+    assert.ok(setCookie.includes('HttpOnly'))
+    assert.ok(setCookie.includes('SameSite=Strict'))
+    assert.ok(!setCookie.includes('Max-Age='))
+    const cookiePair = setCookie.split(';')[0]
+
+    // 4. Status reports configured + authenticated
+    const postSetupStatus = await request(port, {
+      path: '/api/v1/auth/status',
+      headers: { Cookie: cookiePair },
+    })
+    assert.equal(postSetupStatus.status, 200)
+    assert.deepEqual(JSON.parse(postSetupStatus.body), {
+      mode: 'local',
+      setupRequired: false,
+      authenticated: true,
+    })
+
+    // 5. Plaintext secret is never persisted in SQLite
+    const rawRow = db
+      .prepare('SELECT secret_salt, secret_hash FROM owner_auth_settings WHERE id = 1')
+      .get()
+    assert.ok(rawRow)
+    assert.ok(!String(rawRow.secret_salt).includes(firstSecret))
+    assert.ok(!String(rawRow.secret_hash).includes(firstSecret))
+
+    // 6. Second setup without replace=true is rejected with 409
+    const accidentalSetup = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/setup',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    })
+    assert.equal(accidentalSetup.status, 409)
+
+    // 7. Sign out revokes the session and clears the cookie
+    const signOut = await request(port, {
+      method: 'DELETE',
+      path: '/api/v1/auth/session',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Cookie: cookiePair,
+      },
+    })
+    assert.equal(signOut.status, 200)
+    assert.ok(String(signOut.headers['set-cookie']?.[0] ?? '').includes('Max-Age=0'))
+    const afterSignOut = await request(port, {
+      path: '/api/v1/auth/status',
+      headers: { Cookie: cookiePair },
+    })
+    assert.equal(JSON.parse(afterSignOut.body).authenticated, false)
+
+    // 8. Sign-in with wrong secret fails, right secret with remember=true persists cookie
+    const badLogin = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/session',
+      headers: { Authorization: 'Bearer wrong-owner-secret-00000000' },
+    })
+    assert.equal(badLogin.status, 401)
+
+    const oversizedLogin = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/session',
+      headers: { Authorization: `Bearer ${'x'.repeat(300)}` },
+    })
+    assert.equal(oversizedLogin.status, 401)
+
+    const badLoginJson = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/session',
+      headers: {
+        Authorization: `Bearer ${firstSecret}`,
+        'Content-Type': 'application/json',
+      },
+      body: '{bad-json',
+    })
+    assert.equal(badLoginJson.status, 400)
+
+    const goodLogin = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/session',
+      headers: {
+        Authorization: `Bearer ${firstSecret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ remember: true }),
+    })
+    assert.equal(goodLogin.status, 200)
+    const rememberSetCookie = String(goodLogin.headers['set-cookie']?.[0] ?? '')
+    assert.ok(rememberSetCookie.includes('Max-Age=2592000'))
+    rememberedCookie = rememberSetCookie.split(';')[0]
+    const rawToken = rememberedCookie.split('=')[1]
+    const sessionRow = db
+      .prepare('SELECT token_hash FROM owner_sessions')
+      .get()
+    assert.ok(sessionRow)
+    assert.notEqual(sessionRow.token_hash, rawToken)
+
+    // 9. Explicit replace=true generates a new secret and invalidates old secret AND old remembered cookie
+    const previousRememberedCookie = rememberedCookie
+    const rotate = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/setup',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ replace: true, remember: true }),
+    })
+    assert.equal(rotate.status, 200)
+    const rotateJson = JSON.parse(rotate.body)
+    assert.equal(rotateJson.ok, true)
+    assert.equal(rotateJson.replaced, true)
+    assert.match(rotateJson.secret, /^wh-[0-9a-f]{32}$/)
+    assert.notEqual(rotateJson.secret, firstSecret)
+    secondSecret = rotateJson.secret
+    rememberedCookie = String(rotate.headers['set-cookie']?.[0] ?? '').split(';')[0]
+
+    const oldCookieStatus = await request(port, {
+      path: '/api/v1/auth/status',
+      headers: { Cookie: previousRememberedCookie },
+    })
+    assert.equal(JSON.parse(oldCookieStatus.body).authenticated, false)
+
+    const oldSecretLogin = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/session',
+      headers: { Authorization: `Bearer ${firstSecret}` },
+    })
+    assert.equal(oldSecretLogin.status, 401)
+  } finally {
+    await handle.close()
+  }
+
+  // 10. Fresh SessionManager over same DB keeps remembered session & new secret
+  const restarted = createSessionManager({
+    secretStore: createSqliteOwnerSecretStore(db),
+    sessionStore: createSqliteOwnerSessionStore(db),
+  })
+  const restartedStatus = restarted.getAuthStatus({
+    url: '/api/v1/auth/status',
+    headers: { cookie: rememberedCookie },
+  })
+  assert.deepEqual(restartedStatus, {
+    mode: 'local',
+    setupRequired: false,
+    authenticated: true,
+  })
+  assert.equal(
+    restarted.verifyBootstrapBearer({
+      url: '/api/v1/auth/session',
+      headers: { authorization: `Bearer ${secondSecret}` },
+    }),
+    true,
+  )
+
+  // 11. Expired persisted session is rejected and pruned
+  db.prepare('UPDATE owner_sessions SET expires_at_ms = ?').run(Date.now() - 1000)
+  const expiredRestart = createSessionManager({
+    secretStore: createSqliteOwnerSecretStore(db),
+    sessionStore: createSqliteOwnerSessionStore(db),
+  })
+  assert.equal(
+    expiredRestart.getAuthStatus({
+      url: '/api/v1/auth/status',
+      headers: { cookie: rememberedCookie },
+    }).authenticated,
+    false,
+  )
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM owner_sessions').get().n, 0)
+  db.close()
+})
+
+test('env owner secret disables /api/v1/auth/setup (even with replace) and reports mode env', async () => {
+  const db = new DatabaseSync(':memory:')
+  runMigrations(db)
+  const poller = makePoller()
+  const sessionManager = createSessionManager({
+    bootstrapSecret: SECRET,
+    sessionStore: createSqliteOwnerSessionStore(db),
+  })
+  const handle = createOfficeServer({ poller, sessionManager, port: 0 })
+  const { port } = await handle.listen()
+
+  try {
+    const status = await request(port, { path: '/api/v1/auth/status' })
+    assert.equal(status.status, 200)
+    assert.deepEqual(JSON.parse(status.body), {
+      mode: 'env',
+      setupRequired: false,
+      authenticated: false,
+    })
+
+    const setup = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/setup',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ replace: true }),
+    })
+    assert.equal(setup.status, 409)
+
+    const login = await request(port, {
+      method: 'POST',
+      path: '/api/v1/auth/session',
+      headers: {
+        Authorization: `Bearer ${SECRET}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ remember: true }),
+    })
+    assert.equal(login.status, 200)
+    const setCookie = String(login.headers['set-cookie']?.[0] ?? '')
+    assert.ok(setCookie.includes('Max-Age=2592000'))
+    const cookiePair = setCookie.split(';')[0]
+
+    const signOut = await request(port, {
+      method: 'DELETE',
+      path: '/api/v1/auth/session',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        Cookie: cookiePair,
+      },
+    })
+    assert.equal(signOut.status, 200)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM owner_sessions').get().n, 0)
+  } finally {
+    await handle.close()
+    db.close()
+  }
+})
+
+test('dev-all leaves WATCHHOUSE_OWNER_SECRET unset when not configured so UI setup runs', () => {
+  const plan = buildStartupPlan({
+    env: {},
+    envHints: {},
+    bobDetector: () => false,
+  })
+  assert.equal(plan.secretError, null)
+  assert.equal(plan.serverEnv.WATCHHOUSE_OWNER_SECRET, undefined)
+  assert.match(plan.ownerSecretDisplay, /manage in UI/i)
 })
