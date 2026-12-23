@@ -741,6 +741,27 @@ export function PipelineFlowchart({
             {doneCount} / {stages.length} complete
             {currentStage ? ` · ${STATUS_LABELS[currentStage.status]}: ${currentStage.label}` : ''}
           </span>
+          {currentStage &&
+            (currentStage.externalUrl ? (
+              <a
+                className={`wh-flowchart-next status-${currentStage.status}`}
+                href={currentStage.externalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Next: {currentStage.label}
+                <ExternalLink size={11} aria-hidden="true" />
+              </a>
+            ) : (
+              <button
+                type="button"
+                className={`wh-flowchart-next status-${currentStage.status}`}
+                onClick={() => openStageTab(currentStage)}
+              >
+                Next: {currentStage.label}
+                <ChevronRight size={11} aria-hidden="true" />
+              </button>
+            ))}
         </div>
         <div className="wh-flowchart-legend" aria-hidden="true">
           <span className="wh-flowchart-legend-item status-done">Done</span>

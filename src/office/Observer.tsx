@@ -25,6 +25,8 @@ import {
   FolderKanban,
   LayoutGrid,
   Radio,
+  Server,
+  Terminal,
   Users,
   WifiOff,
   ShieldAlert,
@@ -296,6 +298,13 @@ export function Observer({
   const autonomyPill = home
     ? `${autonomyLevels[home.level] ?? 'Observe'} · L${home.level}`
     : 'Portfolio'
+  const runtimePill = portfolio
+    ? portfolio.runtime.provider === 'bob'
+      ? 'Bob Shell (Local)'
+      : portfolio.observing
+        ? 'Remote server (DAM)'
+        : 'DAM · Disconnected'
+    : null
   const showLegacyHeader = !insideShell || mode === 'fixture'
   return (
     <>
@@ -364,10 +373,10 @@ export function Observer({
         </header>
       )}
       <main className="observer">
-        <div className="row spread overview">
-          <div className="row">
+        <div className="row spread overview office-overview">
+          <div className="row office-overview-meta">
             <h1>{mode === 'live' ? 'Live office' : 'Office preview'}</h1>
-            <span className="count">
+            <span className="count office-pill">
               <Eye />
               {autonomyPill}
               <HelpTip
@@ -375,6 +384,23 @@ export function Observer({
                 content="L0 Observe (read-only) · L1 Suggest (plans on demand) · L2 Develop (changes for human merge) · L3 Deliver (approved low-risk changes) · L4 Operate (scheduled workflows). Shows Portfolio when viewing all projects."
               />
             </span>
+            {runtimePill && portfolio && (
+              <span
+                className={
+                  'count office-pill office-runtime-pill' +
+                  (portfolio.runtime.provider === 'bob' || portfolio.observing
+                    ? ' is-ready'
+                    : ' is-warn')
+                }
+              >
+                {portfolio.runtime.provider === 'bob' ? (
+                  <Terminal />
+                ) : (
+                  <Server />
+                )}
+                {runtimePill}
+              </span>
+            )}
             {portfolio && available.length > 0 && (
               <button className="btn" onClick={() => open('choose')}>
                 Add project
@@ -517,8 +543,8 @@ export function Observer({
               </p>
             )
           ) : (
-            <div className="office-grid">
-              <div className="office-sidebar">
+            <div className="office-control-panels">
+              <div className="office-panels-grid">
                 <section className="office-panel">
                   <h2>
                     <Users />
@@ -549,36 +575,55 @@ export function Observer({
                   ))}
                 </section>
               </div>
-              <OfficeFloor
-                agents={onFloor.map((p) => ({
-                  id: p.profileId,
-                  name: p.name,
-                  look: look(p),
-                  room: roomIndex(p.room),
-                  title: summary(p),
-                  dot: isStale(p) ? 'stale' : (p.primary?.run.state ?? 'gray'),
-                  stale: isStale(p),
-                }))}
-                openAgent={inspect}
-                openRoom={(index) => select({ kind: 'room', index })}
-                paused={offline}
-                legend={
-                  <span className="legend">
+              <details className="office-floor-collapse">
+                <summary className="office-floor-summary">
+                  <span className="office-floor-summary-label">
+                    <LayoutGrid aria-hidden="true" />
                     <span>
-                      <i className="dot" />
-                      Running
+                      Pixel office view · {onFloor.length} active on floor
                     </span>
-                    <span>
-                      <i className="dot blocked" />
-                      Blocked
-                    </span>
-                    <span>
-                      <i className="dot stale" />
-                      Stale
-                    </span>
+                    {unlocated.length > 0 && (
+                      <small>{unlocated.length} on standby</small>
+                    )}
                   </span>
-                }
-              />
+                  <span className="office-floor-summary-cta" aria-hidden="true">
+                    <span>Map</span>
+                    <ChevronDown />
+                  </span>
+                </summary>
+                <div className="office-floor-body">
+                  <OfficeFloor
+                    agents={onFloor.map((p) => ({
+                      id: p.profileId,
+                      name: p.name,
+                      look: look(p),
+                      room: roomIndex(p.room),
+                      title: summary(p),
+                      dot: isStale(p) ? 'stale' : (p.primary?.run.state ?? 'gray'),
+                      stale: isStale(p),
+                    }))}
+                    openAgent={inspect}
+                    openRoom={(index) => select({ kind: 'room', index })}
+                    paused={offline}
+                    legend={
+                      <span className="legend">
+                        <span>
+                          <i className="dot" />
+                          Running
+                        </span>
+                        <span>
+                          <i className="dot blocked" />
+                          Blocked
+                        </span>
+                        <span>
+                          <i className="dot stale" />
+                          Stale
+                        </span>
+                      </span>
+                    }
+                  />
+                </div>
+              </details>
             </div>
           ))}
         {inspected && (
