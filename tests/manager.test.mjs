@@ -9,7 +9,7 @@ import { createMemoryInboxStore } from '../server/store/memory-inbox-store.ts'
 import { createMemoryService } from '../server/memory/service.ts'
 import { createRunControlStore } from '../server/store/run-control-store.ts'
 import { createRunSupervisor, fullRunControlCapabilities } from '../server/runs/supervisor.ts'
-import { createManager } from '../server/manager/service.ts'
+import { createManager, defaultPolicyForProject } from '../server/manager/service.ts'
 import { clean, parsePlan, shortenTitle, validate, occurrence } from '../server/manager/plan.ts'
 import {
   githubWorkspace,
@@ -908,6 +908,7 @@ test('dynamic flags, stale provider commands and unattended runtime changes fail
   h.options.runtime = () => selected
   h.options.planning.enabled = () => false
   h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
   assert.throws(() => h.cmd('start', { title: 'Blocked' }), /Bob Shell/)
   h.options.planning.enabled = () => true
   h.options.planning.enforced = () => false
@@ -1299,4 +1300,38 @@ test('formatIssueBody omits duplicate Goal already in summary and preserves dist
     ),
   )
   assert.equal(distinct.split('\n').at(-1), '<!-- watchhouse:dec-dedupe-1 -->')
+})
+
+test('autonomy-based default Manager policies apply only when no saved row exists', (t) => {
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 0, limits: { maxSpendUsd: 0, maxTokens: 0 } }).mode, 'Manual')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 1, limits: { maxSpendUsd: 5, maxTokens: 30000 } }).mode, 'Manual')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 2, limits: { maxSpendUsd: 0, maxTokens: 0 } }).mode, 'Goal-driven')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 3, limits: { maxSpendUsd: 5, maxTokens: 30000 } }).mode, 'Goal-driven')
+  assert.deepEqual(
+    defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 5, maxTokens: 30000 } }),
+    { ...defaults, mode: 'Continuous', maxCycles: 3, cooldownMinutes: 15 },
+  )
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 0, maxTokens: 30000 } }).mode, 'Goal-driven')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 5, maxTokens: 0 } }).mode, 'Goal-driven')
+
+  // Verify through createManager status() with no manager_projects row
+  for (const [level, expectedMode] of [
+    [0, 'Manual'],
+    [1, 'Manual'],
+    [2, 'Goal-driven'],
+    [3, 'Goal-driven'],
+    [4, 'Continuous'],
+  ]) {
+    const h = fixture(t, level)
+    const view = h.status()
+    assert.equal(view.policy.mode, expectedMode, `L${level} default mode`)
+    if (level === 4) {
+      assert.equal(view.policy.maxCycles, 3)
+      assert.equal(view.policy.cooldownMinutes, 15)
+      assert.equal(view.scheduleProvider, 'dam')
+    }
+    // Saving an explicit policy overrides the autonomy default
+    h.cmd('apply', { policy: { ...defaults, mode: 'Manual' } })
+    assert.equal(h.status().policy.mode, 'Manual')
+  }
 })

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
 import { safeText, type Finding, type Report } from '../../contracts/onboarding-v1.ts'
 
 export class IntakeError extends Error {
@@ -9,7 +10,9 @@ export class IntakeError extends Error {
   }
 }
 export type Reader = ReturnType<typeof githubReader>
-const repoName = /^[\w-]+\/[\w.-]+$/
+const repoName = /^[A-Za-z0-9-]+(?:\/[A-Za-z0-9._-]+)$/
+const ownerRepoLegacy = /^[\w-]+\/[\w.-]+$/
+const newRepoNamePattern = /^[A-Za-z0-9._-]{1,100}$/
 const shaPattern = /^[a-f0-9]{40}$/
 const usablePath = /^[\w.-]+(?:\/[\w.-]+)*$/
 const unavailable = () =>
@@ -20,16 +23,113 @@ function object(value: unknown): RecordValue {
   return value as RecordValue
 }
 
+export function isValidRepoSlug(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  if (!safeText(value) || value.length > 140) return false
+  if (!repoName.test(value) && !ownerRepoLegacy.test(value)) return false
+  const slash = value.indexOf('/')
+  if (slash <= 0 || slash !== value.lastIndexOf('/')) return false
+  const owner = value.slice(0, slash)
+  const name = value.slice(slash + 1)
+  if (!owner || !name) return false
+  if (owner === '.' || owner === '..' || owner.includes('..')) return false
+  if (name === '.' || name === '..' || name.includes('..')) return false
+  if (name.length > 100) return false
+  return true
+}
+
+export function validateOwnerRepo(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new IntakeError(422, 'Enter a repository in owner/repo format.')
+  }
+  const trimmed = value.trim()
+  if (!isValidRepoSlug(trimmed)) {
+    throw new IntakeError(422, 'Invalid repository name. Use owner/repo with letters, numbers, hyphens, dots, or underscores.')
+  }
+  return trimmed
+}
+
+export function validateNewRepoName(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new IntakeError(422, 'Enter a valid repository name.')
+  }
+  const trimmed = value.trim()
+  if (
+    !safeText(trimmed) ||
+    !newRepoNamePattern.test(trimmed) ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('..')
+  ) {
+    throw new IntakeError(
+      422,
+      'Invalid repository name. Use 1–100 letters, numbers, hyphens, dots, or underscores (no "..").',
+    )
+  }
+  return trimmed
+}
+
+export function ensureOnboardingReposTable(db: DatabaseSync): void {
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS onboarding_repos (repo TEXT PRIMARY KEY, created_at TEXT NOT NULL)',
+  )
+}
+
+export function listOnboardingRepos(db: DatabaseSync): string[] {
+  ensureOnboardingReposTable(db)
+  const rows = db
+    .prepare('SELECT repo FROM onboarding_repos ORDER BY created_at ASC, repo ASC')
+    .all() as { repo?: unknown }[]
+  return rows.map((row) => String(row.repo ?? '')).filter(isValidRepoSlug)
+}
+
+export function saveOnboardingRepo(db: DatabaseSync, repo: string, createdAtIso?: string): string {
+  const validated = validateOwnerRepo(repo)
+  ensureOnboardingReposTable(db)
+  const existing = listOnboardingRepos(db).find(
+    (entry) => entry.toLowerCase() === validated.toLowerCase(),
+  )
+  if (existing) return existing
+  db.prepare('INSERT INTO onboarding_repos (repo, created_at) VALUES (?, ?)').run(
+    validated,
+    createdAtIso ?? new Date().toISOString(),
+  )
+  return validated
+}
+
+export function mergeRepoNames(...lists: readonly (readonly string[])[]): string[] {
+  const seen = new Set<string>()
+  const merged: string[] = []
+  for (const list of lists) {
+    for (const raw of list) {
+      if (typeof raw !== 'string') continue
+      const trimmed = raw.trim()
+      if (!isValidRepoSlug(trimmed)) continue
+      const key = trimmed.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      merged.push(trimmed)
+    }
+  }
+  return merged.slice(0, 100)
+}
+
 // Only configured owner/repo pairs can generate requests. Never follow provider URLs.
-export function githubReader(names: string[], token: string, transport: typeof fetch = fetch) {
-  const repositories = token
-    ? [...new Set(names)]
-        .filter((n) => repoName.test(n) && !n.endsWith('/..') && !n.endsWith('/.') && safeText(n))
-        .slice(0, 100)
-        .map((name) => ({ id: createHash('sha256').update(name).digest('hex'), name }))
-    : []
+export function githubReader(
+  names: string[] | (() => string[]),
+  token: string,
+  transport: typeof fetch = fetch,
+) {
+  const getRepositories = () => {
+    if (!token) return []
+    const raw = typeof names === 'function' ? names() : names
+    return mergeRepoNames(raw).map((name) => ({
+      id: createHash('sha256').update(name).digest('hex'),
+      name,
+    }))
+  }
   function connection(id: string) {
-    const repo = repositories.find((r) => r.id === id)
+    const repo = getRepositories().find((r) => r.id === id)
     if (!repo) throw new IntakeError(403, 'Repository access denied.')
     const signal = AbortSignal.timeout(18000)
     async function read(path: string, limit = 128 * 1024): Promise<unknown> {
@@ -206,7 +306,9 @@ export function githubReader(names: string[], token: string, transport: typeof f
     return { repository, revision, scannedAt: new Date().toISOString(), findings, gaps }
   }
   return {
-    repositories,
+    get repositories() {
+      return getRepositories()
+    },
     scan,
     async verify(id: string, report: Report) {
       const { identity, read } = connection(id)

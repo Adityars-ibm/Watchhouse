@@ -1,7 +1,14 @@
 import { githubWorkspace } from './manager/github.ts'
 import { createManager } from './manager/service.ts'
 import { createOnboarding, projectAccess, type Onboarding } from './onboarding/service.ts'
-import { githubReader, IntakeError } from './onboarding/github.ts'
+import {
+  ensureOnboardingReposTable,
+  githubReader,
+  IntakeError,
+  isValidRepoSlug,
+  listOnboardingRepos,
+  mergeRepoNames,
+} from './onboarding/github.ts'
 import { effectiveBindings } from './onboarding/bindings.ts'
 import { randomBytes } from 'node:crypto'
 import { completeTeamWork } from './onboarding/work.ts'
@@ -2319,15 +2326,53 @@ async function main(): Promise<void> {
       return mcpTokens.find((t) => t.bindingId === binding && t.projectId === project)?.participantId ?? agent
     },
   }
+  ensureOnboardingReposTable(registryStore.db)
+  const importReposEnv = (process.env.WATCHHOUSE_IMPORT_REPOS ?? '')
+    .split(',')
+    .map((n) => n.trim())
+    .filter(Boolean)
+  const importToken = process.env.WATCHHOUSE_IMPORT_TOKEN?.trim() ?? ''
+  const managerGithubToken = process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN?.trim() ?? ''
+  const getMergedImportRepos = () =>
+    mergeRepoNames(importReposEnv, listOnboardingRepos(registryStore.db))
+  const readerToken = importToken || managerGithubToken
+  const createRepoToken = managerGithubToken || importToken
+  const managerWorkspacesByRepo = new Map<string, ReturnType<typeof githubWorkspace>>()
+  const resolveManagerWorkspace = (repo: string) => {
+    if (!managerGithubToken || !isValidRepoSlug(repo)) {
+      throw new IntakeError(422, 'Configure the approved repository and scoped token.')
+    }
+    const allowed = new Set(
+      [...(githubRepo ? [githubRepo] : []), ...getMergedImportRepos()].map((r) => r.toLowerCase()),
+    )
+    if (!allowed.has(repo.toLowerCase())) {
+      throw new IntakeError(422, 'Repository outside configured scope.')
+    }
+    const key = repo.toLowerCase()
+    let workspace = managerWorkspacesByRepo.get(key)
+    if (!workspace) {
+      workspace = githubWorkspace(registryStore.db, repo, managerGithubToken)
+      managerWorkspacesByRepo.set(key, workspace)
+    }
+    return workspace
+  }
+  const managerGithubRouter: ReturnType<typeof githubWorkspace> | undefined = managerGithubToken
+    ? {
+        issue: (t, guard) => resolveManagerWorkspace(t.repo).issue(t, guard),
+        publish: (t, stage, raw, parent, guard, expectedBase) =>
+          resolveManagerWorkspace(t.repo).publish(t, stage, raw, parent, guard, expectedBase),
+        merged: (t, number, head, baseSha) =>
+          resolveManagerWorkspace(t.repo).merged(t, number, head, baseSha),
+        archive: (t, parent, implementation) =>
+          resolveManagerWorkspace(t.repo).archive(t, parent, implementation),
+      }
+    : undefined
   if (managerEnabled)
     manager = createManager({
       runtime,
       inbox: inboxService,
       deliveryStore,
-      github:
-        githubRepo && process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN
-          ? githubWorkspace(registryStore.db, githubRepo, process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN)
-          : undefined,
+      github: managerGithubRouter,
       store: registryStore,
       registry: baseRegistry,
       planning,
@@ -2352,10 +2397,10 @@ async function main(): Promise<void> {
       }
       return next
     },
-    reader: githubReader(
-      (process.env.WATCHHOUSE_IMPORT_REPOS ?? '').split(',').map((n) => n.trim()),
-      process.env.WATCHHOUSE_IMPORT_TOKEN?.trim() ?? '',
-    ),
+    reader: githubReader(getMergedImportRepos, readerToken),
+    envRepos: importReposEnv,
+    readToken: readerToken,
+    writeToken: createRepoToken,
     research,
     planning,
   })
