@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react'
 import {
   AlertOctagon,
   AlertTriangle,
@@ -22,7 +22,7 @@ import type { RegistryRole } from '../../contracts/registry-v1.ts'
 import { Panel } from '../memory/Panel.tsx'
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
-import { parseNavState } from '../ui/navigation.ts'
+import { parseNavState, serializeNavSearch } from '../ui/navigation.ts'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import {
@@ -188,6 +188,7 @@ function NewTraceForm({
       : 1
 
   const [projectChoice, setProjectChoice] = useState(initialSelection)
+  const [projectChoiceTouched, setProjectChoiceTouched] = useState(false)
   const [customProjectId, setCustomProjectId] = useState('')
   const [projectName, setProjectName] = useState('')
   const [changeId, setChangeId] = useState('')
@@ -207,15 +208,23 @@ function NewTraceForm({
 
   useEffect(() => {
     if (projects.length === 0) return
-    if (projectChoice === CUSTOM_PROJECT_OPTION) return
-    if (!projects.some((p) => p.id === projectChoice)) {
-      setProjectChoice(
-        projects.some((p) => p.id === defaultProjectId)
-          ? defaultProjectId
-          : projects[0].id,
-      )
+    const preferred =
+      defaultProjectId && projects.some((p) => p.id === defaultProjectId)
+        ? defaultProjectId
+        : projects[0].id
+    if (!projectChoiceTouched) {
+      if (projectChoice !== preferred) {
+        setProjectChoice(preferred)
+      }
+      return
     }
-  }, [projects, defaultProjectId, projectChoice])
+    if (
+      projectChoice !== CUSTOM_PROJECT_OPTION &&
+      !projects.some((p) => p.id === projectChoice)
+    ) {
+      setProjectChoice(preferred)
+    }
+  }, [projects, defaultProjectId, projectChoice, projectChoiceTouched])
 
   useEffect(() => {
     if (autonomyTouched) return
@@ -333,6 +342,7 @@ function NewTraceForm({
       setProjectName('')
       setRiskTier('low')
       setAutonomyTouched(false)
+      setProjectChoiceTouched(false)
       setAutonomyLevel(resolveInitialLevel(projectChoice))
       setImplementationPrsTotal('1')
       setSpecApproved(false)
@@ -368,7 +378,10 @@ function NewTraceForm({
             <select
               value={projectChoice}
               disabled={busy}
-              onChange={(e) => setProjectChoice(e.target.value)}
+              onChange={(e) => {
+                setProjectChoiceTouched(true)
+                setProjectChoice(e.target.value)
+              }}
             >
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -1084,11 +1097,46 @@ function DeliveryWorkspace({
         </div>
       )}
 
-      {data && projectTraces.length === 0 && (
-        <p className="delivery-empty delivery-card">
-          No delivery traces match the current filter.
-        </p>
-      )}
+      {data && projectTraces.length === 0 && (() => {
+        const roomsHref = `${window.location.pathname}${serializeNavSearch(
+          { tab: 'rooms', projectId: projectFilter },
+          window.location.search,
+        )}`
+        const officeHref = `${window.location.pathname}${serializeNavSearch(
+          { tab: 'office', projectId: projectFilter },
+          window.location.search,
+        )}`
+        const go = (e: MouseEvent<HTMLAnchorElement>, href: string) => {
+          e.preventDefault()
+          window.history.pushState(null, '', href)
+          window.dispatchEvent(new PopStateEvent('popstate'))
+        }
+        return (
+          <div className="delivery-empty delivery-card" style={{ display: 'grid', gap: 10 }}>
+            <strong>No delivery traces yet</strong>
+            <p className="muted" style={{ margin: 0 }}>
+              Delivery traces appear automatically after a planning room accepts
+              a plan and the Manager publishes the issue or opens an OpenSpec PR.
+            </p>
+            <div className="delivery-line" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <a
+                href={roomsHref}
+                className="btn delivery-btn-compact"
+                onClick={(e) => go(e, roomsHref)}
+              >
+                Open Rooms
+              </a>
+              <a
+                href={officeHref}
+                className="btn delivery-btn-compact"
+                onClick={(e) => go(e, officeHref)}
+              >
+                Open Office / Manager
+              </a>
+            </div>
+          </div>
+        )
+      })()}
 
       {data && projectTraces.length > 0 && (
         <div className="delivery-layout">

@@ -37,6 +37,11 @@ import { Panel } from '../memory/Panel.tsx'
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import {
+  humanizeLabel,
+  isRawIdentifier,
+  truncateWordBoundary,
+} from '../ui/format.ts'
 import { parseNavState, serializeNavSearch } from '../ui/navigation.ts'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
@@ -83,25 +88,32 @@ function AgentName({
   )
 }
 
-function roomDisplayTitle(room: DesignRoomView): {
+function roomDisplayTitle(
+  room: DesignRoomView,
+  maxLength = 96,
+): {
   heading: string
+  fullHeading: string
   context: string | null
   showQuestionSeparately: boolean
 } {
   const isGenericKickoff = room.title.trim() === 'First planning meeting'
   const question = room.question.trim()
-  if (isGenericKickoff && question) {
-    return {
-      heading: question,
-      context: 'Planning kickoff',
-      showQuestionSeparately: false,
-    }
-  }
+  const rawHeading =
+    isGenericKickoff && question ? question : room.title.trim()
+  const shortened = truncateWordBoundary(rawHeading, maxLength)
   return {
-    heading: room.title,
-    context: null,
-    showQuestionSeparately: Boolean(question),
+    heading: shortened.text,
+    fullHeading: rawHeading,
+    context: isGenericKickoff && question ? 'Planning kickoff' : null,
+    showQuestionSeparately:
+      Boolean(question) &&
+      (!isGenericKickoff || shortened.truncated),
   }
+}
+
+function visibleWorkRef(workRef: string): string | null {
+  return isRawIdentifier(workRef) ? null : workRef
 }
 
 function EvidenceList({ items }: { items: EvidenceLink[] }) {
@@ -117,7 +129,7 @@ function EvidenceList({ items }: { items: EvidenceLink[] }) {
               className="rooms-ev-kind"
               style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
             >
-              {item.kind}
+              {humanizeLabel(item.kind)}
             </span>
             {href ? (
               <a href={href} target="_blank" rel="noopener noreferrer">
@@ -141,6 +153,10 @@ function PositionCard({
   position: RevealedPosition
   agentNames: AgentNameMap
 }) {
+  const [expandedAction, setExpandedAction] = useState(false)
+  const proposedShort = p.proposedAction
+    ? truncateWordBoundary(p.proposedAction, 200)
+    : null
   return (
     <article
       className={
@@ -154,7 +170,7 @@ function PositionCard({
           <strong>
             <AgentName id={p.participantId} agentNames={agentNames} />
           </strong>
-          <span className="rooms-role">{p.role}</span>
+          <span className="rooms-role">{humanizeLabel(p.role)}</span>
           {p.isChallenger && (
             <span className="rooms-badge rooms-badge-challenger">
               <ShieldAlert aria-hidden="true" />
@@ -167,15 +183,39 @@ function PositionCard({
             {stanceLabels[p.stance]}
           </span>
           <span className={`rooms-severity rooms-severity-${p.severity}`}>
-            {p.severity}
+            {humanizeLabel(p.severity)}
           </span>
         </div>
       </div>
       <p>{p.summary}</p>
       <EvidenceList items={p.evidence} />
-      {p.proposedAction && (
+      {p.proposedAction && proposedShort && (
         <div className="rooms-action-note">
-          <b>Proposed action:</b> {p.proposedAction}
+          <b>Proposed action:</b>{' '}
+          {expandedAction || !proposedShort.truncated
+            ? p.proposedAction
+            : proposedShort.text}
+          {proposedShort.truncated && (
+            <>
+              {' '}
+              <button
+                type="button"
+                style={{
+                  background: 'transparent',
+                  border: 0,
+                  padding: 0,
+                  color: 'var(--gold)',
+                  fontSize: 'inherit',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  textDecoration: 'underline',
+                }}
+                onClick={() => setExpandedAction((prev) => !prev)}
+              >
+                {expandedAction ? 'Show less' : 'Show more'}
+              </button>
+            </>
+          )}
         </div>
       )}
       <small>
@@ -208,7 +248,7 @@ function DemoFeedbackCard({
           <strong>
             <AgentName id={item.authorId} agentNames={agentNames} />
           </strong>
-          <span className="rooms-role">{item.role}</span>
+          <span className="rooms-role">{humanizeLabel(item.role)}</span>
         </div>
         {item.reopensSpecGate && (
           <span className="rooms-badge rooms-badge-danger">
@@ -398,13 +438,17 @@ function RoomDetail({
               <span className="rooms-chip">{titleInfo.context}</span>
             )}
             <span className="rooms-chip">{room.projectName}</span>
-            <span className="rooms-mono muted">{room.workRef}</span>
+            {visibleWorkRef(room.workRef) && (
+              <span className="rooms-mono muted">{room.workRef}</span>
+            )}
           </div>
           <span className={`rooms-phase rooms-phase-${room.phase}`}>
             {phaseLabels[room.phase]}
           </span>
         </div>
-        <h2 id={`room-title-${room.id}`}>{titleInfo.heading}</h2>
+        <h2 id={`room-title-${room.id}`} title={titleInfo.fullHeading}>
+          {titleInfo.heading}
+        </h2>
         {titleInfo.showQuestionSeparately && (
           <p className="rooms-question">{room.question}</p>
         )}
@@ -569,7 +613,7 @@ function RoomDetail({
                 <strong>
                   <AgentName id={s.participantId} agentNames={agentNames} />
                 </strong>
-                <span className="rooms-role">{s.role}</span>
+                <span className="rooms-role">{humanizeLabel(s.role)}</span>
                 {s.isChallenger && (
                   <span className="rooms-badge rooms-badge-challenger">
                     Challenger
@@ -692,6 +736,8 @@ function RoomDetail({
         <dl className="rooms-mini-dl">
           <dt>Room ID</dt>
           <dd className="rooms-mono">{room.id}</dd>
+          <dt>Work ref</dt>
+          <dd className="rooms-mono">{room.workRef}</dd>
           {room.escalatedInboxRequestId && (
             <>
               <dt>Escalation request ID</dt>
@@ -921,7 +967,9 @@ function DemoFeedbackForm({
             <button className="btn primary" disabled={busy} type="submit">
               {busy ? 'Recording…' : 'Record feedback'}
             </button>
-            <small className="muted">Room: {room.workRef}</small>
+            {visibleWorkRef(room.workRef) && (
+              <small className="muted">Room: {room.workRef}</small>
+            )}
           </div>
         </form>
       </div>
@@ -1064,6 +1112,14 @@ function RoomsWorkspace({
   const uniqueSnapshotIntents = data
     ? deduplicatedIntents(data.issueIntents)
     : []
+  const activeRoomIntentIds = new Set(
+    activeRoom?.decision
+      ? deduplicatedIntents(activeRoom.issueIntents).map((i) => i.decisionId)
+      : [],
+  )
+  const otherSnapshotIntents = uniqueSnapshotIntents.filter(
+    (i) => !activeRoomIntentIds.has(i.decisionId),
+  )
   const blindCount = data ? data.rooms.filter(isBlindRound).length : 0
   const deadlockCount = data ? data.rooms.filter(isDeadlocked).length : 0
 
@@ -1220,11 +1276,17 @@ function RoomsWorkspace({
                       {phaseLabels[room.phase]}
                     </span>
                   </div>
-                  <strong>{roomDisplayTitle(room).heading}</strong>
+                  <strong title={roomDisplayTitle(room, 72).fullHeading}>
+                    {roomDisplayTitle(room, 72).heading}
+                  </strong>
                   <div className="rooms-line muted rooms-agenda-meta">
                     <span>{room.projectName}</span>
-                    <span>·</span>
-                    <span className="rooms-mono">{room.workRef}</span>
+                    {visibleWorkRef(room.workRef) && (
+                      <>
+                        <span>·</span>
+                        <span className="rooms-mono">{room.workRef}</span>
+                      </>
+                    )}
                   </div>
                   <div className="rooms-line spread rooms-agenda-foot">
                     <small>
@@ -1421,23 +1483,25 @@ function RoomsWorkspace({
         </div>
       )}
 
-      {data && uniqueSnapshotIntents.length > 0 && (
+      {data && otherSnapshotIntents.length > 0 && (
         <section
           className="rooms-section rooms-intents-summary"
-          aria-label="Snapshot issue intents summary"
+          aria-label="Other queued issue intents summary"
         >
           <div className="rooms-line spread">
             <h3>
               <Layers aria-hidden="true" />
-              Follow-up issue intents queued for delivery
+              {activeRoomIntentIds.size > 0
+                ? 'Other queued follow-up issue intents'
+                : 'Follow-up issue intents queued for delivery'}
               <HelpTip
                 label="Queued issue intents help"
                 content="Accepted planning meetings queue one deduplicated follow-up issue intent per decision so GitHub issues can be created without duplicates."
               />
             </h3>
             <span className="rooms-badge rooms-badge-queued">
-              {uniqueSnapshotIntents.length}{' '}
-              {uniqueSnapshotIntents.length === 1 ? 'intent' : 'intents'} ·
+              {otherSnapshotIntents.length}{' '}
+              {otherSnapshotIntents.length === 1 ? 'intent' : 'intents'} ·
               GitHub issue pending
             </span>
           </div>

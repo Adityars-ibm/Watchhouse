@@ -29,6 +29,11 @@ import type {
 import { Dialog } from '../office/presentation.tsx'
 import { Panel } from '../memory/Panel.tsx'
 import { ApiError, apiJson } from '../memory/shared.ts'
+import { registryClient } from '../registry/client.ts'
+import {
+  cleanDoublePunctuation,
+  replaceBindingIds,
+} from '../ui/format.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
@@ -142,6 +147,19 @@ function matchesStatusFilter(
   }
 }
 
+function statusSortRank(status: OwnerInboxRequest['status']): number {
+  switch (status) {
+    case 'verification_failed':
+    case 'waiting_owner':
+    case 'verification_pending':
+    case 'expired_parked':
+      return 0
+    case 'resolved':
+    case 'proceeded_reversible':
+      return 1
+  }
+}
+
 type Decision = { request: OwnerInboxRequest; option?: DecisionOption }
 
 export function Inbox({
@@ -209,12 +227,41 @@ function Queue({
   const current = useRef<AbortController | null>(null)
   const retryKeys = useRef(new Map<string, string>())
   const [focus, setFocus] = useState('')
+  const [agentNames, setAgentNames] = useState<Map<string, string>>(
+    () => new Map(),
+  )
   useEffect(() => {
     if (focus) {
       document.getElementById('inbox-' + focus)?.focus()
       setFocus('')
     }
   }, [focus])
+  useEffect(() => {
+    if (!live || authRequired) return
+    const controller = new AbortController()
+    void registryClient(controller.signal)
+      .load()
+      .then((snap) => {
+        if (controller.signal.aborted) return
+        const profiles = new Map(snap.profiles.map((p) => [p.id, p.name]))
+        const discovered = new Map(
+          snap.discoveredAgents.map((a) => [a.damAgentId, a.displayLabel]),
+        )
+        const next = new Map<string, string>()
+        for (const b of snap.bindings) {
+          const name = profiles.get(b.profileId) ?? discovered.get(b.damAgentId)
+          if (name) {
+            next.set(b.bindingId, name)
+            next.set(b.damAgentId, name)
+          }
+        }
+        setAgentNames(next)
+      })
+      .catch(() => {
+        // Non-fatal: fall back to raw IDs if registry lookup fails.
+      })
+    return () => controller.abort()
+  }, [live, authRequired])
 
   function openDecision(next: Decision) {
     setNote('')
@@ -491,17 +538,23 @@ function Queue({
                     {group.length} {group.length === 1 ? 'request' : 'requests'}
                   </small>
                 </h2>
-                {group.map((request) => (
-                  <RequestCard
-                    key={request.id}
-                    request={request}
-                    choose={openDecision}
-                    busy={busy}
-                    receipts={data.receipts.filter(
-                      (rec) => rec.requestId === request.id,
-                    )}
-                  />
-                ))}
+                {[...group]
+                  .sort(
+                    (a, b) =>
+                      statusSortRank(a.status) - statusSortRank(b.status),
+                  )
+                  .map((request) => (
+                    <RequestCard
+                      key={request.id}
+                      request={request}
+                      choose={openDecision}
+                      busy={busy}
+                      agentNames={agentNames}
+                      receipts={data.receipts.filter(
+                        (rec) => rec.requestId === request.id,
+                      )}
+                    />
+                  ))}
               </section>
             ))}
           </div>
@@ -530,15 +583,24 @@ function Queue({
                     <div className="inbox-receipt" key={rec.receiptId}>
                       <strong>
                         <ReceiptText aria-hidden="true" />{' '}
-                        {req?.title ?? rec.requestId} ·{' '}
-                        <Timestamp value={rec.recordedAt} />
+                        {cleanDoublePunctuation(
+                          replaceBindingIds(
+                            req?.title ?? rec.requestId,
+                            agentNames,
+                          ),
+                        )}{' '}
+                        · <Timestamp value={rec.recordedAt} />
                       </strong>
                       <p>
-                        {rec.actor}
+                        {replaceBindingIds(rec.actor, agentNames)}
                         {optionLabel ? ` · ${optionLabel}` : ''} ·{' '}
                         <code>{rec.receiptId}</code>
                       </p>
-                      <p>{rec.summary}</p>
+                      <p>
+                        {cleanDoublePunctuation(
+                          replaceBindingIds(rec.summary, agentNames),
+                        )}
+                      </p>
                       {rec.resumeCommandId ? (
                         <strong className="inbox-good">
                           <CheckCircle2 aria-hidden="true" /> Work resumed once
@@ -569,7 +631,9 @@ function Queue({
                 whiteSpace: 'normal',
               }}
             >
-              {decision.request.title}
+              {cleanDoublePunctuation(
+                replaceBindingIds(decision.request.title, agentNames),
+              )}
             </h3>
           </div>
           {decision.option ? (
@@ -659,13 +723,17 @@ function RequestCard({
   request: r,
   choose,
   busy,
+  agentNames,
   receipts,
 }: {
   request: OwnerInboxRequest
   choose: (d: Decision) => void
   busy: boolean
+  agentNames: Map<string, string>
   receipts: InboxDecisionReceipt[]
 }) {
+  const fmt = (value: string) =>
+    cleanDoublePunctuation(replaceBindingIds(value, agentNames))
   const check = r.verification
   const closed = r.status === 'resolved' || r.status === 'proceeded_reversible'
   const failure = r.status === 'verification_failed'
@@ -673,8 +741,14 @@ function RequestCard({
   const spendEstimates = extractSpendEstimates(r)
   return (
     <article className="inbox-card" aria-labelledby={'inbox-' + r.id}>
-      <div className="inbox-meta">
+      <div
+        className="inbox-meta"
+        style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 10px' }}
+      >
         <strong className={'inbox-priority ' + r.priority}>{r.priority}</strong>
+        <span aria-hidden="true" style={{ opacity: 0.45 }}>
+          ·
+        </span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
           {r.riskCategory.replaceAll('_', ' ')}
           <HelpTip
@@ -682,6 +756,9 @@ function RequestCard({
             align="left"
             content={riskCategoryHelp[r.riskCategory]}
           />
+        </span>
+        <span aria-hidden="true" style={{ opacity: 0.45 }}>
+          ·
         </span>
         <span>
           <Timer />
@@ -695,6 +772,7 @@ function RequestCard({
                 ? 'inbox-danger'
                 : 'inbox-gold'
           }
+          style={{ marginLeft: 'auto' }}
         >
           {statusLabels[r.status]}
         </b>
@@ -702,14 +780,14 @@ function RequestCard({
       <h3
         tabIndex={-1}
         id={'inbox-' + r.id}
-        title={r.title}
+        title={fmt(r.title)}
         style={{
           overflowWrap: 'break-word',
           wordBreak: 'normal',
           whiteSpace: 'normal',
         }}
       >
-        {r.title}
+        {fmt(r.title)}
       </h3>
       {spendEstimates.length > 0 && (
         <div
@@ -757,11 +835,15 @@ function RequestCard({
       )}
       <dl>
         <dt>Blocked</dt>
-        <dd>{r.whatIsBlocked}</dd>
+        <dd>{fmt(r.whatIsBlocked)}</dd>
         <dt>Already tried</dt>
-        <dd>{r.whatWasTried.join(' · ') || 'No attempts recorded'}</dd>
+        <dd>
+          {r.whatWasTried.map(fmt).join(' · ') || 'No attempts recorded'}
+        </dd>
         <dt>In parallel</dt>
-        <dd>{r.parallelWorkContinuing.join(' · ') || 'No parallel work'}</dd>
+        <dd>
+          {r.parallelWorkContinuing.map(fmt).join(' · ') || 'No parallel work'}
+        </dd>
         {!r.preAuthorizedReversibleFallback && !closed && (
           <>
             <dt>Fallback</dt>
@@ -770,7 +852,7 @@ function RequestCard({
         )}
       </dl>
       <div className="inbox-options">
-        <strong>{r.exactDecision}</strong>
+        <strong>{fmt(r.exactDecision)}</strong>
         {r.secureProviderUrl && (
           <a
             href={r.secureProviderUrl}
@@ -819,9 +901,9 @@ function RequestCard({
               content="Replying records your decision, but blocked work resumes only after an independent check confirms the dependency is satisfied."
             />
           </strong>
-          <p>{check.description}</p>
+          <p>{fmt(check.description)}</p>
           {check.failureReason && (
-            <p className="inbox-danger">{check.failureReason}</p>
+            <p className="inbox-danger">{fmt(check.failureReason)}</p>
           )}
           {check.lastCheckedAt && <Timestamp value={check.lastCheckedAt} />}
         </div>
@@ -842,9 +924,10 @@ function RequestCard({
             <Timestamp value={rec.recordedAt} />
           </strong>
           <p>
-            {rec.actor} · {r.options.find((o) => o.id === rec.optionId)?.label}
+            {replaceBindingIds(rec.actor, agentNames)} ·{' '}
+            {r.options.find((o) => o.id === rec.optionId)?.label}
           </p>
-          <p>{rec.summary}</p>
+          <p>{fmt(rec.summary)}</p>
           {rec.resumeCommandId ? (
             <strong className="inbox-good">
               <CheckCircle2 /> Work resumed once

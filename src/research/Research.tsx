@@ -27,6 +27,7 @@ import type {
 import { Panel } from '../memory/Panel.tsx'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { parseNavState } from '../ui/navigation.ts'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { createResearchClient, ResearchApiError } from './client.ts'
@@ -57,11 +58,17 @@ const riceFormulaHelp = (
 
 const planningRoomHelp = (
   <span>
-    External research signals are untrusted evidence, so shortlisted pitches
-    always go through a Planning Room for team review before any code work
-    starts.
+    Research signals and owner pitches are treated as unverified evidence until
+    reviewed in a Planning Room, so shortlisted pitches always go through team
+    review before any code work starts.
   </span>
 )
+
+function isManualOwnerPitch(pitch: ResearchPitch): boolean {
+  return pitch.corroboratingSources.some((src) =>
+    /\b(manual|owner|brief|pitch)\b/i.test(src),
+  )
+}
 
 function MeterBar({
   label,
@@ -421,10 +428,17 @@ function PitchCard({
       <h3>{pitch.title}</h3>
 
       <div className="research-line research-flags">
-        <span className="research-badge research-badge-warn">
-          <ShieldAlert aria-hidden="true" />
-          Untrusted external evidence
-        </span>
+        {isManualOwnerPitch(pitch) ? (
+          <span className="research-badge research-badge-neutral">
+            <ClipboardList aria-hidden="true" />
+            Owner pitch
+          </span>
+        ) : (
+          <span className="research-badge research-badge-warn">
+            <ShieldAlert aria-hidden="true" />
+            External evidence
+          </span>
+        )}
         <span className="research-badge research-badge-lock">
           <LockKeyhole aria-hidden="true" />
           Needs Planning Room review
@@ -561,11 +575,7 @@ function PitchCard({
       <div className="research-line spread research-pitch-foot">
         <div className="research-line">
           <span className="muted">Corroborating sources:</span>
-          {pitch.corroboratingSources.map((src) => (
-            <code key={src} className="research-source-chip research-mono">
-              {src}
-            </code>
-          ))}
+          <span>{pitch.corroboratingSources.join(' · ')}</span>
         </div>
         <small className="muted">
           <Timestamp value={pitch.createdAt} />
@@ -665,10 +675,23 @@ function ResearchWorkspace({
   )
   const [error, setError] = useState<ResearchApiError | null>(null)
   const [busy, setBusy] = useState(false)
-  const [projectFilter, setProjectFilter] = useState('')
+  const [projectFilter, setProjectFilter] = useState(() =>
+    live ? parseNavState(window.location.search).projectId : '',
+  )
   const [overflowNotice, setOverflowNotice] = useState<string | null>(null)
   const previousPitchIds = useRef<Set<string> | null>(null)
   const current = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    if (!live) return
+    const handlePop = () => {
+      const next = parseNavState(window.location.search).projectId
+      setProjectFilter(next)
+      void load(undefined, next)
+    }
+    window.addEventListener('popstate', handlePop)
+    return () => window.removeEventListener('popstate', handlePop)
+  }, [live])
 
   async function load(
     operation?: (signal: AbortSignal) => Promise<void>,
@@ -839,6 +862,14 @@ function ResearchWorkspace({
                 selected={projectFilter}
                 refresh={() => void load(undefined, projectFilter, true)}
               />
+              <p
+                className="muted"
+                style={{ margin: '-6px 2px 4px', fontSize: 12 }}
+              >
+                RICE ranges: Reach (0+, affected users or workflows) · Impact
+                (0–3 scale) · Confidence (0–100%, stored as 0–1) · Effort
+                (&gt;0 person-weeks).
+              </p>
               {overflowNotice && (
                 <div
                   className="research-banner research-banner-warn"

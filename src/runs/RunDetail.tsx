@@ -12,6 +12,7 @@ import type { RunDetail, RunDetailHandoff } from '../../contracts/run-control-v2
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { formatUsd, summarizeStructuredJson } from '../ui/format.ts'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { label } from './Controls.tsx'
 import { formatRunDuration, isTerminalRun } from './validation.ts'
@@ -156,11 +157,7 @@ export function extractInjectedContext(
     : null
 }
 
-const money = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  maximumFractionDigits: 6,
-})
+const money = { format: formatUsd }
 const tokens = new Intl.NumberFormat('en-US')
 
 function CopyButton({ text, copyLabel }: { text: string; copyLabel?: string }) {
@@ -200,6 +197,7 @@ function HandoffItem({ h }: { h: RunDetailHandoff }) {
     Object.values(h.details).some((v) =>
       Array.isArray(v) ? v.length > 0 : v != null,
     )
+  const parsedSummary = summarizeStructuredJson(h.summary)
   return (
     <article className="rd-handoff">
       <div className="rc-line">
@@ -208,10 +206,15 @@ function HandoffItem({ h }: { h: RunDetailHandoff }) {
           <Timestamp value={h.createdAt} className="rd-ts" />
         </span>
       </div>
-      <p>{h.summary}</p>
-      {hasDetails && (
+      <p>{parsedSummary.isJson ? parsedSummary.summary : h.summary}</p>
+      {(hasDetails || parsedSummary.isJson) && (
         <TechDetails label="Technical details">
-          <pre className="rd-pre">{JSON.stringify(h.details, null, 2)}</pre>
+          {parsedSummary.isJson && (
+            <pre className="rd-pre">{parsedSummary.pretty ?? h.summary}</pre>
+          )}
+          {hasDetails && (
+            <pre className="rd-pre">{JSON.stringify(h.details, null, 2)}</pre>
+          )}
         </TechDetails>
       )}
     </article>
@@ -301,7 +304,7 @@ function AgentContextSection({
               <small>Memory</small>
               <p style={{ fontSize: 13 }}>
                 {contextSource === 'recorded'
-                  ? `${context.projectMemoryCount} reviewed project, ${context.privateNoteCount} private notes`
+                  ? `${context.projectMemoryCount} reviewed project ${context.projectMemoryCount === 1 ? 'note' : 'notes'}, ${context.privateNoteCount} private ${context.privateNoteCount === 1 ? 'note' : 'notes'}`
                   : 'Not recorded for this run'}
               </p>
             </div>
@@ -593,7 +596,7 @@ export function RunDetailDrawer({
                   <small>Tokens</small>
                   <p>
                     {run.usage.tokensUsed === 0 && run.usage.spendUsd > 0
-                      ? 'Not reported by runtime'
+                      ? 'Tokens: Not reported by runtime'
                       : tokens.format(run.usage.tokensUsed)}
                   </p>
                 </div>
@@ -613,20 +616,34 @@ export function RunDetailDrawer({
             />
 
             {/* Final output */}
-            {detail.finalText && (
-              <section className="rd-section">
-                <div className="rc-line">
-                  <h3><FileText /> Output</h3>
-                  <div className="row">
-                    {detail.outputTruncated && (
-                      <small className="rd-trunc">Truncated at 100 KB</small>
-                    )}
-                    <CopyButton text={detail.finalText} copyLabel="output" />
+            {detail.finalText && (() => {
+              const parsedOutput = summarizeStructuredJson(detail.finalText, 360)
+              return (
+                <section className="rd-section">
+                  <div className="rc-line">
+                    <h3><FileText /> Output</h3>
+                    <div className="row">
+                      {detail.outputTruncated && (
+                        <small className="rd-trunc">Truncated at 100 KB</small>
+                      )}
+                      <CopyButton text={detail.finalText} copyLabel="output" />
+                    </div>
                   </div>
-                </div>
-                <pre className="rd-pre rd-output">{detail.finalText}</pre>
-              </section>
-            )}
+                  {parsedOutput.isJson ? (
+                    <>
+                      <p style={{ marginBottom: 8 }}>{parsedOutput.summary}</p>
+                      <TechDetails label={parsedOutput.pretty ? 'Formatted JSON' : 'Raw output'}>
+                        <pre className="rd-pre rd-output">
+                          {parsedOutput.pretty ?? detail.finalText}
+                        </pre>
+                      </TechDetails>
+                    </>
+                  ) : (
+                    <pre className="rd-pre rd-output">{detail.finalText}</pre>
+                  )}
+                </section>
+              )
+            })()}
 
             {/* MCP Handoffs */}
             {detail.handoffs.length > 0 && (
@@ -652,15 +669,18 @@ export function RunDetailDrawer({
             {detail.activityEvents.length > 0 && (
               <section className="rd-section">
                 <h3>Activity Timeline</h3>
-                {detail.activityEvents.map((e) => (
-                  <div key={e.id} className="rd-event">
-                    <div className="rc-line">
-                      <small>{label(e.kind)}</small>
-                      <Timestamp value={e.timestamp} className="rd-ts" />
+                {detail.activityEvents.map((e) => {
+                  const parsed = summarizeStructuredJson(e.summary)
+                  return (
+                    <div key={e.id} className="rd-event">
+                      <div className="rc-line">
+                        <small>{label(e.kind)}</small>
+                        <Timestamp value={e.timestamp} className="rd-ts" />
+                      </div>
+                      <p>{parsed.isJson ? parsed.summary : e.summary}</p>
                     </div>
-                    <p>{e.summary}</p>
-                  </div>
-                ))}
+                  )
+                })}
               </section>
             )}
 
