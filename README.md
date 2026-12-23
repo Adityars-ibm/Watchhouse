@@ -1,61 +1,65 @@
 # Watchhouse
 
-Control room for running a reusable team of DAM agents across isolated projects — taking an idea through evidence-led planning, OpenSpec-first specs, bounded execution, independent peer review, and governed delivery.
-
-[Product specification](SPEC.md) · [Roadmap & work split](docs/roadmap.md) · [Delivery walkthrough](docs/workflow.md) · [Contracts](contracts/README.md)
+Control room for running a reusable team of AI agents across isolated projects — using either **local Bob Shell** or **remote DAM** — from project intake and planning rooms through specs, prototypes, independent peer review, and GitHub delivery.
 
 ![Watchhouse office](docs/office.png)
 
-## Status
+## What You Can Do
 
-All nine OpenSpec packages (`01`–`09`, Milestones A–F) plus project onboarding are implemented, verified (`242` passing tests, strict TypeScript checks, production build), and on `main`:
-
-| Milestone | Packages | What Works Today |
-| --- | --- | --- |
-| A · Observe | `01 add-dam-observer`, `02 add-live-office` | Live read-only DAM CLI observer (`agent list`, `approval list --status pending`, `session list`), background parallel poller, strict prompt redaction, `HttpOnly; SameSite=Strict` owner session auth, Fixture and Live Office UI |
-| B · Configure | `03 add-team-registry` | SQLite store (`node:sqlite`), 4-layer persona overlays (Role → Personality → Preset → Flavour), dry-run drift diff, privilege-escalation rejection, cross-project isolation, retired binding history, Registry editor UI |
-| C · Operate | `04 add-run-control`, `05 add-team-memory`, `06 add-owner-inbox` | Fenced leases, crash-after-submit reconciliation, hybrid dollar + token budgets, scoped MCP handoff service, 4-layer memory with 30-day private expiry & code-vs-spec drift, Needs You inbox with verified resume |
-| D · Collaborate | `07 add-design-rooms` | Blind round-1 positions, two-round deadlock → inbox escalation, deduplicated planning issue intents (`queued_for_08`), demo scope-change reopening of spec gate, zero PR vote authority |
-| E · Deliver | `08 add-governed-delivery` | Spec-first trace, `dam/peer-review` check evaluation, independent reviewer eligibility, revision-bound stale approval invalidation, G3 merge queue, single final archive & rollback receipts |
-| F · Sustain | `09 add-bounded-research` | Quiet-source precheck (`Autonomy Level 1` on-demand vs `4` scheduled), RICE scoring (`effort > 0`), configurable open/weekly caps (default `20/20`, promotable overflow), deduplication/reconsideration, advisory-only reviewer scorecards |
-
-> **External write boundary:** Live **read-only** observation of `https://dam.res.ibm.com` works today. External **write** adapters (`dam run` / `dam run cancel`, GitHub API writes, and unattended scheduled cron runs) are intentionally disabled/stubbed by default until explicitly enabled.
+- **Onboard projects safely:** Start from an idea or run a read-only GitHub scan against a pinned commit without executing repo code.
+- **Run locally or against DAM:** Switch between **Bob Shell** (local CLI) and **DAM** (remote server) directly from the Office header.
+- **Configure isolated teams:** Assign roles, personas, autonomy levels (`Observe` → `Operate`), spend/token caps, and per-project boundaries in **Registry**.
+- **Collaborate with guardrails:** Run blind round-1 planning meetings in **Rooms**, rank ideas in **Research**, resolve blockers in **Needs You**, and inspect live outputs, handoffs, and cost in **Runs**.
+- **Retain context across runs:** Track shared decisions/handoffs alongside 30-day per-agent private notes in **Memory** that carry into consecutive runs.
+- **Deliver with human oversight:** Require independent review (`dam/peer-review`) in **Delivery**, or opt into goal-driven **Manager** orchestration.
 
 ---
 
-## Run Locally
+## Quick Start
 
-Requires Node `22.15+` and npm.
+### Prerequisites
 
-### 1. Add your first project
+- **Node.js `22.15+`** and **npm**
+- **Agent runtime** (pick one or both):
+  - **Local Bob Shell:** Signed-in `bob` CLI on your machine (default when `DAM_SERVER` is not set).
+  - **Remote DAM:** Signed-in `dam` CLI (`dam auth login`) or a `DAM_TOKEN`, plus your `DAM_SERVER` URL.
+- **Optional:** Authenticated `gh` CLI for GitHub delivery actions, and `openspec` CLI on `PATH` if using Manager spec validation.
 
-Install dependencies with `npm ci`. Start `npm run dev:all` (or `npm run server:live` and `npm run dev` in separate terminals). Open the Vite URL and sign in with the owner secret. If you haven't configured `WATCHHOUSE_OWNER_SECRET`, the API prints a temporary secret once at startup. The owner session is required for project setup.
+### Install & Run
 
-- **Start from an idea** saves a name and a first goal in Observe mode. No DAM server, GitHub connection or bindings file is required. A missing default bindings file means no file-based assignments. An explicitly configured missing or malformed file stops startup.
-- **Import from GitHub** requires a server-side `WATCHHOUSE_IMPORT_TOKEN` with read-only access to selected repositories and a comma-separated `WATCHHOUSE_IMPORT_REPOS` allowlist such as `example/atlas,example/docs`. Grant metadata and contents read access, plus optional issues read access. Restart the API after editing the server environment. Keep these settings separate from the delivery adapter and never put credentials in Vite variables.
-- **Authorize read-only scan** reads the default branch at a pinned revision. The scanner inspects paths, root package metadata, OpenSpec files and a sample of issue metadata. It never runs tests or executes repository code. Review assumptions, correct them or leave them open. Flag a conflict only when the linked specification is approved. Confirm **Add project** to save. Temporary previews expire after 15 minutes.
-- **Portfolio → Add project** starts another intake. Select an existing idea and choose **Connect repository** to attach code without changing its brief or team. **View report** opens project Memory with source links and review history.
+```sh
+npm ci
+cp .env.example .env   # optional — edit for DAM, GitHub, or custom Bob workspaces
+npm run dev:all
+```
 
-### Team and first planning meeting
+This starts the loopback API (`http://127.0.0.1:8787`) and the UI (`http://127.0.0.1:5173`). *(You can also run `npm run server:live` and `npm run dev` in separate terminals.)*
 
-In **Meet your team**, create profiles or assign existing ones to separate discovered DAM agents with verifiable isolation. Review the desk preview, stage permissions and run a Registry plan before applying. You can skip team setup. **Observe** never dispatches agents.
+1. Open `http://127.0.0.1:5173`.
+2. Sign in with `WATCHHOUSE_OWNER_SECRET`. If you didn't set one in `.env`, the API prints a temporary secret once in the terminal at startup.
+3. Want to explore the UI first without signing in or connecting an agent runtime? Switch **Live** → **Fixture** in the top bar.
 
-### Run a team from the browser
+---
 
-For local Bob Shell, select Bob in the runtime picker and use a signed-in Bob CLI. For remote DAM, the local server needs a signed-in DAM client, `DAM_SERVER`, `WATCHHOUSE_ENABLE_RUN_CONTROL=1`, `WATCHHOUSE_LIVE_DAM_RUN=1`, `WATCHHOUSE_ENFORCE_BUDGETS=1` and a comma-separated `WATCHHOUSE_SANDBOX_AGENTS` allowlist. This is server configuration. The owner does not need to issue terminal commands for each assignment. With no matching MCP principal, the server collects the final answer from the original DAM session. Existing project-scoped MCP participants continue to submit positions through MCP.
+## Setup Guides
 
-1. In **Meet your team**, expand **Set up a team from discovered agents** on an unassigned Observe project. Choose a manager, a researcher and a builder. Add other specialists as needed. Verify each agent’s workspace and credential isolation, enter a non-secret evidence reference and stage the team. Review **Run plan** before **Apply**. The starter grants Develop access with two concurrent slots. Blank spend and token caps mean uncapped. Registry represents these as zero. Positive caps are enforced using reservations and provider usage.
-2. Choose **Research → New research pitch**. Record sources, assumptions, risks, experiment and scoring estimates. Save, review the planning team and start planning. Alternatively use **First meeting** on the project brief. Both routes queue two real runs. Opening an existing pending or accepted pitch resumes its room.
-3. In **Rooms**, reveal both responses and record your rationale. Only accepting a plan queues an issue request. A veto blocks acceptance. Check **Runs** for interrupted or unknown submissions before retrying.
-4. In the accepted room, choose an agent to **Draft spec**. Read the returned spec and choose **Approve spec for prototype**. Choose a builder and **Build prototype**. Download the proposed patch or request independent review from another agent and profile. The room retains each version and its source. Treat the patch as untrusted until inspected and tested.
-5. This workflow ends with a reviewed prototype. Local approval does not authorize a PR, issue creation, merge or deployment. The separate delivery gates still apply. No generated code runs on the Watchhouse host.
+### Option A: Local Bob Shell (Fastest Setup)
 
-See the [onboarding API contract](contracts/ONBOARDING-README.md) and [verification notes](docs/onboarding/README.md).
+No remote server required. Make sure the `bob` CLI is signed in locally, then start `npm run dev:all` without setting `DAM_SERVER` (or set `WATCHHOUSE_PROVIDER=bob`).
 
-### 2. Live Read-Only Backend (Paired with DAM + Local SQLite)
+By default, Watchhouse exposes `bob-manager`, `bob-researcher`, `bob-builder`, and `bob-reviewer` (plus `bob-architect` when Manager mode is enabled). To map projects to local directories and restrict where Bob can run, add to `.env`:
 
-1. Copy `.env.example` to `.env`, set `DAM_SERVER` (e.g. `https://dam.res.ibm.com`), and ensure `dam auth login` is active (or set a scoped `DAM_TOKEN`). Never commit `.env` or put tokens in `VITE_*`.
-2. Create an untracked `bindings.local.json` (gitignored):
+```env
+WATCHHOUSE_PROVIDER=bob
+WATCHHOUSE_BOB_WORKSPACE_ROOT=/abs/path/to/workspaces
+WATCHHOUSE_BOB_PROJECT_WORKSPACES={"my-project-id":"/abs/path/to/repo"}
+WATCHHOUSE_BOB_ALLOWED_ROOTS=/abs/path/to/workspaces,/abs/path/to/repo
+```
+
+### Option B: Remote DAM
+
+1. Add `DAM_SERVER=https://<your-dam-host>` to `.env` and make sure `dam auth login` is active (or set `DAM_TOKEN`).
+2. **Read-only observation** works out of the box. To map pre-existing DAM agents at startup, create an untracked `bindings.local.json` and set `WATCHHOUSE_BINDINGS_FILE=bindings.local.json`:
    ```json
    {
      "schemaVersion": 1,
@@ -73,81 +77,97 @@ See the [onboarding API contract](contracts/ONBOARDING-README.md) and [verificat
      ]
    }
    ```
-3. Start the loopback API server and Vite dev server in separate terminals:
-   ```sh
-   WATCHHOUSE_BINDINGS_FILE=bindings.local.json npm run server:live
-   npm run dev -- --host 127.0.0.1
+3. **To let Watchhouse dispatch live DAM runs**, explicitly opt in on the server with only isolated sandbox agents:
+   ```env
+   WATCHHOUSE_ENABLE_RUN_CONTROL=1
+   WATCHHOUSE_LIVE_DAM_RUN=1
+   WATCHHOUSE_ENFORCE_BUDGETS=1
+   WATCHHOUSE_SANDBOX_AGENTS=agent-id-1,agent-id-2,agent-id-3
    ```
-   Optional environment variables:
-   - `WATCHHOUSE_API_PORT` (default `8787`) — loopback API port (`127.0.0.1` only)
-   - `WATCHHOUSE_DEV_PORT` (default `5173`) — exact loopback Vite origin allowed by `Host`/`Origin` checks
-   - `WATCHHOUSE_DB_PATH` (default `watchhouse.local.sqlite`, gitignored) — SQLite database path
-   - `WATCHHOUSE_OWNER_SECRET` — bootstrap bearer secret (if omitted, an ephemeral secret is printed once to local stdout)
-   - `WATCHHOUSE_POLL_INTERVAL_MS` (default `8000`) — background DAM poll interval
-   - `WATCHHOUSE_ENABLE_RUN_CONTROL=1` — enables the `/api/v1/runs*` mutation routes (paired with `WATCHHOUSE_LIVE_DAM_RUN=1` + `WATCHHOUSE_SANDBOX_AGENTS` for DAM, or local Bob Shell via `WATCHHOUSE_PROVIDER=bob`)
-   - `WATCHHOUSE_RESEARCH_OPEN_CAP` / `WATCHHOUSE_RESEARCH_WEEKLY_CAP` (default `20`) — default open/weekly research pitch caps per project
-4. Switch any panel to **Live** mode and enter `WATCHHOUSE_OWNER_SECRET` in the in-memory `Owner session required` prompt (or call `POST /api/v1/auth/session` with `Authorization: Bearer <secret>`), which sets an `HttpOnly; SameSite=Strict` cookie.
+
+### Optional: GitHub Repository Import & Delivery
+
+- **Read-only repository import (Onboarding):** Set a fine-grained read-only token (`metadata` + `contents`, optional `issues`) and repo allowlist in `.env`, then restart the API:
+  ```env
+  WATCHHOUSE_IMPORT_TOKEN=<read-only-token>
+  WATCHHOUSE_IMPORT_REPOS=owner/repo1,owner/repo2
+  ```
+- **PR checks & merges (Delivery):** Ensure `gh` is authenticated locally. Delivery automatically uses the project's onboarded repository, or falls back to `WATCHHOUSE_GITHUB_REPO=owner/repo` (and refuses to write if neither is set).
+- **Never** put tokens in `VITE_*` variables or commit `.env`.
+
+### Optional: Manager Mode & Scoped MCP Callbacks
+
+- **Manager orchestration:** Set `WATCHHOUSE_MANAGER=1` (plus `WATCHHOUSE_MANAGER_GITHUB_TOKEN` and `WATCHHOUSE_GITHUB_REPO` for GitHub publication) to unlock goal-driven, scheduled, and continuous coordination under the Office brief. See [docs/manager-orchestration.md](docs/manager-orchestration.md).
+- **MCP JSON-RPC 2.0 endpoint:** Set `WATCHHOUSE_MCP_TOKENS='[{"token":"...","bindingId":"...","participantId":"...","projectId":"..."}]'` to let agents submit handoffs, room positions, and PR verdicts directly to `POST /api/v1/mcp/rpc`.
 
 ---
 
-## Verify
+## Using Watchhouse
+
+1. **Create a project (Office → Add project):**
+   - **Start from an idea** to save a brief in `Observe` mode immediately, or
+   - **Import from GitHub** to run a read-only scan at a pinned commit, review/correct assumptions, and save the report to **Memory**.
+   - You can connect a repository to an existing idea later via **Connect repository**.
+2. **Assign your team (Meet your team / Registry):**
+   - Choose **Bob Shell** or **DAM** in the runtime picker.
+   - Expand **Set up a team from discovered agents**, assign a manager, researcher, builder, and reviewer(s), record workspace isolation evidence, preview **Run plan**, and **Apply**.
+   - Set spend/token caps as needed (leave blank for uncapped).
+3. **Plan work (Research & Rooms):**
+   - Create a pitch in **Research → New research pitch** or click **First meeting** on the project brief to dispatch planning runs.
+   - Open **Rooms** to reveal blind round-1 responses, review trade-offs, and record your decision.
+4. **Draft specs & build prototypes (Rooms):**
+   - In an accepted room, choose **Draft spec**, review and **Approve spec for prototype**, then **Build prototype** and request independent review from another agent.
+   - Local prototype approval never pushes, opens PRs, or runs generated code on your host.
+5. **Monitor, intervene, and deliver:**
+   - **Runs:** Track active/past runs and click any row to inspect output, spend/tokens, MCP handoffs, and timeline — or **Cancel** / **Reconcile**.
+   - **Needs You:** Resolve escalations, deadlocks, and approval gates; Watchhouse verifies live run/provider health before resuming work.
+   - **Memory:** Review shared decisions/handoffs, add 30-day per-agent private notes for consecutive-run learning, and resolve code-vs-spec drift.
+   - **Delivery:** Register PRs, record independent `dam/peer-review` verdicts (reviewers start in `shadow` mode), queue merges, and archive completed changes.
+
+---
+
+## Environment Reference
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `WATCHHOUSE_OWNER_SECRET` | Owner sign-in secret (min 16 chars) | Generated & printed once at startup |
+| `WATCHHOUSE_DB_PATH` | SQLite database file path | `watchhouse.local.sqlite` |
+| `WATCHHOUSE_API_PORT` / `WATCHHOUSE_DEV_PORT` | Loopback API & Vite ports (`127.0.0.1` only) | `8787` / `5173` |
+| `WATCHHOUSE_PROVIDER` | Default runtime (`bob` or `dam`) | `dam` if `DAM_SERVER` set, else `bob` |
+| `WATCHHOUSE_DISABLE_BOB` | Set `1` to disable local Bob Shell | unset |
+| `WATCHHOUSE_BOB_AGENTS` | Comma-separated Bob agent IDs | `bob-manager,bob-researcher,bob-builder,bob-reviewer` |
+| `WATCHHOUSE_BOB_WORKSPACE_ROOT` / `WATCHHOUSE_BOB_PROJECT_WORKSPACES` / `WATCHHOUSE_BOB_ALLOWED_ROOTS` | Bob working directory & path allowlist config | unset |
+| `WATCHHOUSE_BOB_ENABLE_MCP` | Set `1` to enable Watchhouse MCP for Bob runs | `0` |
+| `DAM_SERVER` / `DAM_TOKEN` | Remote DAM URL & optional headless token | unset |
+| `WATCHHOUSE_ENABLE_RUN_CONTROL`, `WATCHHOUSE_LIVE_DAM_RUN`, `WATCHHOUSE_ENFORCE_BUDGETS`, `WATCHHOUSE_SANDBOX_AGENTS` | Opt-in live DAM execution & budget enforcement | disabled |
+| `WATCHHOUSE_IMPORT_TOKEN` / `WATCHHOUSE_IMPORT_REPOS` | Read-only GitHub scan credentials & repo allowlist | unset |
+| `WATCHHOUSE_GITHUB_REPO` | Fallback `owner/repo` for Delivery & Manager | unset (uses onboarded repo) |
+| `WATCHHOUSE_MANAGER` / `WATCHHOUSE_MANAGER_GITHUB_TOKEN` | Enable Phase 2 Manager (`=1`) & scoped GitHub token | disabled |
+| `WATCHHOUSE_MCP_TOKENS` | Scoped per-agent JSON tokens for `/api/v1/mcp/rpc` | unset |
+| `WATCHHOUSE_RESEARCH_OPEN_CAP` / `WATCHHOUSE_RESEARCH_WEEKLY_CAP` | Default open/weekly research pitch caps per project | `20` / `20` |
+
+See `.env.example` for the full template (including polling/timeout tuning).
+
+---
+
+## Useful Commands
 
 ```sh
-npm test
-npm run typecheck:server
-npm run build
-npm run test:e2e
-openspec validate --all --strict --no-interactive
+npm run dev:all           # Run API + UI together
+npm test                  # Run test suite (requires `openspec` CLI on PATH for manager spec tests)
+npm run typecheck:server  # Type-check backend
+npm run build             # Type-check frontend & build production bundle
+npm run dam:ask -- "Your question"  # One-shot question to DAM_AGENT_ID in .env
 ```
 
-> Loopback HTTP integration tests require permission to bind and connect to `127.0.0.1`. Node `22.15` emits experimental warnings for `--experimental-strip-types` and `node:sqlite`; exit codes and JSON responses are unaffected.
-
----
-
-## Ask a DAM Agent (One-Shot Helper)
-
-The standalone helper sends one real question to a configured agent using `.env` (`DAM_SERVER`, `DAM_AGENT_ID`, `DAM_TIMEOUT_SECONDS`):
+Optional Playwright smoke test (requires `playwright` installed and a running stack):
 
 ```sh
-npm run dam:ask -- "Which DAM documentation describes sessions and streaming responses?"
+WATCHHOUSE_E2E_URL=http://127.0.0.1:5173 WATCHHOUSE_OWNER_SECRET=<secret> npm run test:e2e
 ```
 
-Each call starts a fresh session and can consume the agent's budget.
-
 ---
 
-## Running a Real End-to-End Pilot on a Disposable Repository
+## Further Documentation
 
-You can **observe** real working DAM agents live today (`server:live` + external `dam run` / `npm run dam:ask`). To have **Watchhouse itself drive a full end-to-end run** on a real dummy/disposable GitHub repository (dispatching agents, running meetings, opening PRs, checking `dam/peer-review`, and merging), you need:
-
-### 1. External Prerequisites (You Provide)
-- **A disposable GitHub repository** with branch protection requiring CI + the `dam/peer-review` status check.
-- **At least 2–3 distinct DAM agents** on your DAM server (e.g., manager/researcher, developer author, and independent QA/peer reviewer) — each in an isolated container with scoped access to that disposable repository (independent reviewer cannot be the author or an alias).
-- **A scoped GitHub App or fine-grained token** restricted strictly to the disposable repository (permissions: issues, pull requests, contents, checks) — stored server-side only, never in the browser or `.env` committed to git.
-
-### 2. Real External Adapters (Implemented, Opt-In via Environment Variables)
-All three real adapters are implemented behind safe opt-in env flags so default runs never mutate external state:
-1. **Live DAM execution provider ([server/runs/dam-run-provider.ts](server/runs/dam-run-provider.ts)):**
-   Enable with `WATCHHOUSE_ENABLE_RUN_CONTROL=1`, `WATCHHOUSE_LIVE_DAM_RUN=1`, and `WATCHHOUSE_SANDBOX_AGENTS=<agentId1>,<agentId2>`. Runs bounded `dam run --async --prompt-file -`, `dam run cancel`, `dam run get`, and `dam metrics` (combining dollar spend caps and token caps for zero-cost internal models).
-2. **Real GitHub delivery adapter ([server/delivery/github-adapter.ts](server/delivery/github-adapter.ts)):**
-   Uses async `gh` CLI subprocesses outside SQLite transactions, resolving the repository per project from onboarding metadata (`project_intake.review_json`) with `WATCHHOUSE_GITHUB_REPO=<owner>/<repo>` as fallback, and failing closed when unconfigured. Posts `dam/peer-review` commit statuses, enforces `shadowComparisonMode: true` without merging until enabled, merges with `--match-head-commit`, and records non-destructive archive/rollback audit-issue receipts.
-3. **Live MCP JSON-RPC 2.0 endpoint ([server/mcp/http-server.ts](server/mcp/http-server.ts)):**
-   Enable with `WATCHHOUSE_MCP_TOKENS='[{"token":"...","bindingId":"...","participantId":"...","projectId":"..."}]'`. Exposes `POST /api/v1/mcp/rpc` with timing-safe per-agent bearer scoping for `watchhouse_submit_handoff`, `watchhouse_submit_room_position`, and `watchhouse_submit_pr_verdict`.
-
-*(Optional)* Default Owner Inbox verification callbacks in `server/index.ts` check live run/room/provider health before resuming work so **Needs You** verifies dependencies before clearing blockers.
-
----
-
-## Key Contracts & Delivery Notes
-
-- **Contracts (`contracts/`):** [office-v1.ts](contracts/office-v1.ts) · [registry-v1.ts](contracts/registry-v1.ts) · [run-control-v2.ts](contracts/run-control-v2.ts) · [memory-v1.ts](contracts/memory-v1.ts) · [inbox-v1.ts](contracts/inbox-v1.ts) · [rooms-v1.ts](contracts/rooms-v1.ts) · [delivery-v1.ts](contracts/delivery-v1.ts) · [research-v1.ts](contracts/research-v1.ts)
-- **Delivery evidence (`docs/`):**
-  - Milestone A (`01`–`02`): [neon-delivery.md](docs/neon-delivery.md) · [astra-delivery.md](docs/astra-delivery.md)
-  - Milestone B (`03`): [neon-registry-delivery.md](docs/neon-registry-delivery.md) · [astra-registry-delivery.md](docs/astra-registry-delivery.md)
-  - Milestone C (`04`–`06`): [neon-runs-delivery.md](docs/neon-runs-delivery.md) · [astra-runs-delivery.md](docs/astra-runs-delivery.md) · [neon-memory-inbox-delivery.md](docs/neon-memory-inbox-delivery.md) · [astra-memory-inbox-delivery.md](docs/astra-memory-inbox-delivery.md)
-  - Milestone D (`07`): [neon-rooms-delivery.md](docs/neon-rooms-delivery.md) · [astra-rooms-delivery.md](docs/astra-rooms-delivery.md)
-  - Milestones E & F (`08`–`09`): [neon-delivery-research-delivery.md](docs/neon-delivery-research-delivery.md) · [astra-delivery-research-delivery.md](docs/astra-delivery-research-delivery.md)
-
-## Phase 2 manager pilot
-
-See [manager setup, delivery gates and recovery](docs/manager-orchestration.md). The coordinator is disabled by default. Set `WATCHHOUSE_MANAGER=1` to enable it with the selected Bob Shell or DAM runtime.
+Architecture, product specs, API contracts, and contributor docs live in [SPEC.md](SPEC.md), [docs/workflow.md](docs/workflow.md), [docs/manager-orchestration.md](docs/manager-orchestration.md), and [contracts/README.md](contracts/README.md).
