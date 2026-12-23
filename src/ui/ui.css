@@ -79,6 +79,22 @@ header.wh-app-header:not(.observer-head) {
   color: #fff;
 }
 
+.wh-project-trigger:disabled,
+.wh-project-trigger.empty {
+  color: var(--secondary);
+  background: #151820;
+  border-color: #252a35;
+  cursor: default;
+  opacity: 0.72;
+}
+
+.wh-project-trigger:disabled:hover,
+.wh-project-trigger.empty:hover {
+  color: var(--secondary);
+  background: #151820;
+  border-color: #252a35;
+}
+
 .wh-project-trigger:focus-visible {
   outline: 2px solid var(--gold);
   outline-offset: 2px;

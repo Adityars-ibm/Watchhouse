@@ -95,8 +95,13 @@ export function NewPitch({
             ? rawSources
             : ['Owner pitch', ...rawSources]
           const summary = get('summary')
+          const summaryEntry = summary
+            ? /^summary\s*:/i.test(summary)
+              ? summary
+              : `Summary: ${summary}`
+            : ''
           const assumptions = [
-            ...(summary ? [summary] : []),
+            ...(summaryEntry ? [summaryEntry] : []),
             ...lines('assumptions'),
           ]
           setBusy(true)
@@ -173,8 +178,8 @@ export function NewPitch({
             placeholder="Short context on who is affected and what success looks like."
           />
           <small className="field-hint">
-            Optional brief saved with the pitch assumptions so reviewers see
-            context immediately.
+            Optional brief shown under the Summary heading on the pitch card so
+            reviewers see context immediately.
           </small>
         </label>
         <label>
@@ -207,7 +212,16 @@ export function NewPitch({
           </label>
         </div>
         <label>
-          <span>Smallest reversible experiment</span>
+          <span>
+            Smallest reversible experiment{' '}
+            <span
+              className="required-mark"
+              aria-hidden="true"
+              style={{ color: '#ff8c82' }}
+            >
+              *
+            </span>
+          </span>
           <input
             name="experiment"
             required
