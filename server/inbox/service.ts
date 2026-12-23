@@ -15,6 +15,10 @@ import type { RegistryStore } from '../store/sqlite-store.ts'
 import type { MeetingDecision } from '../../contracts/rooms-v1.ts'
 import type { RunSupervisor } from '../runs/supervisor.ts'
 import {
+  buildIdempotencyKey,
+  type LedgerService,
+} from '../governance/ledger-service.ts'
+import {
   InboxConflictError,
   InboxForbiddenError,
   InboxNotFoundError,
@@ -54,6 +58,7 @@ export type OwnerInboxServiceOptions = {
   }) => Promise<void> | void
   clock?: () => number
   isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
+  ledger?: LedgerService
 }
 
 export type CreateInboxRequestInput = Omit<
@@ -103,6 +108,7 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
     onResumeRun = () => {},
     clock = Date.now,
     isOwnerAuthorizedForProject = () => true,
+    ledger,
   } = options
 
   function ensureProjectAccess(ownerId: string, projectId: string): void {
@@ -143,6 +149,29 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
       createdAt: nowIso,
       updatedAt: nowIso,
     }
+    if (ledger) {
+      ledger.recordLedgerEvent({
+        projectId: request.projectId,
+        idempotencyKey: buildIdempotencyKey('inbox', 'request_created', request.id),
+        timestamp: nowIso,
+        actor: { actorId: 'inbox-service', actorKind: 'system' },
+        correlationId: request.id,
+        source: 'inbox',
+        action: 'inbox.request_created',
+        eventType: 'approval',
+        summary: `Approval request created (${request.riskCategory}, priority ${request.priority}): ${sanitizeSummary(request.title, 120)}`,
+        result: 'recorded',
+        highRisk: HIGH_RISK_CATEGORIES.has(request.riskCategory),
+        evidenceRefs: [{ kind: 'inbox_request', id: request.id }],
+        payload: {
+          requestId: request.id,
+          riskCategory: request.riskCategory,
+          priority: request.priority,
+          status: request.status,
+          linkedRunIds: request.linkedRunIds,
+        },
+      })
+    }
     store.upsertInboxRequest(request, input.dedupeKey ?? null)
     return { request, deduplicated: false }
   }
@@ -174,6 +203,27 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
           }
           store.upsertInboxRequest(updated)
           changed.push(updated)
+          if (ledger) {
+            ledger.recordLedgerEvent({
+              projectId: updated.projectId,
+              idempotencyKey: buildIdempotencyKey('inbox', 'deadline_reversible', updated.id),
+              timestamp: nowIso,
+              actor: { actorId: updated.fallbackOwner ?? 'system', actorKind: 'system' },
+              correlationId: updated.id,
+              source: 'inbox',
+              action: 'inbox.deadline_reversible_fallback',
+              eventType: 'override',
+              summary: `Inbox request ${updated.id} passed deadline; pre-authorized reversible fallback applied.`,
+              result: 'allowed',
+              highRisk: false,
+              evidenceRefs: [{ kind: 'inbox_request', id: updated.id }],
+              payload: {
+                requestId: updated.id,
+                riskCategory: updated.riskCategory,
+                status: updated.status,
+              },
+            })
+          }
         } else {
           // Never consent by timeout: high-risk categories (and unfallback reversible) stay parked & escalated.
           const updated: OwnerInboxRequest = {
@@ -185,6 +235,28 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
           }
           store.upsertInboxRequest(updated)
           changed.push(updated)
+          if (ledger) {
+            ledger.recordLedgerEvent({
+              projectId: updated.projectId,
+              idempotencyKey: buildIdempotencyKey('inbox', 'deadline_expired_parked', updated.id),
+              timestamp: nowIso,
+              actor: { actorId: 'inbox-service', actorKind: 'system' },
+              correlationId: updated.id,
+              source: 'inbox',
+              action: 'inbox.deadline_expired_parked',
+              eventType: 'denial',
+              summary: `Inbox request ${updated.id} expired and remained parked (${updated.riskCategory}); no consent by timeout.`,
+              result: 'blocked',
+              highRisk: false,
+              evidenceRefs: [{ kind: 'inbox_request', id: updated.id }],
+              payload: {
+                requestId: updated.id,
+                riskCategory: updated.riskCategory,
+                status: updated.status,
+                escalated: true,
+              },
+            })
+          }
         }
       }
 
@@ -284,6 +356,27 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
     }
 
     store.upsertInboxRequest(updated)
+    if (ledger) {
+      ledger.recordLedgerEvent({
+        projectId: updated.projectId,
+        idempotencyKey: buildIdempotencyKey('inbox', 'verify', updated.id, nowIso, passed),
+        timestamp: nowIso,
+        actor: { actorId: ownerId, actorKind: 'owner' },
+        correlationId: updated.id,
+        source: 'inbox',
+        action: 'inbox.verification_checked',
+        eventType: 'policy_check',
+        summary: `Inbox verification for ${updated.id} ${passed ? 'passed' : 'failed'}.`,
+        result: passed ? 'succeeded' : 'failed',
+        highRisk: false,
+        evidenceRefs: [{ kind: 'inbox_request', id: updated.id }],
+        payload: {
+          requestId: updated.id,
+          passed,
+          status: updated.status,
+        },
+      })
+    }
     return { request: updated, verified: passed }
   }
 
@@ -369,6 +462,32 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
         })
         store.saveInboxReceipt(receipt)
       })
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: request.projectId,
+          idempotencyKey: buildIdempotencyKey('inbox', 'decision_verification_failed', reply.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: requestId,
+          source: 'inbox',
+          action: 'inbox.decision_verification_failed',
+          eventType: 'denial',
+          summary: `Decision for ${requestId} blocked: independent verification failed.`,
+          statedRationale: failureReason,
+          result: 'denied',
+          highRisk: false,
+          evidenceRefs: [
+            { kind: 'inbox_request', id: requestId },
+            { kind: 'inbox_receipt', id: receipt.receiptId },
+          ],
+          payload: {
+            requestId,
+            receiptId: receipt.receiptId,
+            optionId: reply.optionId,
+            verified: false,
+          },
+        })
+      }
       return stripReceipt(receipt)
     }
 
@@ -390,11 +509,46 @@ export function createOwnerInboxService(options: OwnerInboxServiceOptions): Owne
       ),
     }
 
+    const isHighRiskDecision = HIGH_RISK_CATEGORIES.has(request.riskCategory)
+    const isDenial =
+      reply.optionId === 'deny' ||
+      reply.optionId === 'decline' ||
+      reply.optionId === 'cancel' ||
+      reply.optionId === 'reject'
+
     const committed = store.transaction(() => {
       // Double-check inside write transaction so concurrent duplicate replies never double-resume.
       const recheck = store.getLatestResolvedReceiptForRequest(requestId)
       if (recheck) {
         return { receipt: stripReceipt(recheck), dispatchedNow: false }
+      }
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: request.projectId,
+          idempotencyKey: buildIdempotencyKey('inbox', 'decision_recorded', reply.idempotencyKey),
+          timestamp: nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: requestId,
+          source: 'inbox',
+          action: 'inbox.decision_recorded',
+          eventType: isDenial ? 'denial' : 'approval',
+          summary: `Owner ${isDenial ? 'denied' : 'approved'} inbox request ${requestId} (${chosenOption.label}).`,
+          statedRationale: reply.note ? sanitizeSummary(reply.note, 240) : null,
+          result: isDenial ? 'denied' : 'allowed',
+          highRisk: isHighRiskDecision,
+          evidenceRefs: [
+            { kind: 'inbox_request', id: requestId },
+            { kind: 'inbox_receipt', id: receipt.receiptId },
+          ],
+          payload: {
+            requestId,
+            receiptId: receipt.receiptId,
+            optionId: reply.optionId,
+            riskCategory: request.riskCategory,
+            verified: true,
+            noteProvided: Boolean(reply.note),
+          },
+        })
       }
       store.upsertInboxRequest({
         ...request,
