@@ -140,8 +140,8 @@ export function Team({
           ))}
           {!snapshot.discoveredAgents.length && (
             <p>
-              No agents discovered. Connect DAM or switch to Bob Shell before
-              assigning profiles.
+              No agents discovered. Connect the remote server (DAM) or switch to
+              Bob Shell before assigning profiles.
             </p>
           )}
           <p>

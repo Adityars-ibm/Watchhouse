@@ -67,7 +67,7 @@ export function MeetingPreview({
           )}
         </>
       ) : (
-        <p>
+        <div className="intake-note">
           {leadText}
           {formatMeetingBudget(meeting)}
           {suffixText}
@@ -80,7 +80,7 @@ export function MeetingPreview({
               />
             </>
           )}
-        </p>
+        </div>
       )}
     </>
   )

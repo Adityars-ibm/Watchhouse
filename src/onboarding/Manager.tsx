@@ -11,6 +11,7 @@ import type { Home } from '../../contracts/onboarding-v1.ts'
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
 
 const publishGuidance =
   'To enable draft GitHub publication, open Registry → Projects → Edit project and add "publish" to Allowed actions. Also confirm the Manager binding\'s allowed actions do not exclude "publish".'
@@ -53,14 +54,45 @@ function formatElapsed(ms: number): string {
   return `${sec}s`
 }
 
-function dedupeConsecutive(events: string[]): Array<{ text: string; count: number }> {
-  const out: Array<{ text: string; count: number }> = []
-  for (const text of events) {
+const publishLabels: Record<string, string> = {
+  issue: 'Publish issue',
+  spec: 'Open spec PR',
+  implementation: 'Open implementation PR',
+  verify: 'Verify human merge',
+  archive: 'Verify archive',
+}
+
+const ruleLabels: Record<string, string> = {
+  automatic: 'Automatic',
+  approval: 'Require approval',
+  disabled: 'Disabled',
+}
+
+function formatActionName(action: string): string {
+  return action ? action[0].toUpperCase() + action.slice(1) : action
+}
+
+function truncatePreview(text: string, max = 120): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (clean.length <= max) return clean
+  return clean.slice(0, max - 1).trimEnd() + '…'
+}
+
+const ISO_PREFIX = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z) · ([\s\S]*)$/
+
+function dedupeConsecutive(
+  events: string[],
+): Array<{ timestamp: string | null; text: string; count: number }> {
+  const out: Array<{ timestamp: string | null; text: string; count: number }> = []
+  for (const raw of events) {
+    const match = ISO_PREFIX.exec(raw)
+    const timestamp = match ? match[1] : null
+    const text = match ? match[2] : raw
     const prev = out.at(-1)
     if (prev && prev.text === text) {
       prev.count += 1
     } else {
-      out.push({ text, count: 1 })
+      out.push({ timestamp, text, count: 1 })
     }
   }
   return out
@@ -290,7 +322,7 @@ export function Manager({
     <details className="goal-manager">
       <summary>
         {(runningStep || isRetrying) && <InlineSpinner />}
-        Manager · {view.provider === 'bob' ? 'Bob Shell' : 'DAM'} · {view.policy.mode} ·{' '}
+        Manager · {view.provider === 'bob' ? 'Bob Shell' : 'Remote server (DAM)'} · {view.policy.mode} ·{' '}
         {statusLabel}
         {elapsedLabel && ` · ${elapsedLabel}`}
       </summary>
@@ -381,13 +413,13 @@ export function Manager({
                 </label>
               </div>
             )}
-            <p>
+            <div className="intake-note">
               Restrictions · Blank agent and task apply project-wide.{' '}
               <HelpTip
                 label="Restrictions vs Grants"
                 content="Grants (set in Registry) define what actions are allowed at all. Restrictions narrow those grants for a project, agent, or task by requiring approval or disabling the action. Restrictions can never widen a grant."
               />
-            </p>
+            </div>
             {p.rules.map((r, i) => (
               <div className="goal-grid" key={i}>
                 <label>
@@ -503,7 +535,7 @@ export function Manager({
                 <ul>
                   {preview.effective.map((a) => (
                     <li key={a.action}>
-                      {a.action} · {a.rule} · {a.reason}
+                      {formatActionName(a.action)} · {ruleLabels[a.rule] ?? a.rule} · {a.reason}
                     </li>
                   ))}
                 </ul>
@@ -622,7 +654,7 @@ export function Manager({
                         {isStepActive && elapsedLabel && ` · ${elapsedLabel}`}
                       </summary>
                       <p>{t.instruction}</p>
-                      <p className="muted">Agent binding · {t.binding}</p>
+                      <p className="muted">Agent · {formatAgent(t.binding)}</p>
                       <p>Check · {t.check}</p>
                       {t.run && <p className="muted">Run · {t.run}</p>}
                       {t.run &&
@@ -659,36 +691,34 @@ export function Manager({
                       <p className="notice">{publishGuidance}</p>
                     )}
                     <div className="intake-actions">
-                      {['issue', 'spec', 'implementation', 'verify', 'archive'].map((stage, i) => (
-                        <button
-                          className="btn"
-                          key={stage}
-                          onClick={() => {
-                            if (
-                              window.confirm(
-                                'Confirm ' +
-                                  stage +
-                                  ' for ' +
-                                  home.review?.report.repository.name +
-                                  ' after reviewing the proposed content?',
-                              )
-                            )
-                              void send('publish', false, stage)
-                          }}
-                        >
-                          {
-                            [
-                              'Publish issue',
-                              'Open spec PR',
-                              'Open implementation PR',
-                              'Verify human merge',
-                              'Verify archive',
-                            ][i]
-                          }
-                        </button>
-                      ))}
+                      {['issue', 'spec', 'implementation', 'verify', 'archive'].map((stage) => {
+                        const actionLabel = publishLabels[stage] ?? stage
+                        const targetRepo =
+                          home.review?.report.repository.name ?? 'No repository connected'
+                        const titlePreview = truncatePreview(g.title)
+                        return (
+                          <button
+                            className="btn"
+                            key={stage}
+                            onClick={() => {
+                              const promptLines = [
+                                `${actionLabel}`,
+                                `Repository: ${targetRepo}`,
+                                `Stage: ${stage}`,
+                                `Title: ${titlePreview}`,
+                                '',
+                                'Proceed with this GitHub action?',
+                              ]
+                              if (window.confirm(promptLines.join('\n')))
+                                void send('publish', false, stage)
+                            }}
+                          >
+                            {actionLabel}
+                          </button>
+                        )
+                      })}
                       <HelpTip
-                        label="Publish, verify, and amend actions"
+                        label="Publish and verify actions help"
                         content="Publish actions open draft GitHub issues or PRs (requires the publish grant). Verify actions confirm human merges or archive closure on GitHub. Amend updates a spec after demo feedback."
                       />
                     </div>
@@ -745,6 +775,12 @@ export function Manager({
               <summary>History ({historyItems.length})</summary>
               {historyItems.map((item, i) => (
                 <p key={i}>
+                  {item.timestamp && (
+                    <>
+                      <Timestamp value={item.timestamp} timeZone="local" />
+                      {' · '}
+                    </>
+                  )}
                   {item.text}
                   {item.count > 1 && <span className="muted"> (×{item.count})</span>}
                 </p>

@@ -92,7 +92,7 @@ export function RuntimePicker({
           <b>Bob Shell (Local)</b>
           <span>
             Run local Bob Shell agents on this machine to test planning, specs,
-            prototypes and reviews without a deployed DAM server.
+            prototypes and reviews without a remote server.
           </span>
           {!runtime.bobAvailable && (
             <small className="intake-runtime-note">Bob CLI unavailable</small>
@@ -108,14 +108,14 @@ export function RuntimePicker({
           }}
         >
           <Server />
-          <b>DAM Server (Remote)</b>
+          <b>Remote server (DAM)</b>
           <span>
-            Connect to a deployed remote DAM server to observe and run isolated
-            agents.
+            Connect to a deployed Distributed Agent Mesh (DAM) server to observe
+            and run isolated agents.
           </span>
           {!runtime.damConfigured && (
             <small className="intake-runtime-note">
-              Remote DAM server not configured
+              Remote server not configured
             </small>
           )}
         </button>
@@ -196,17 +196,20 @@ export function ProjectHome({
         ) : (
           !observing && (
             <p>
-              Remote DAM server is disconnected. Configure it on the host to
+              Remote server (DAM) is disconnected. Configure it on the host to
               discover agents, or switch to Bob Shell (Local).
             </p>
           )
         )}
-        <RuntimePicker
-          runtime={runtime}
-          onChange={onSelectRuntime}
-          busy={runtimeBusy}
-          compact
-        />
+        <details className="intake-runtime-details">
+          <summary>Switch runtime</summary>
+          <RuntimePicker
+            runtime={runtime}
+            onChange={onSelectRuntime}
+            busy={runtimeBusy}
+            compact
+          />
+        </details>
       </div>
       <div className="intake-actions">
         {home.review ? (
@@ -395,9 +398,9 @@ export function Setup({
   const titles = {
     choose: 'Add project',
     idea: 'Start from an idea',
-    github: 'Import from GitHub',
+    github: attach ? 'Connect repository' : 'Import from GitHub',
     review: scan ? 'Review assumptions' : 'Review project',
-    confirm: 'Confirm project',
+    confirm: attach ? 'Confirm repository' : 'Confirm project',
     team: 'Meet your team',
     meeting: 'First planning meeting',
   }
@@ -490,7 +493,7 @@ export function Setup({
                 ))}
               {(step === 'idea' || step === 'review' || step === 'meeting') && (
                 <>
-                  {step === 'idea' && (
+                  {step === 'idea' && entry !== 'choose' && (
                     <RuntimePicker
                       runtime={data.runtime}
                       onChange={onSelectRuntime}
@@ -551,24 +554,25 @@ export function Setup({
                     <p>This repository is already in your portfolio.</p>
                   ) : (
                     <>
-                      {scan && (
-                        <p>
-                          {scan.report.repository.name} ·{' '}
-                          {scan.report.revision.slice(0, 8)} ·{' '}
-                          {
-                            decisions.filter(
-                              (d) =>
-                                d.status === 'open' &&
-                                scan.report.findings.some(
-                                  (f) =>
-                                    f.id === d.id &&
-                                    f.category === 'Assumption',
-                                ),
-                            ).length
-                          }{' '}
-                          unresolved
-                        </p>
-                      )}
+                      {scan && (() => {
+                        const openQuestions = decisions.filter(
+                          (d) =>
+                            d.status === 'open' &&
+                            scan.report.findings.some(
+                              (f) => f.id === d.id && f.category === 'Assumption',
+                            ),
+                        ).length
+                        return (
+                          <p>
+                            {scan.report.repository.name} ·{' '}
+                            {scan.report.revision.slice(0, 8)} ·{' '}
+                            {openQuestions}{' '}
+                            {openQuestions === 1
+                              ? 'open question'
+                              : 'open questions'}
+                          </p>
+                        )
+                      })()}
                       <div className="intake-fact">
                         {attach
                           ? 'Keep existing team, brief and limits.'

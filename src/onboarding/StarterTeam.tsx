@@ -69,7 +69,7 @@ export function StarterTeam({
         {available.length} available).{' '}
         {isBob
           ? 'Verify your local Bob Shell agents or assign profiles individually below.'
-          : 'Connect DAM, switch to Bob Shell, or assign profiles individually below.'}
+          : 'Connect the remote server (DAM), switch to Bob Shell, or assign profiles individually below.'}
       </p>
     )
   }
@@ -170,7 +170,7 @@ export function StarterTeam({
           })
         }}
       >
-        <p>
+        <div className="intake-note">
           Choose separate agents for planning. Add builders and reviewers for
           later steps. This stages Develop permissions for planning,
           implementation, review, and draft GitHub publication with two
@@ -180,7 +180,7 @@ export function StarterTeam({
             label="Shadow vs Active reviewer mode"
             content="New reviewers start in Shadow mode (advisory only, no vote). Promote a reviewer to Active in Registry after reviewing evaluation evidence (missed defects and false positives)."
           />
-        </p>
+        </div>
         {roles.map((role, i) => (
           <label key={role}>
             {
@@ -244,16 +244,16 @@ export function StarterTeam({
         </div>
         {isBob ? (
           <>
-            <p className="intake-note">
+            <div className="intake-note">
               <span className="rg-tag">Optional / Local runtime</span> Using
               local Bob Shell runtime on this machine. Remote container
               isolation attestation and remote credential references are not
               required.{' '}
               <HelpTip
                 label="Isolation evidence"
-                content="Remote DAM agents must attest separate containers and project-isolated credentials. Local Bob Shell agents run directly on this machine, so isolation proof is optional."
+                content="Remote Distributed Agent Mesh (DAM) agents must attest separate containers and project-isolated credentials. Local Bob Shell agents run directly on this machine, so isolation proof is optional."
               />
-            </p>
+            </div>
             <label>
               Local runtime note (optional)
               <input
@@ -284,7 +284,7 @@ export function StarterTeam({
             <label>
               <span>
                 <input type="checkbox" required style={{ width: 'auto' }} /> I
-                verified separate DAM containers and project-isolated
+                verified separate remote (DAM) containers and project-isolated
                 credentials for these agents.
               </span>
             </label>

@@ -124,7 +124,7 @@ type Model = {
   plan: RegistryPlanDiff | null
 }
 type Action = { kind: Decision['kind']; binding: ProjectBindingConfig }
-const tabs = ['Bindings', 'Projects', 'Profiles', 'History'] as const
+const tabs = ['Bindings', 'Projects', 'Profiles', 'Retired'] as const
 type Tab = (typeof tabs)[number]
 
 function Workspace({
@@ -149,7 +149,7 @@ function Workspace({
     return data
   })
   const [tab, show] = useState<Tab>(
-    !live && scenario === 'Retired binding' ? 'History' : 'Bindings',
+    !live && scenario === 'Retired binding' ? 'Retired' : 'Bindings',
   )
   const [edit, open] = useState<Edit | null>(null)
   const [action, confirm] = useState<Action | null>(null)
@@ -268,7 +268,7 @@ function Workspace({
     Bindings: current,
     Projects: draft.projects,
     Profiles: draft.profiles,
-    History: retired,
+    Retired: retired,
   }
   const project = (id: string) => draft.projects.find((x) => x.id === id)
   const profile = (id: string) => draft.profiles.find((x) => x.id === id)
@@ -355,7 +355,7 @@ function Workspace({
         )
         finish(updatedFixture(snapshot, { ...draft, bindings }))
       }
-      if (decision.kind === 'retire') show('History')
+      if (decision.kind === 'retire') show('Retired')
       tell(
         decision.kind === 'retire'
           ? 'Binding retired. History preserved.'
@@ -373,14 +373,18 @@ function Workspace({
               <button
                 key={t}
                 aria-pressed={tab === t}
-                title={t === 'History' ? 'Retired bindings' : undefined}
+                title={
+                  t === 'Retired'
+                    ? 'Retired bindings kept for audit history (not revision history)'
+                    : undefined
+                }
                 onClick={() => show(t)}
               >
                 {t} <small>{views[t].length}</small>
               </button>
             ))}
           </div>
-          {tab !== 'History' && (
+          {tab !== 'Retired' && (
             <div className="rg-heading">
               <h2>
                 {tab === 'Bindings'
@@ -419,12 +423,13 @@ function Workspace({
                 disabled={busy}
                 key={p.id}
                 className="rg-record"
+                title={p.id}
                 onClick={() => open({ kind: 'project', item: p })}
               >
                 <span>
                   <b>{p.name}</b>
                   <small>
-                    {p.id} · Registry rev {snapshot.revision}
+                    Registry rev {snapshot.revision}
                     {p.revision !== snapshot.revision &&
                       ` (project rev ${p.revision})`}
                   </small>
@@ -536,7 +541,7 @@ function Workspace({
                 </div>
               </article>
             ))}
-          {tab === 'History' && (
+          {tab === 'Retired' && (
             <>
               <h2>Retired bindings</h2>
               <p className="empty">
@@ -544,13 +549,14 @@ function Workspace({
                 history.
               </p>
               {retired.map((b) => (
-                <article key={b.bindingId} className="rg-history">
+                <article key={b.bindingId} className="rg-history" title={b.bindingId}>
                   <h3>
                     {profile(b.profileId)?.name} · {project(b.projectId)?.name}{' '}
                     <span className="rg-tag">Retired</span>
                   </h3>
                   <small>
-                    {b.bindingId} · Pinned r{b.pinnedRevision}
+                    {title(b.role)} · {title(b.flavour.label)} · Pinned r
+                    {b.pinnedRevision}
                   </small>
                   <p>{b.retirementReason}</p>
                   <Timestamp value={b.retiredAt} />
@@ -558,19 +564,30 @@ function Workspace({
               ))}
             </>
           )}
-          {!views[tab].length && (
-            <p className="empty">
-              No {tab === 'History' ? 'retired bindings' : tab.toLowerCase()}.
-            </p>
+          {!views[tab].length && tab !== 'Retired' && (
+            <p className="empty">No {tab.toLowerCase()}.</p>
           )}
         </section>
         <div className="rg-review">
-          <Comparison plan={plan} busy={busy} dryRun={dryRun} apply={apply} />
+          <Comparison
+            draft={draft}
+            plan={plan}
+            busy={busy}
+            dryRun={dryRun}
+            apply={apply}
+          />
           <Policies draft={draft} previews={previews} />
         </div>
       </div>
       {edit && <Editor {...{ edit, draft, snapshot, stage, close }} />}
-      {action && <DecisionForm {...action} decide={decide} close={close} />}
+      {action && (
+        <DecisionForm
+          {...action}
+          label={`${profile(action.binding.profileId)?.name ?? action.binding.profileId} · ${project(action.binding.projectId)?.name ?? action.binding.projectId}`}
+          decide={decide}
+          close={close}
+        />
+      )}
     </>
   )
 }
