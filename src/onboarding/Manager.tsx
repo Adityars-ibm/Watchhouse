@@ -15,6 +15,7 @@ import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
 import { formatUsd } from '../ui/format.ts'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { PipelineFlowchart } from './PipelineFlowchart.tsx'
+import { WorkspaceSetupCard } from './WorkspaceSetupCard.tsx'
 
 const publishGuidance =
   'To enable draft GitHub publication, open Registry → Projects → Edit project and add "publish" to Allowed actions. Also confirm the Manager binding\'s allowed actions do not exclude "publish".'
@@ -771,22 +772,23 @@ export function Manager({
               </div>
             </div>
           )}
-          <details className="wh-history-details">
-            <summary>History ({historyItems.length})</summary>
-            {historyItems.map((item, i) => (
-              <p key={i}>
-                {item.timestamp && (
-                  <>
-                    <Timestamp value={item.timestamp} timeZone="local" />
-                    {' · '}
-                  </>
-                )}
-                {item.text}
-                {item.count > 1 && <span className="muted"> (×{item.count})</span>}
-              </p>
-            ))}
-          </details>
         </fieldset>
+        <WorkspaceSetupCard home={home} />
+        <details className="wh-history-details">
+          <summary>History ({historyItems.length})</summary>
+          {historyItems.map((item, i) => (
+            <p key={i}>
+              {item.timestamp && (
+                <>
+                  <Timestamp value={item.timestamp} timeZone="local" />
+                  {' · '}
+                </>
+              )}
+              {item.text}
+              {item.count > 1 && <span className="muted"> (×{item.count})</span>}
+            </p>
+          ))}
+        </details>
       </section>
       {configOpen && (
         <Dialog title="Configure manager" close={closeConfig}>
