@@ -12,6 +12,7 @@ import {
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { logError, logInfo } from '../logger.ts'
 import { sanitizeWorkspaceSegment } from '../runs/bob-workspace.ts'
 import { redactSecrets } from '../runs/validation.ts'
 import { IntakeError, validateOwnerRepo } from './github.ts'
@@ -575,6 +576,13 @@ export function cloneAndInspectWorkspace(
     )
     .get(input.projectId) as WorkspaceRow | undefined
 
+  const cloneStartedAt = Date.now()
+  logInfo('workspace_clone_started', {
+    projectId: input.projectId,
+    repo: validatedRepo,
+    action: existsSync(clonePath) ? 'fetch' : 'clone',
+  })
+
   let logSummary: string
   try {
     if (existsSync(clonePath)) {
@@ -605,6 +613,12 @@ export function cloneAndInspectWorkspace(
       redactOutput(err instanceof Error ? err.message : 'Git clone failed', auth.secrets),
       1_000,
     )
+    logError('workspace_clone_failed', {
+      projectId: input.projectId,
+      repo: validatedRepo,
+      durationMs: Math.max(0, Date.now() - cloneStartedAt),
+      error: safeErr,
+    })
     db.prepare(
       `INSERT INTO project_workspaces (
          project_id, repo_full_name, clone_path, status, last_error, last_log, updated_at
@@ -667,6 +681,13 @@ export function cloneAndInspectWorkspace(
     redactOutput(logSummary, auth.secrets),
     nowIso,
   )
+
+  logInfo('workspace_clone_completed', {
+    projectId: input.projectId,
+    repo: validatedRepo,
+    stack: inspection.detectedStack ?? undefined,
+    durationMs: Math.max(0, Date.now() - cloneStartedAt),
+  })
 
   return getWorkspaceState(db, input.projectId, validatedRepo, input.workspaceRoot)
 }
@@ -938,6 +959,12 @@ export async function bootstrapWorkspace(
   }
 
   const childEnv = buildSanitizedSubprocessEnv(process.env, extraEnv)
+  const bootstrapStartedAt = Date.now()
+  logInfo('workspace_bootstrap_started', {
+    projectId: input.projectId,
+    repo: repoFullName ?? undefined,
+    sandboxMode,
+  })
   const result = await runBoundedShellCommand({
     command,
     args,
@@ -973,6 +1000,12 @@ export async function bootstrapWorkspace(
               updated_at = ?
         WHERE project_id = ?`,
     ).run(savedEnvPath, readonlyFlag, boundedLog || null, endIso, input.projectId)
+    logInfo('workspace_bootstrap_completed', {
+      projectId: input.projectId,
+      repo: repoFullName ?? undefined,
+      durationMs: Math.max(0, Date.now() - bootstrapStartedAt),
+      readonlyEnv: readonlyFlag === 1,
+    })
   } else {
     const errorMessage = result.timedOut
       ? `Bootstrap command timed out after ${Math.round(BOOTSTRAP_TIMEOUT_MS / 1000)}s.`
@@ -986,6 +1019,15 @@ export async function bootstrapWorkspace(
               updated_at = ?
         WHERE project_id = ?`,
     ).run(redactOutput(errorMessage), boundedLog || null, endIso, input.projectId)
+    logError('workspace_bootstrap_failed', {
+      projectId: input.projectId,
+      repo: repoFullName ?? undefined,
+      durationMs: Math.max(0, Date.now() - bootstrapStartedAt),
+      exitCode: result.code ?? undefined,
+      signal: result.signal ?? undefined,
+      timedOut: result.timedOut,
+      error: redactOutput(errorMessage),
+    })
   }
 
   return getWorkspaceState(db, input.projectId, repoFullName, input.workspaceRoot)

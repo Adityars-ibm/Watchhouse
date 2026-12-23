@@ -1069,3 +1069,93 @@ test('BobRunProvider registerAgent validates IDs, enables discovery and executio
     (err) => err instanceof DamAdapterError && err.code === 'forbidden',
   )
 })
+
+test('BobRunProvider logs sanitized stderr diagnostics and classifies known CLI failures', async () => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'bob-provider-diag-'))
+  const originalError = console.error
+  const originalLog = console.log
+  const errorLines = []
+  console.error = (line) => errorLines.push(String(line))
+  console.log = () => {}
+
+  try {
+    const procs = []
+    const provider = createBobRunProvider({
+      allowedAgentIds: ['bob-builder'],
+      workspaceRoot,
+      starter: () => {
+        const proc = createMockProcess()
+        procs.push(proc)
+        return proc.handle
+      },
+    })
+
+    // Case 1: missing BOB_API_KEY emits clean summary + structured bob_run_failed log without ExperimentalWarning noise
+    await provider.submit(
+      makeSubmitInput({
+        runId: 'r-no-key',
+        bindingId: 'bob-builder',
+        damAgentId: 'bob-builder',
+      }),
+    )
+    procs[0].emitStderr(
+      '(node:12345) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n' +
+        '(Use `node --trace-warnings ...` to show where the warning was created)\n' +
+        'Error: Bob API key is required. Set BOB_API_KEY environment variable.\n',
+    )
+    procs[0].emitExit(1)
+
+    const noKeyResult = await provider.reconcile({
+      runId: 'r-no-key',
+      assignmentId: 'assign-1',
+      projectId: 'proj-1',
+      bindingId: 'bob-builder',
+      damSessionId: 'bob-r-no-key',
+    })
+    assert.equal(noKeyResult.state, 'failed')
+    assert.ok(noKeyResult.summary?.includes('BOB_API_KEY is required'))
+    assert.ok(!noKeyResult.summary?.includes('ExperimentalWarning'))
+
+    const noKeyEvent = errorLines
+      .map((line) => JSON.parse(line))
+      .find((entry) => entry.event === 'bob_run_failed' && entry.runId === 'r-no-key')
+    assert.ok(noKeyEvent)
+    assert.equal(noKeyEvent.exitCode, 1)
+    assert.ok(String(noKeyEvent.stderr).includes('Bob API key is required'))
+    assert.ok(!String(noKeyEvent.stderr).includes('ExperimentalWarning'))
+
+    // Case 2: secret-like token in stderr is redacted in logs and omitted from summary
+    errorLines.length = 0
+    await provider.submit(
+      makeSubmitInput({
+        runId: 'r-secret-stderr',
+        bindingId: 'bob-builder',
+        damAgentId: 'bob-builder',
+      }),
+    )
+    procs[1].emitStderr('request failed with sk-secret1234567890abcdef\n')
+    procs[1].emitExit(2)
+
+    const secretResult = await provider.reconcile({
+      runId: 'r-secret-stderr',
+      assignmentId: 'assign-2',
+      projectId: 'proj-1',
+      bindingId: 'bob-builder',
+      damSessionId: 'bob-r-secret-stderr',
+    })
+    assert.equal(secretResult.state, 'failed')
+    assert.equal(secretResult.summary, 'Bob run failed (exit 2)')
+    assert.ok(!secretResult.summary?.includes('sk-secret1234567890abcdef'))
+
+    const secretEvent = errorLines
+      .map((line) => JSON.parse(line))
+      .find((entry) => entry.event === 'bob_run_failed' && entry.runId === 'r-secret-stderr')
+    assert.ok(secretEvent)
+    assert.ok(!String(secretEvent.stderr).includes('sk-secret1234567890abcdef'))
+    assert.ok(String(secretEvent.stderr).includes('[redacted]'))
+  } finally {
+    console.error = originalError
+    console.log = originalLog
+    rmSync(workspaceRoot, { recursive: true, force: true })
+  }
+})

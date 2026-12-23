@@ -31,6 +31,12 @@ import { completeTeamWork } from './onboarding/work.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { pathToFileURL } from 'node:url'
 import {
+  formatLogError,
+  logError,
+  logInfo,
+  logWarn,
+} from './logger.ts'
+import {
   buildDefaultAllowedOrigins,
   createSessionManager,
   createSqliteOwnerSecretStore,
@@ -405,6 +411,7 @@ function sendRegistryError(res: ServerResponse, err: unknown): void {
     sendJson(res, 422, err.diff ? { error: 'policy_violation', diff: err.diff } : { error: 'policy_violation' })
     return
   }
+  logError('registry_unhandled_error', { error: formatLogError(err) })
   sendJson(res, 503, { error: 'unavailable' })
 }
 
@@ -433,6 +440,7 @@ function sendRunControlError(res: ServerResponse, err: unknown): void {
     sendJson(res, 422, { error: 'policy_violation' })
     return
   }
+  logError('run_control_unhandled_error', { error: formatLogError(err) })
   sendJson(res, 503, { error: 'unavailable' })
 }
 
@@ -498,6 +506,7 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
     sendJson(res, 422, formatDomainErrorBody('policy_violation', err))
     return
   }
+  logError('domain_unhandled_error', { error: formatLogError(err) })
   sendJson(res, 503, { error: 'unavailable' })
 }
 
@@ -587,6 +596,26 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
     options.allowedOrigins ?? buildDefaultAllowedOrigins(activePort)
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const startedAt = Date.now()
+    const pathname = getPathname(req)
+    const method = (req.method ?? 'GET').toUpperCase()
+
+    res.on('finish', () => {
+      const fields = {
+        method,
+        path: pathname,
+        status: res.statusCode,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      }
+      if (res.statusCode >= 500) {
+        logError('http_request_error', fields)
+      } else if (res.statusCode >= 400) {
+        logWarn('http_request_rejected', fields)
+      } else {
+        logInfo('http_request', fields)
+      }
+    })
+
     const address = server.address()
     const currentPort =
       address && typeof address === 'object' ? address.port : activePort
@@ -597,12 +626,15 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         allowedOrigins,
       })
     ) {
+      logWarn('http_loopback_rejected', {
+        method,
+        path: pathname,
+        host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
+        origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+      })
       sendJson(res, 403, { error: 'forbidden' })
       return
     }
-
-    const pathname = getPathname(req)
-    const method = (req.method ?? 'GET').toUpperCase()
 
     if (pathname === '/api/v1/health') {
       if (method !== 'GET') {
@@ -658,6 +690,10 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         return
       }
       const { cookie } = options.sessionManager.issueSessionCookie(undefined, {
+        remember,
+      })
+      logInfo('auth_setup_completed', {
+        replaced: result.replaced,
         remember,
       })
       sendJson(
@@ -979,7 +1015,8 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       try {
         const snapshot = options.poller.getSnapshotForOwner(session.ownerId)
         sendJson(res, 200, snapshot)
-      } catch {
+      } catch (err) {
+        logError('office_snapshot_error', { error: formatLogError(err) })
         sendJson(res, 503, { error: 'unavailable' })
       }
       return
@@ -2159,7 +2196,12 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
   }
 
   const server = createServer((req, res) => {
-    void handleRequest(req, res).catch(() => {
+    void handleRequest(req, res).catch((err) => {
+      logError('http_unhandled_exception', {
+        method: (req.method ?? 'GET').toUpperCase(),
+        path: getPathname(req),
+        error: formatLogError(err),
+      })
       if (!res.headersSent) {
         sendJson(res, 503, { error: 'unavailable' })
       } else {
@@ -2288,7 +2330,18 @@ export function createRoomDeliveryMirrorHook(
   }
 }
 
+let lastPollerOkKey: string | null = null
+
 function logRedacted(entry: DamAdapterLogEvent | PollerLogEvent): void {
+  if (entry.event === 'poller_cycle_ok') {
+    const projectCount = 'projectCount' in entry ? entry.projectCount : ''
+    const agentCount = 'agentCount' in entry ? entry.agentCount : ''
+    const key = `${projectCount}:${agentCount}`
+    if (key === lastPollerOkKey) return
+    lastPollerOkKey = key
+  } else if (entry.event.startsWith('poller_')) {
+    lastPollerOkKey = null
+  }
   const line = JSON.stringify({
     ts: new Date().toISOString(),
     ...entry,
@@ -2402,7 +2455,7 @@ async function main(): Promise<void> {
         bobProjectWorkspaces = Object.fromEntries(entries)
       }
     } catch {
-      console.warn('Ignoring invalid WATCHHOUSE_BOB_PROJECT_WORKSPACES JSON')
+      logWarn('bob_project_workspaces_invalid_json')
     }
   }
   let onBobSessionExit: ((runId: string) => void) | undefined
@@ -2613,15 +2666,10 @@ async function main(): Promise<void> {
   })
   onBobSessionExit = (runId) => {
     void runSupervisor.reconcileRunInternal(runId).catch((error) => {
-      console.error(
-        JSON.stringify({
-          ts: new Date().toISOString(),
-          level: 'error',
-          event: 'run_worker_exit_reconcile_error',
-          runId,
-          error: error instanceof Error ? error.message : 'unknown',
-        }),
-      )
+      logError('run_worker_exit_reconcile_error', {
+        runId,
+        error: formatLogError(error),
+      })
     })
   }
   const mcpHandoff = createMcpHandoffService({
@@ -3008,24 +3056,12 @@ async function main(): Promise<void> {
       try {
         const recovered = runSupervisor.recoverOrphanedWork('live-supervisor')
         if (recovered.length > 0) {
-          console.log(
-            JSON.stringify({
-              ts: new Date().toISOString(),
-              level: 'info',
-              event: 'run_worker_recovered',
-              count: recovered.length,
-            }),
-          )
+          logInfo('run_worker_recovered', { count: recovered.length })
         }
       } catch (error) {
-        console.error(
-          JSON.stringify({
-            ts: new Date().toISOString(),
-            level: 'error',
-            event: 'run_worker_recover_error',
-            error: error instanceof Error ? error.message : 'unknown',
-          }),
-        )
+        logError('run_worker_recover_error', {
+          error: formatLogError(error),
+        })
       }
     }
 
@@ -3041,25 +3077,15 @@ async function main(): Promise<void> {
         for (let i = 0; i < 5; i += 1) {
           const result = await runSupervisor.claimAndExecuteNext('live-supervisor')
           if (!result.claimed) break
-          console.log(
-            JSON.stringify({
-              ts: new Date().toISOString(),
-              level: 'info',
-              event: 'run_worker_claimed',
-              runId: result.run.runId,
-              state: result.run.state,
-            }),
-          )
+          logInfo('run_worker_claimed', {
+            runId: result.run.runId,
+            state: result.run.state,
+          })
         }
       } catch (error) {
-        console.error(
-          JSON.stringify({
-            ts: new Date().toISOString(),
-            level: 'error',
-            event: 'run_worker_drain_error',
-            error: error instanceof Error ? error.message : 'unknown',
-          }),
-        )
+        logError('run_worker_drain_error', {
+          error: formatLogError(error),
+        })
       } finally {
         draining = false
       }
@@ -3084,26 +3110,16 @@ async function main(): Promise<void> {
           try {
             await runSupervisor.reconcileRunInternal(run.runId)
           } catch (error) {
-            console.error(
-              JSON.stringify({
-                ts: new Date().toISOString(),
-                level: 'error',
-                event: 'run_worker_reconcile_error',
-                runId: run.runId,
-                error: error instanceof Error ? error.message : 'unknown',
-              }),
-            )
+            logError('run_worker_reconcile_error', {
+              runId: run.runId,
+              error: formatLogError(error),
+            })
           }
         }
       } catch (error) {
-        console.error(
-          JSON.stringify({
-            ts: new Date().toISOString(),
-            level: 'error',
-            event: 'run_worker_reconcile_loop_error',
-            error: error instanceof Error ? error.message : 'unknown',
-          }),
-        )
+        logError('run_worker_reconcile_loop_error', {
+          error: formatLogError(error),
+        })
       } finally {
         reconciling = false
       }
@@ -3125,17 +3141,17 @@ async function main(): Promise<void> {
     : ownerSecretStore?.get()
       ? 'local'
       : 'setup_required'
-  console.log(
-    JSON.stringify({
-      ts: new Date().toISOString(),
-      level: 'info',
-      event: 'server_listening',
-      origin: `http://${bound.host}:${bound.port}`,
-      bindingsCount: bindingsResult.value.bindings.length,
-      pollIntervalMs,
-      secretSource,
-    }),
-  )
+  logInfo('server_listening', {
+    origin: `http://${bound.host}:${bound.port}`,
+    bindingsCount: bindingsResult.value.bindings.length,
+    pollIntervalMs,
+    secretSource,
+  })
+  if (runtime() === 'bob' && bobAvailable && !process.env.BOB_API_KEY?.trim()) {
+    logWarn('bob_api_key_missing', {
+      hint: 'BOB_API_KEY is not set; headless Bob Shell runs will fail until BOB_API_KEY is set in .env or the environment.',
+    })
+  }
 
   const shutdown = async (): Promise<void> => {
     if (drainTimer) clearInterval(drainTimer)

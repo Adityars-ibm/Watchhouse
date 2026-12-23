@@ -16,6 +16,7 @@ import type {
   SupervisedRunView,
 } from '../../contracts/run-control-v2.ts'
 import { DamAdapterError } from '../dam/cli-adapter.ts'
+import { logError, logInfo, logWarn } from '../logger.ts'
 import { hashRequestPayload } from '../registry/validation.ts'
 import type { MemoryInboxStore } from '../store/memory-inbox-store.ts'
 import type { RunControlStore, RunRecord } from '../store/run-control-store.ts'
@@ -1180,6 +1181,30 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
 
         return failedRun
       })
+
+      if (isTimeout) {
+        logWarn(
+          'run_submit_timeout',
+          {
+            runId: handled.runId,
+            projectId: handled.projectId,
+            bindingId: handled.bindingId,
+            blocker: handled.blocker ?? undefined,
+          },
+          clock,
+        )
+      } else {
+        logError(
+          'run_submit_failed',
+          {
+            runId: handled.runId,
+            projectId: handled.projectId,
+            bindingId: handled.bindingId,
+            blocker: handled.blocker ?? undefined,
+          },
+          clock,
+        )
+      }
 
       return {
         claimed: true,
@@ -2514,6 +2539,45 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
               tokensUsed: refreshed.tokensUsed,
             },
           })
+        }
+      }
+
+      if (stateChanged) {
+        if (nextState === 'failed') {
+          logError(
+            'run_reconciled',
+            {
+              runId,
+              projectId: current.projectId,
+              bindingId: current.bindingId,
+              state: nextState,
+              blocker: updated.blocker ?? undefined,
+            },
+            clock,
+          )
+        } else if (nextState === 'blocked') {
+          logWarn(
+            'run_reconciled',
+            {
+              runId,
+              projectId: current.projectId,
+              bindingId: current.bindingId,
+              state: nextState,
+              blocker: updated.blocker ?? undefined,
+            },
+            clock,
+          )
+        } else if (nextState === 'completed') {
+          logInfo(
+            'run_reconciled',
+            {
+              runId,
+              projectId: current.projectId,
+              bindingId: current.bindingId,
+              state: nextState,
+            },
+            clock,
+          )
         }
       }
 

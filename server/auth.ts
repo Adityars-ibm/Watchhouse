@@ -1,6 +1,7 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
+import { logInfo, logWarn } from './logger.ts'
 
 export const SESSION_COOKIE_NAME = 'watchhouse_session'
 export const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000
@@ -327,6 +328,7 @@ export function createSessionManager(
   }
 
   const sessions = new Map<string, SessionRecord>()
+  const ttlSeconds = Math.max(1, Math.floor(ttlMs / 1000))
   const rememberTtlSeconds = Math.max(1, Math.floor(rememberTtlMs / 1000))
   const clearCookie = `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`
 
@@ -362,12 +364,17 @@ export function createSessionManager(
       record = sessionStore.get(tokenHash)
       if (record && record.expiresAtMs > nowMs) {
         sessions.set(tokenHash, record)
+        logInfo('auth_session_restored', { ownerId: record.ownerId }, clock)
       }
     }
-    if (!record) return null
+    if (!record) {
+      logWarn('auth_session_invalid', { reason: 'unknown_session' }, clock)
+      return null
+    }
     if (record.expiresAtMs <= nowMs) {
       sessions.delete(tokenHash)
       sessionStore?.delete(tokenHash)
+      logInfo('auth_session_expired', { ownerId: record.ownerId }, clock)
       return null
     }
     return record
@@ -376,6 +383,7 @@ export function createSessionManager(
   function revokeAll(): void {
     sessions.clear()
     sessionStore?.clear()
+    logInfo('auth_sessions_revoked_all', { mode }, clock)
   }
 
   return {
@@ -392,6 +400,7 @@ export function createSessionManager(
       setupOptions?: { replace?: boolean },
     ): GenerateSecretResult {
       if (mode === 'env') {
+        logWarn('auth_setup_rejected', { reason: 'managed_by_env', mode }, clock)
         return {
           ok: false,
           status: 409,
@@ -399,6 +408,7 @@ export function createSessionManager(
         }
       }
       if (!secretStore) {
+        logWarn('auth_setup_rejected', { reason: 'store_unavailable', mode }, clock)
         return {
           ok: false,
           status: 409,
@@ -408,6 +418,7 @@ export function createSessionManager(
       const hasExisting = secretStore.get() !== null
       const allowReplace = setupOptions?.replace === true
       if (hasExisting && !allowReplace) {
+        logWarn('auth_setup_rejected', { reason: 'already_configured', mode }, clock)
         return {
           ok: false,
           status: 409,
@@ -419,10 +430,12 @@ export function createSessionManager(
       if (hasExisting) {
         secretStore.replace(salt, hash)
         revokeAll()
+        logInfo('auth_secret_rotated', { mode }, clock)
         return { ok: true, secret, replaced: true }
       }
       if (!secretStore.setIfUnset(salt, hash)) {
         if (!allowReplace) {
+          logWarn('auth_setup_rejected', { reason: 'already_configured', mode }, clock)
           return {
             ok: false,
             status: 409,
@@ -431,28 +444,46 @@ export function createSessionManager(
         }
         secretStore.replace(salt, hash)
         revokeAll()
+        logInfo('auth_secret_rotated', { mode }, clock)
         return { ok: true, secret, replaced: true }
       }
+      logInfo('auth_secret_created', { mode }, clock)
       return { ok: true, secret, replaced: false }
     },
 
     verifyBootstrapBearer(req: IncomingMessage): boolean {
       // Never accept credentials in URL query strings.
       if (hasQueryCredential(req.url ?? '')) {
+        logWarn('auth_bearer_rejected', { reason: 'query_credential', mode }, clock)
         return false
       }
       const authHeader = getSingleHeader(req, 'authorization')
       if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        logWarn('auth_bearer_rejected', { reason: 'missing_header', mode }, clock)
         return false
       }
       const provided = authHeader.slice('Bearer '.length)
-      if (!provided || provided.length > MAX_OWNER_SECRET_LENGTH) return false
+      if (!provided || provided.length > MAX_OWNER_SECRET_LENGTH) {
+        logWarn('auth_bearer_rejected', { reason: 'invalid_length', mode }, clock)
+        return false
+      }
       if (mode === 'env') {
-        return constantTimeEquals(provided, bootstrapSecret!)
+        const ok = constantTimeEquals(provided, bootstrapSecret!)
+        if (!ok) {
+          logWarn('auth_bearer_rejected', { reason: 'invalid_secret', mode }, clock)
+        }
+        return ok
       }
       const stored = secretStore?.get() ?? null
-      if (!stored) return false
-      return verifyOwnerSecretHash(provided, stored)
+      if (!stored) {
+        logWarn('auth_bearer_rejected', { reason: 'setup_required', mode }, clock)
+        return false
+      }
+      const ok = verifyOwnerSecretHash(provided, stored)
+      if (!ok) {
+        logWarn('auth_bearer_rejected', { reason: 'invalid_secret', mode }, clock)
+      }
+      return ok
     },
 
     issueSessionCookie(
@@ -472,6 +503,16 @@ export function createSessionManager(
       if (remember) {
         sessionStore?.set(tokenHash, record, true)
       }
+      logInfo(
+        'auth_session_issued',
+        {
+          mode,
+          ownerId: sessionOwnerId,
+          remember,
+          ttlSeconds: remember ? rememberTtlSeconds : ttlSeconds,
+        },
+        clock,
+      )
       const cookie = remember
         ? `${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${rememberTtlSeconds}`
         : `${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/`
@@ -485,6 +526,7 @@ export function createSessionManager(
         sessions.delete(tokenHash)
         sessionStore?.delete(tokenHash)
       }
+      logInfo('auth_session_revoked', { mode, hadSession: Boolean(token) }, clock)
       return clearCookie
     },
 

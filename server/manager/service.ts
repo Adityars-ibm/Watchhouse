@@ -18,6 +18,7 @@ import { runtimeFlag, startPlanning, type Planning } from '../onboarding/meeting
 import { IntakeError } from '../onboarding/github.ts'
 import { check, clean, parsePlan, shortenTitle, unattended, validate, occurrence } from './plan.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
+import { formatLogError, logError, logInfo } from '../logger.ts'
 import type { PlanningContext } from '../runs/provider.ts'
 import type { githubWorkspace } from './github.ts'
 import type { DeliveryStore } from '../store/delivery-store.ts'
@@ -763,13 +764,25 @@ export function createManager(o: Options) {
           const c = context(id)
           advance(c, s)
           requestApproval(c, s)
-          if (before !== hash(s)) save(id, s, s.goal?.reason || 'Cycle started')
+          if (before !== hash(s)) {
+            save(id, s, s.goal?.reason || 'Cycle started')
+            logInfo('manager_tick_updated', {
+              projectId: id,
+              goalStatus: s.goal?.status ?? undefined,
+              reason: s.goal?.reason ?? undefined,
+            })
+          }
         })
       } catch (error) {
         const reason =
           error instanceof IntakeError
             ? sanitizeSummary(error.message, 200)
             : 'Check team, grants, budget or provider.'
+        logError('manager_tick_error', {
+          projectId: id,
+          reason,
+          error: formatLogError(error),
+        })
         store.transaction(() => {
           const s = load(id)
           if (s.goal?.status === 'active' && s.goal.reason !== reason) {
@@ -1153,6 +1166,7 @@ export function createManager(o: Options) {
       'Configure scoped GitHub publication.',
     )
     const id = input.projectId
+    logInfo('manager_publish_started', { projectId: id })
     const c = context(id),
       s = load(id),
       g = s.goal

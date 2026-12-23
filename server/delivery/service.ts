@@ -9,6 +9,7 @@ import type {
   ReviewVerdict,
 } from '../../contracts/delivery-v1.ts'
 import { hashRequestPayload } from '../registry/validation.ts'
+import { formatLogError, logWarn } from '../logger.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
 import type { DeliveryStore, StoredPullRequest } from '../store/delivery-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
@@ -362,18 +363,13 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
     meta: Record<string, string | null | undefined>,
     err: unknown,
   ): void {
-    const message = sanitizeSummary(
-      err instanceof Error ? err.message : String(err ?? 'unknown error'),
-      400,
-    )
-    console.warn(
-      JSON.stringify({
-        ts: new Date(clock()).toISOString(),
-        level: 'warn',
-        event,
+    logWarn(
+      event,
+      {
         ...meta,
-        error: message,
-      }),
+        error: formatLogError(err, 400),
+      },
+      clock,
     )
   }
 
