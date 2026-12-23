@@ -1,5 +1,39 @@
-import { apiJson } from './shared.ts'
+import type { DriftConflict, MemorySourceRef } from '../../contracts/memory-v1.ts'
+import {
+  apiJson,
+  choice,
+  id,
+  nullable,
+  shape,
+  text,
+  utc,
+} from './shared.ts'
 import { isMemoryRecord, isMemorySnapshot, isRecallBundle } from './validation.ts'
+
+const sourceRefShape = shape<MemorySourceRef>({
+  kind: choice('spec', 'code', 'run', 'pr', 'research', 'owner_review'),
+  label: text,
+  uri: nullable(text),
+  recordedAt: utc,
+})
+const driftConflictShape = shape<DriftConflict>({
+  id,
+  projectId: id,
+  title: text,
+  summary: text,
+  observedCodeRef: sourceRefShape,
+  approvedSpecRef: sourceRefShape,
+  status: choice('resolved', 'unresolved'),
+  detectedAt: utc,
+})
+
+function isDriftConflict(value: unknown): value is DriftConflict {
+  return (
+    driftConflictShape(value) &&
+    value.observedCodeRef.kind === 'code' &&
+    value.approvedSpecRef.kind === 'spec'
+  )
+}
 
 export type Scope = {
   projectId: string
@@ -61,5 +95,28 @@ export async function createPrivateNote(
     response.bindingId === body.bindingId
   )
     return response
+  throw new Error('Invalid memory response.')
+}
+
+export async function resolveDriftConflict(
+  conflictId: string,
+  signal: AbortSignal,
+  fetchImpl?: typeof fetch,
+) {
+  const trimmed = conflictId.trim()
+  if (!trimmed) throw new Error('Invalid drift conflict ID.')
+  const response = await apiJson(
+    '/api/v1/memory/drift-conflicts/' + encodeURIComponent(trimmed) + '/resolve',
+    signal,
+    {},
+    fetchImpl,
+  )
+  if (
+    isDriftConflict(response) &&
+    response.id === trimmed &&
+    response.status === 'resolved'
+  ) {
+    return response
+  }
   throw new Error('Invalid memory response.')
 }
