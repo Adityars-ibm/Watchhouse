@@ -441,30 +441,53 @@ function Workspace({
               </button>
             ))}
           {tab === 'Profiles' &&
-            draft.profiles.map((p, i) => (
-              <button
-                disabled={busy}
-                key={p.id}
-                className="rg-record"
-                onClick={() => open({ kind: 'profile', item: p })}
-              >
-                <span className="avatar">
-                  <Pixel look={i + 1} />
-                </span>
-                <span>
-                  <b>{p.name}</b> · {title(p.defaultRole)}
-                  <small>
-                    {title(p.preset)} · Personality v{p.personality.version} ·{' '}
-                    {p.skills.length} skills
-                  </small>
-                  <small>
-                    {p.maxConcurrentRuns} concurrent · {p.reservedReviewPercent}
-                    % review reserve
-                  </small>
-                </span>
-                <ChevronRight />
-              </button>
-            ))}
+            draft.profiles.map((p, i) => {
+              const activeBindings = current.filter((b) => b.profileId === p.id)
+              const projectNames = [
+                ...new Set(
+                  activeBindings.map(
+                    (b) => project(b.projectId)?.name ?? b.projectId,
+                  ),
+                ),
+              ]
+              const projectSummary =
+                projectNames.length === 0
+                  ? 'No active projects'
+                  : projectNames.length === 1
+                    ? projectNames[0]
+                    : `${projectNames.length} projects`
+              return (
+                <button
+                  disabled={busy}
+                  key={p.id}
+                  className="rg-record"
+                  title={
+                    projectNames.length > 1
+                      ? `${p.id} · ${projectNames.join(', ')}`
+                      : p.id
+                  }
+                  onClick={() => open({ kind: 'profile', item: p })}
+                >
+                  <span className="avatar">
+                    <Pixel look={i + 1} />
+                  </span>
+                  <span>
+                    <b>{p.name}</b> · {title(p.defaultRole)}
+                    <small>
+                      {title(p.preset)} · Personality v{p.personality.version} ·{' '}
+                      {p.skills.length} skills
+                    </small>
+                    <small>
+                      {projectSummary} · {activeBindings.length}/
+                      {p.maxConcurrentRuns} parallel{' '}
+                      {p.maxConcurrentRuns === 1 ? 'slot' : 'slots'} ·{' '}
+                      {p.reservedReviewPercent}% review reserve
+                    </small>
+                  </span>
+                  <ChevronRight />
+                </button>
+              )
+            })}
           {tab === 'Bindings' &&
             current.map((b) => (
               <article key={b.bindingId} className="rg-binding">
