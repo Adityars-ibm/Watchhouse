@@ -23,10 +23,39 @@ export type ProviderMemoryContext = {
   agentPrivateNotes: string[]
 }
 
+export type ResolvedSkill = {
+  id: string
+  version: string
+  title: string
+  instructions: string
+}
+
+export type ProviderAgentContext = {
+  profileName: string
+  role: string
+  preset: string
+  personality: {
+    version: string
+    voice: string
+    values: string[]
+    workingStyle: string
+    reviewLens: string
+    escalationCues: string[]
+  }
+  flavour: {
+    name: string
+    version: string
+    instructionsSummary: string
+    additionalEvidence: string[]
+  }
+  skills: ResolvedSkill[]
+}
+
 export type ProviderSubmitInput = {
   maxCostUsd?: number
   planning?: PlanningContext
   memoryContext?: ProviderMemoryContext
+  agentContext?: ProviderAgentContext
   runId: string
   assignmentId: string
   projectId: string
