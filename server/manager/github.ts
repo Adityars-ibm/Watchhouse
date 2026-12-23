@@ -65,11 +65,13 @@ export type Target = {
   goal?: string
 }
 export function formatIssueBody(t: Target): string {
+  const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
   const summary = (t.summary ?? '').trim() || t.title.trim()
   const sections = ['## Summary', '', summary]
   const goal = t.goal?.trim()
-  if (goal && goal !== t.title.trim()) {
-    sections.push('', '## Goal', '', goal)
+  const normGoal = goal ? norm(goal) : ''
+  if (normGoal && normGoal !== norm(t.title) && !norm(summary).includes(normGoal)) {
+    sections.push('', '## Goal', '', goal!)
   }
   const change = t.change?.trim()
   if (change) {

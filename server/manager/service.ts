@@ -545,7 +545,10 @@ export function createManager(o: Options) {
           .map((r) => r.summary.slice(0, 400)),
       ]
       if (t.action === 'spec') {
-        evidence.push(room()!.decision!.rationale)
+        evidence.push(
+          room()!.decision!.rationale,
+          'OpenSpec requirement rule: keep each requirement description concise (under 400 characters) and place examples, schemas, tables, and edge cases inside #### Scenario: blocks (or design.md) so openspec validate --strict passes with zero >500-char requirement warnings.',
+        )
         if (g.amendment)
           evidence.push(
             'Revise the prior spec using demo feedback',

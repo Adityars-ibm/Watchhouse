@@ -701,11 +701,39 @@ test('invalid manager results are isolated and retries are bounded', async (t) =
   assert.throws(() => h.cmd('retry', { step: 'manager' }))
   assert.equal(h.submitted.length, 3)
 })
-import { checkSpec } from '../server/manager/spec.ts'
+import { checkSpec, formatSpecDiagnostic } from '../server/manager/spec.ts'
 test('strict OpenSpec validation runs on isolated Markdown before publication', async () => {
   const change = 'goal-fixture'
   const path = 'openspec/changes/' + change + '/specs/mail/spec.md'
-  await assert.rejects(checkSpec(change, [{ path, content: 'empty' }]))
+  await assert.rejects(
+    checkSpec(change, [{ path, content: 'empty' }]),
+    (err) => {
+      assert.ok(err.message.startsWith('Strict validation failed: '), err.message)
+      assert.match(err.message, /\[ERROR\]/)
+      assert.ok(!err.message.includes('Next steps:'), err.message)
+      assert.ok(!err.message.includes('watchhouse-spec-'), err.message)
+      assert.ok(err.message.length <= 340, err.message)
+      return true
+    },
+  )
+  await assert.rejects(
+    checkSpec(change, [
+      {
+        path,
+        content:
+          '# Mail\n\n## Purpose\nEnsure owners receive only a single copy.\n\n## ADDED Requirements\n\n### Requirement: Mail\n' +
+          'Mail SHALL arrive once. '.repeat(25) +
+          '\n\n#### Scenario: Normal\n- **WHEN** sent\n- **THEN** mail arrives once\n',
+      },
+    ]),
+    (err) => {
+      assert.ok(err.message.startsWith('Strict validation failed: '), err.message)
+      assert.match(err.message, /\[WARNING\].*>500 characters/)
+      assert.ok(!err.message.includes('Next steps:'), err.message)
+      assert.ok(!err.message.includes('watchhouse-spec-'), err.message)
+      return true
+    },
+  )
   await checkSpec(change, [
     {
       path,
@@ -713,6 +741,34 @@ test('strict OpenSpec validation runs on isolated Markdown before publication', 
         '# Mail\n\n## Purpose\nEnsure owners receive only a single copy of each notification they request.\n\n## ADDED Requirements\n\n### Requirement: Mail\nMail SHALL arrive once.\n\n#### Scenario: Normal\n- **WHEN** sent\n- **THEN** mail arrives once\n',
     },
   ])
+})
+
+test('formatSpecDiagnostic strips ANSI codes, temp cwd, and Next steps noise and caps length', () => {
+  const cwd = '/var/folders/ab/watchhouse-spec-xyz'
+  const detail = formatSpecDiagnostic(
+    {
+      stderr: [
+        "Change 'goal-1' has issues",
+        `\u001b[31m✗ [ERROR]\u001b[0m /private${cwd}/openspec/changes/goal-1/specs/a/spec.md: Missing scenario`,
+        `\u001b[33m⚠ [WARNING]\u001b[0m ${cwd}/specs/b/spec.md: Very long requirement`,
+        'Next steps:',
+        '  - Ignore this help noise',
+      ].join('\n'),
+    },
+    cwd,
+  )
+  assert.ok(detail.includes('[ERROR] openspec/changes/goal-1/specs/a/spec.md: Missing scenario'))
+  assert.ok(detail.includes('[WARNING] specs/b/spec.md: Very long requirement'))
+  assert.ok(!detail.includes('\u001b['))
+  assert.ok(!detail.includes('watchhouse-spec-xyz'))
+  assert.ok(!detail.includes('Next steps'))
+  assert.ok(!detail.includes('Ignore this help noise'))
+
+  const capped = formatSpecDiagnostic({ stderr: '[ERROR] ' + 'x'.repeat(500) }, cwd)
+  assert.ok(capped.length <= 300)
+  assert.ok(capped.endsWith('…'))
+
+  assert.equal(formatSpecDiagnostic({ stderr: '', stdout: '' }, cwd), '')
 })
 test('all 20 autonomy and initiative combinations respect existing grants', (t) => {
   const h = fixture(t)
@@ -1204,4 +1260,43 @@ test('GitHub formatting produces readable issues, PRs, and commit messages with 
   assert.ok(prWrite.payload.body.includes('### Changed files (1 file)\n\n- `src/verify.ts`'))
   assert.ok(prWrite.payload.body.includes('<summary>Watchhouse metadata</summary>'))
   assert.ok(prWrite.payload.body.includes('- Decision: `dec-room-planning-1`'))
+})
+
+test('formatIssueBody omits duplicate Goal already in summary and preserves distinct Goal', () => {
+  const base = {
+    repositoryId: '8',
+    repo: 'test/project',
+    change: 'goal-dedupe',
+    decision: 'dec-dedupe-1',
+    title: 'Short issue title',
+    summary:
+      'Build RestoreProof automated backup verification pilot covering snapshot validation and restore dry runs.',
+  }
+  // Substring/prefix of summary with different whitespace -> omit ## Goal
+  const duplicate = formatIssueBody({
+    ...base,
+    goal: 'Build RestoreProof automated\n  backup verification pilot',
+  })
+  assert.ok(!duplicate.includes('## Goal'))
+  assert.equal(duplicate.split('\n').at(-1), '<!-- watchhouse:dec-dedupe-1 -->')
+
+  // Matches title (normalized whitespace) -> omit ## Goal
+  const sameAsTitle = formatIssueBody({
+    ...base,
+    goal: '  Short   issue\ttitle  ',
+  })
+  assert.ok(!sameAsTitle.includes('## Goal'))
+  assert.equal(sameAsTitle.split('\n').at(-1), '<!-- watchhouse:dec-dedupe-1 -->')
+
+  // Adds distinct text not in summary -> emit ## Goal
+  const distinct = formatIssueBody({
+    ...base,
+    goal: 'Build RestoreProof pilot with weekly operator sign-off emails across staging repos.',
+  })
+  assert.ok(
+    distinct.includes(
+      '## Goal\n\nBuild RestoreProof pilot with weekly operator sign-off emails across staging repos.',
+    ),
+  )
+  assert.equal(distinct.split('\n').at(-1), '<!-- watchhouse:dec-dedupe-1 -->')
 })
