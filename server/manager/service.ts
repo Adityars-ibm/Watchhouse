@@ -16,7 +16,7 @@ import type { DeliveryService } from '../delivery/service.ts'
 import type { MemoryService } from '../memory/service.ts'
 import { runtimeFlag, startPlanning, type Planning } from '../onboarding/meeting.ts'
 import { IntakeError } from '../onboarding/github.ts'
-import { check, clean, parsePlan, unattended, validate, occurrence } from './plan.ts'
+import { check, clean, parsePlan, shortenTitle, unattended, validate, occurrence } from './plan.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
 import type { PlanningContext } from '../runs/provider.ts'
 import type { githubWorkspace } from './github.ts'
@@ -169,7 +169,7 @@ export function createManager(o: Options) {
     s.goal = {
       provider: runtime(),
       id: randomUUID(),
-      title: clean(title),
+      title: clean(title, 500, 'Goal title'),
       mode: s.policy.mode,
       registry: c.reg.revision,
       created: clock(),
@@ -901,7 +901,7 @@ export function createManager(o: Options) {
             }
           } else if (action === 'start') {
             check(!unattended(policy), 'Switch to Manual or Goal-driven for owner starts.')
-            begin(c, s, clean(input.title))
+            begin(c, s, clean(input.title, 500, 'Goal title'))
           } else if (action === 'freeze' || action === 'unfreeze') {
             check(
               supervisor.executeProjectCommand(
@@ -1067,14 +1067,17 @@ export function createManager(o: Options) {
     )
     const repository = JSON.parse(String(c.intake.review_json)).report.repository
     const change = 'goal-' + g.id
+    const fullTitle = clean(intent.title, 500, 'Issue title')
+    const shortTitle = shortenTitle(fullTitle, 120)
     const target = {
       revision: g.amendment?.revision,
       repo: repository.name,
       repositoryId: repository.id,
       change,
       decision: intent.decisionId,
-      title: clean(intent.title, 180),
-      summary: clean(intent.summary, 1500),
+      title: shortTitle,
+      summary: clean(intent.summary, 1500, 'Issue summary'),
+      ...(shortTitle !== fullTitle ? { goal: fullTitle } : {}),
     }
     function guard() {
       const current = context(id),

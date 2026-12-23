@@ -251,6 +251,15 @@ function readNonNegativeNumber(value: unknown): number | null {
   return value
 }
 
+const BOB_ACRONYMS: Record<string, string> = {
+  ui: 'UI',
+  qa: 'QA',
+  api: 'API',
+  cli: 'CLI',
+  pr: 'PR',
+  db: 'DB',
+}
+
 export function formatBobAgentLabel(agentId: string): string {
   const parts = agentId
     .trim()
@@ -258,7 +267,10 @@ export function formatBobAgentLabel(agentId: string): string {
     .filter((part) => part.length > 0)
   if (parts.length === 0) return agentId
   return parts
-    .map((part) => part[0].toUpperCase() + part.slice(1))
+    .map((part) => {
+      const lower = part.toLowerCase()
+      return BOB_ACRONYMS[lower] ?? part[0].toUpperCase() + part.slice(1)
+    })
     .join(' ')
 }
 

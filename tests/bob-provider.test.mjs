@@ -71,7 +71,9 @@ function makeSubmitInput(overrides = {}) {
 test('formatBobAgentLabel formats Bob agent identifiers cleanly', () => {
   assert.equal(formatBobAgentLabel('bob-manager'), 'Bob Manager')
   assert.equal(formatBobAgentLabel('bob-researcher'), 'Bob Researcher')
-  assert.equal(formatBobAgentLabel('bob_qa_lead'), 'Bob Qa Lead')
+  assert.equal(formatBobAgentLabel('bob_qa_lead'), 'Bob QA Lead')
+  assert.equal(formatBobAgentLabel('bob-ui'), 'Bob UI')
+  assert.equal(formatBobAgentLabel('bob-api-cli-pr-db'), 'Bob API CLI PR DB')
   assert.deepEqual(DEFAULT_BOB_AGENTS, [
     'bob-manager',
     'bob-researcher',
