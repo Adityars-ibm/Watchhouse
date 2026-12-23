@@ -266,6 +266,7 @@ export function Observer({
     if (id) pending.current = id
     setSetup(null)
     reload()
+    window.dispatchEvent(new CustomEvent('watchhouse:portfolio-changed'))
     if (mode === 'live' && !document.hidden && officeClientRef.current) {
       officeClientRef.current.setVisible(false)
       officeClientRef.current.setVisible(true)
@@ -279,6 +280,7 @@ export function Observer({
     filter('')
     reload()
     setArchivedGeneration((n) => n + 1)
+    window.dispatchEvent(new CustomEvent('watchhouse:portfolio-changed'))
     if (mode === 'live' && !document.hidden && officeClientRef.current) {
       officeClientRef.current.setVisible(false)
       officeClientRef.current.setVisible(true)
@@ -297,6 +299,7 @@ export function Observer({
       setArchivedProjects((prev) => prev.filter((p) => p.id !== projectId))
       reload()
       setArchivedGeneration((n) => n + 1)
+      window.dispatchEvent(new CustomEvent('watchhouse:portfolio-changed'))
       if (mode === 'live' && !document.hidden && officeClientRef.current) {
         officeClientRef.current.setVisible(false)
         officeClientRef.current.setVisible(true)

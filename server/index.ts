@@ -172,6 +172,7 @@ export type ProjectLifecycleDeps = {
   workspaceRoot: string
   getGithubToken?: () => string | undefined
   resolveRepoFullName?: (projectId: string) => string | null
+  onProjectChanged?: () => void | Promise<void>
 }
 
 export type OfficeServerOptions = {
@@ -652,6 +653,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
             options.projectLifecycle.runStore,
             projectId,
           )
+          void options.projectLifecycle.onProjectChanged?.()
           sendJson(res, 200, { schemaVersion: 1, ...result })
         } catch (err) {
           sendRegistryError(res, err)
@@ -672,6 +674,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         try {
           const projectId = decodeProjectIdParam(restoreProjectMatch[1])
           const result = restoreProject(options.projectLifecycle.db, projectId)
+          void options.projectLifecycle.onProjectChanged?.()
           sendJson(res, 200, { schemaVersion: 1, ...result })
         } catch (err) {
           sendRegistryError(res, err)
@@ -802,6 +805,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
             confirmName as string,
             options.projectLifecycle.workspaceRoot,
           )
+          void options.projectLifecycle.onProjectChanged?.()
           sendJson(res, 200, { schemaVersion: 1, ...result })
         } catch (err) {
           sendRegistryError(res, err)
@@ -2712,6 +2716,10 @@ async function main(): Promise<void> {
       runStore,
       workspaceRoot: bobWorkspaceRoot,
       getGithubToken: () => readerToken || undefined,
+      onProjectChanged: () => {
+        refreshMappings(mappings())
+        void poller.pollOnce()
+      },
     },
     poller,
     sessionManager,

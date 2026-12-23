@@ -351,6 +351,47 @@ export function deleteProject(
 
     const tables = listTables(db)
 
+    // Capture connected repo slug and manager goal IDs before deleting parent rows.
+    const connectedRepos = new Set<string>()
+    const intakeCols = getTableColumns(db, tables, 'project_intake')
+    if (intakeCols.has('project_id') && intakeCols.has('review_json')) {
+      const intakeRows = db
+        .prepare('SELECT review_json FROM project_intake WHERE project_id = ?')
+        .all(projectId) as Array<{ review_json?: string | null }>
+      for (const row of intakeRows) {
+        if (!row.review_json) continue
+        try {
+          const parsed = JSON.parse(row.review_json) as {
+            report?: { repository?: { name?: unknown } }
+          }
+          const repoName = parsed?.report?.repository?.name
+          if (typeof repoName === 'string' && repoName.trim()) {
+            connectedRepos.add(repoName.trim())
+          }
+        } catch {
+          // Ignore malformed review JSON during cleanup.
+        }
+      }
+    }
+
+    const goalIds = new Set<string>()
+    const mgrCols = getTableColumns(db, tables, 'manager_projects')
+    if (mgrCols.has('project') && mgrCols.has('state')) {
+      const mgrRow = db
+        .prepare('SELECT state FROM manager_projects WHERE project = ?')
+        .get(projectId) as { state?: string } | undefined
+      if (mgrRow?.state) {
+        try {
+          const parsed = JSON.parse(mgrRow.state) as { goal?: { id?: unknown } }
+          if (typeof parsed?.goal?.id === 'string' && parsed.goal.id.trim()) {
+            goalIds.add(parsed.goal.id.trim())
+          }
+        } catch {
+          // Ignore malformed manager state JSON during cleanup.
+        }
+      }
+    }
+
     // Design rooms children before design_rooms
     for (const roomChild of ['room_positions', 'room_demo_feedback', 'room_decisions']) {
       deleteByParentSubquery(db, tables, roomChild, 'room_id', 'design_rooms', 'id', 'project_id', projectId)
@@ -431,6 +472,80 @@ export function deleteProject(
     deleteByProjectColumn(db, tables, 'bindings', projectId)
 
     db.prepare('DELETE FROM projects WHERE id = ?').run(projectId)
+
+    // Remove orphaned dynamic repo entries that no remaining project references.
+    if (connectedRepos.size > 0 && tables.has('onboarding_repos')) {
+      const remainingIntakeRows =
+        intakeCols.has('review_json')
+          ? (db
+              .prepare('SELECT review_json FROM project_intake WHERE review_json IS NOT NULL')
+              .all() as Array<{ review_json: string }>)
+          : []
+      const stillReferenced = new Set<string>()
+      for (const row of remainingIntakeRows) {
+        try {
+          const parsed = JSON.parse(row.review_json) as {
+            report?: { repository?: { name?: unknown } }
+          }
+          const repoName = parsed?.report?.repository?.name
+          if (typeof repoName === 'string' && repoName.trim()) {
+            stillReferenced.add(repoName.trim().toLowerCase())
+          }
+        } catch {
+          // Ignore malformed review JSON.
+        }
+      }
+      const deleteRepoStmt = db.prepare('DELETE FROM onboarding_repos WHERE repo = ?')
+      for (const repoName of connectedRepos) {
+        if (!stillReferenced.has(repoName.toLowerCase())) {
+          deleteRepoStmt.run(repoName)
+        }
+      }
+    }
+
+    // Clean up residual receipt / idempotency rows referencing this deleted project or its goals.
+    const projectPattern = `%${projectId}%`
+    const idempCols = getTableColumns(db, tables, 'idempotency_keys')
+    if (idempCols.has('key') && idempCols.has('response_json')) {
+      db.prepare('DELETE FROM idempotency_keys WHERE key LIKE ? OR response_json LIKE ?').run(
+        projectPattern,
+        projectPattern,
+      )
+    }
+    const receiptCols = getTableColumns(db, tables, 'onboarding_receipts')
+    if (receiptCols.has('result_id')) {
+      db.prepare('DELETE FROM onboarding_receipts WHERE result_id = ? OR result_id LIKE ?').run(
+        projectId,
+        projectPattern,
+      )
+    }
+    if (receiptCols.has('response_json')) {
+      db.prepare('DELETE FROM onboarding_receipts WHERE response_json LIKE ?').run(projectPattern)
+    }
+    const deliveryIdempCols = getTableColumns(db, tables, 'delivery_idempotency')
+    if (deliveryIdempCols.has('idempotency_key') && deliveryIdempCols.has('response_json')) {
+      for (const goalId of goalIds) {
+        const goalPattern = `%${goalId}%`
+        db.prepare(
+          'DELETE FROM delivery_idempotency WHERE idempotency_key LIKE ? OR response_json LIKE ?',
+        ).run(goalPattern, goalPattern)
+      }
+      db.prepare(
+        'DELETE FROM delivery_idempotency WHERE idempotency_key LIKE ? OR response_json LIKE ?',
+      ).run(projectPattern, projectPattern)
+    }
+    const mwCols = getTableColumns(db, tables, 'manager_writes')
+    if (mwCols.has('effect')) {
+      for (const goalId of goalIds) {
+        db.prepare('DELETE FROM manager_writes WHERE effect LIKE ?').run(`%${goalId}%`)
+      }
+    }
+    const mcaCols = getTableColumns(db, tables, 'manager_commit_authors')
+    if (mcaCols.has('effect')) {
+      for (const goalId of goalIds) {
+        db.prepare('DELETE FROM manager_commit_authors WHERE effect LIKE ?').run(`%${goalId}%`)
+      }
+    }
   })
 
   const removedPaths =

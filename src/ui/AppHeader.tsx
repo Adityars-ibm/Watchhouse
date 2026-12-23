@@ -109,6 +109,7 @@ export function AppHeader({
   onSignedOut,
 }: AppHeaderProps) {
   const [liveProjects, setLiveProjects] = useState<ProjectOption[]>([])
+  const [portfolioVersion, setPortfolioVersion] = useState(0)
   const [menuOpen, setMenuOpen] = useState(false)
   const [highlightedIndex, setHighlightedIndex] = useState(0)
   const switcherRef = useRef<HTMLDivElement>(null)
@@ -116,6 +117,7 @@ export function AppHeader({
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const listboxId = useId()
   const loadedEpochRef = useRef<number | null>(null)
+  const loadedPortfolioVersionRef = useRef<number>(0)
   const lastRefetchedProjectRef = useRef<string | null>(null)
   const liveProjectsRef = useRef<ProjectOption[]>(liveProjects)
   const fixturesAllowed = showFixtureSwitcher ?? fixturesEnabled()
@@ -125,6 +127,14 @@ export function AppHeader({
   }, [liveProjects])
 
   useEffect(() => {
+    const onPortfolioChanged = () => setPortfolioVersion((v) => v + 1)
+    window.addEventListener('watchhouse:portfolio-changed', onPortfolioChanged)
+    return () => {
+      window.removeEventListener('watchhouse:portfolio-changed', onPortfolioChanged)
+    }
+  }, [])
+
+  useEffect(() => {
     const clearLiveProjects = () => {
       liveProjectsRef.current = []
       setLiveProjects((prev) => (prev.length === 0 ? prev : []))
@@ -132,12 +142,16 @@ export function AppHeader({
     if (!live || authStatus === 'signed_out') {
       clearLiveProjects()
       loadedEpochRef.current = null
+      loadedPortfolioVersionRef.current = portfolioVersion
       lastRefetchedProjectRef.current = null
       return
     }
+    const versionChanged = loadedPortfolioVersionRef.current !== portfolioVersion
     const refetchKey = projectId ? `${sessionEpoch}:${projectId}` : null
     const alreadyLoaded =
-      authStatus === 'signed_in' && loadedEpochRef.current === sessionEpoch
+      authStatus === 'signed_in' &&
+      loadedEpochRef.current === sessionEpoch &&
+      !versionChanged
     const missingProject =
       alreadyLoaded &&
       Boolean(projectId) &&
@@ -148,6 +162,10 @@ export function AppHeader({
     }
     if (missingProject) {
       lastRefetchedProjectRef.current = refetchKey
+    }
+    if (versionChanged) {
+      loadedPortfolioVersionRef.current = portfolioVersion
+      lastRefetchedProjectRef.current = null
     }
     const controller = new AbortController()
     const probeOfficeFallback = async () => {
@@ -221,6 +239,7 @@ export function AppHeader({
     live,
     authStatus,
     sessionEpoch,
+    portfolioVersion,
     projectId,
     onAuthStatusChange,
     onAuthProbeDone,
