@@ -299,10 +299,21 @@ const FORBIDDEN_KEY_NAMES = new Set([
   'hiddennote',
   'hiddennotes',
   'privatebody',
+  'notebody',
+  'notecontent',
   'rawbody',
+  'rawcontent',
+  'rawtext',
+  'finaltext',
+  'rawoutput',
+  'rawinput',
+  'submissioncontent',
+  'thought',
+  'thoughts',
+  'rawreasoning',
 ])
 
-const FORBIDDEN_KEY_SUBSTRINGS = [
+const FORBIDDEN_KEY_SUFFIXES = [
   'secret',
   'password',
   'passwd',
@@ -310,6 +321,7 @@ const FORBIDDEN_KEY_SUBSTRINGS = [
   'privatekey',
   'accesstoken',
   'refreshtoken',
+  'authtoken',
   'bearertoken',
   'viewertoken',
   'sessiontoken',
@@ -322,8 +334,20 @@ const FORBIDDEN_KEY_SUBSTRINGS = [
   'privatereasoning',
   'chainofthought',
   'privatenote',
+  'privatenotes',
   'internalnote',
+  'internalnotes',
   'hiddennote',
+  'hiddennotes',
+  'notebody',
+  'notecontent',
+  'rawbody',
+  'rawcontent',
+  'rawtext',
+  'finaltext',
+  'rawoutput',
+  'rawinput',
+  'submissioncontent',
 ]
 
 const SECRET_VALUE_PATTERNS: RegExp[] = [
@@ -343,13 +367,14 @@ const INLINE_SECRET_ASSIGNMENT_PATTERN =
   /\b(api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token|client[_-]?secret|viewer[_-]?token)(\s*[:=]\s*['"]?)([^\s'",;}{]{8,})/gi
 
 function normalizeKeyName(key: string): string {
-  return key.toLowerCase().replace(/[_-]/g, '')
+  return key.toLowerCase().replace(/[^a-z0-9]/g, '')
 }
 
 function isForbiddenKey(key: string): boolean {
   const normalized = normalizeKeyName(key)
   if (FORBIDDEN_KEY_NAMES.has(normalized)) return true
-  return FORBIDDEN_KEY_SUBSTRINGS.some((sub) => normalized.includes(sub))
+  if (FORBIDDEN_KEY_SUFFIXES.some((suffix) => normalized.endsWith(suffix))) return true
+  return false
 }
 
 function scrubString(input: string): { text: string; redacted: boolean } {

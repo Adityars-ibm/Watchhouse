@@ -164,40 +164,73 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 ]
 
 const SENSITIVE_FIELD_NAMES = new Set<string>([
-  'rawprompt',
-  'raw_prompt',
-  'prompt',
-  'systemprompt',
-  'system_prompt',
-  'privatereasoning',
-  'private_reasoning',
-  'reasoning',
-  'chainofthought',
-  'chain_of_thought',
-  'privatenotes',
-  'private_notes',
-  'privatenote',
-  'private_note',
+  'password',
+  'passwd',
+  'pwd',
   'secret',
   'secrets',
-  'token',
-  'accesstoken',
-  'access_token',
-  'refreshtoken',
-  'refresh_token',
-  'viewertoken',
-  'viewer_token',
-  'plaintexttoken',
-  'plaintext_token',
-  'tokenhash',
-  'token_hash',
-  'password',
+  'clientsecret',
+  'sharedsecret',
+  'webhooksecret',
   'apikey',
-  'api_key',
+  'apikeys',
+  'token',
+  'tokens',
+  'accesstoken',
+  'refreshtoken',
+  'authtoken',
+  'bearertoken',
+  'sessiontoken',
+  'viewertoken',
+  'plaintexttoken',
+  'tokenhash',
+  'idtoken',
+  'csrftoken',
   'authorization',
+  'authheader',
   'cookie',
   'setcookie',
-  'set_cookie',
+  'credential',
+  'credentials',
+  'privatekey',
+  'signingkey',
+  'sshkey',
+  'prompt',
+  'prompts',
+  'rawprompt',
+  'rawprompts',
+  'systemprompt',
+  'userprompt',
+  'developerprompt',
+  'fullprompt',
+  'prompttext',
+  'promptbody',
+  'reasoning',
+  'privatereasoning',
+  'internalreasoning',
+  'rawreasoning',
+  'chainofthought',
+  'thoughtprocess',
+  'thought',
+  'thoughts',
+  'thinking',
+  'scratchpad',
+  'privatenote',
+  'privatenotes',
+  'internalnote',
+  'internalnotes',
+  'hiddennote',
+  'hiddennotes',
+  'notebody',
+  'notecontent',
+  'privatebody',
+  'rawbody',
+  'rawcontent',
+  'rawtext',
+  'finaltext',
+  'rawoutput',
+  'rawinput',
+  'submissioncontent',
 ])
 
 const BLIND_MASKED_SUMMARY = 'Blind round-1 submission recorded (content hidden until reveal).'
@@ -282,6 +315,7 @@ export type GovernanceServiceOptions = {
   controlAdapters?: GovernanceControlAdapters
   isRoomRevealed?: (projectId: string, roomId: string) => boolean
   evaluationCountProvider?: (projectId: string) => number
+  isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   clock?: () => number
 }
 
@@ -290,7 +324,37 @@ export type GovernanceServiceOptions = {
 // ---------------------------------------------------------------------------
 
 export function isSensitiveFieldName(key: string): boolean {
-  return SENSITIVE_FIELD_NAMES.has(key.toLowerCase())
+  const norm = key.toLowerCase().replace(/[^a-z0-9]/g, '')
+  if (!norm) return false
+  if (SENSITIVE_FIELD_NAMES.has(norm)) return true
+  if (
+    norm.endsWith('password') ||
+    norm.endsWith('secret') ||
+    norm.endsWith('apikey') ||
+    norm.endsWith('privatekey') ||
+    norm.endsWith('accesstoken') ||
+    norm.endsWith('refreshtoken') ||
+    norm.endsWith('authtoken') ||
+    norm.endsWith('bearertoken') ||
+    norm.endsWith('viewertoken') ||
+    norm.endsWith('rawprompt') ||
+    norm.endsWith('systemprompt') ||
+    norm.endsWith('privatereasoning') ||
+    norm.endsWith('privatenote') ||
+    norm.endsWith('privatenotes') ||
+    norm.endsWith('notebody') ||
+    norm.endsWith('notecontent') ||
+    norm.endsWith('rawbody') ||
+    norm.endsWith('rawcontent') ||
+    norm.endsWith('rawtext') ||
+    norm.endsWith('finaltext') ||
+    norm.endsWith('rawoutput') ||
+    norm.endsWith('rawinput') ||
+    norm.endsWith('submissioncontent')
+  ) {
+    return true
+  }
+  return false
 }
 
 export function containsSecretPattern(text: string): boolean {
@@ -1011,8 +1075,15 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
     controlAdapters = {},
     isRoomRevealed,
     evaluationCountProvider,
+    isOwnerAuthorizedForProject,
     clock = Date.now,
   } = options
+
+  function assertOwnerAuthorized(ownerId: string, projectId: string): void {
+    if (isOwnerAuthorizedForProject && !isOwnerAuthorizedForProject(ownerId, projectId)) {
+      throw new GovernanceForbiddenError('forbidden')
+    }
+  }
 
   function nowIso(): string {
     return new Date(clock()).toISOString()
@@ -1295,6 +1366,15 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       const createdAt = nowIso()
       const highRisk = HIGH_RISK_CONTROL_KINDS.has(rawReq.kind)
       const eventType = mapControlKindToEventType(rawReq.kind)
+
+      // Validate target grant existence & project ownership BEFORE writing to the ledger
+      // so missing or cross-project grant revocations never emit spurious audit rows.
+      if (rawReq.kind === 'revoke' && rawReq.targetKind === 'grant') {
+        const grant = grantStore.getById(targetId)
+        if (!grant || grant.projectId !== projectId) {
+          throw new GovernanceNotFoundError('Grant not found')
+        }
+      }
 
       // Fail closed: append high-risk audit ledger entry BEFORE running external control adapter.
       const auditEvent = ledgerStore.appendEvent({
@@ -1600,6 +1680,9 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       if (projectIdRaw !== null && existing.projectId !== projectIdRaw) {
         throw new GovernanceNotFoundError('Grant not found')
       }
+      if (actor.actorKind === 'owner') {
+        assertOwnerAuthorized(actor.actorId, existing.projectId)
+      }
 
       const revokedAt = existing.revokedAt ?? nowIso()
       // Fail closed: audit revocation BEFORE marking revoked.
@@ -1660,12 +1743,19 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
       return this.authenticateViewerToken(extracted.token)
     },
 
+    authorizeOwnerProject(ownerId: string, projectId: string): void {
+      assertOwnerAuthorized(ownerId, projectId)
+    },
+
     authorizeGovernanceRead(
       auth: GovernanceAuthContext,
       requestedProjectId: string,
       requiredScope: ViewerGrantScope,
     ): void {
-      if (auth.kind === 'owner') return
+      if (auth.kind === 'owner') {
+        assertOwnerAuthorized(auth.ownerId, requestedProjectId)
+        return
+      }
       // Re-verify live status against the grant store so revocations take immediate effect.
       const live = grantStore.getById(auth.grant.id)
       if (!live || live.status !== 'active' || live.revokedAt !== null) {

@@ -33,6 +33,8 @@ import {
 export type GovernanceRouteContext = {
   service: GovernanceService
   sessionManager: SessionManager
+  /** Optional project authorization check for owner cross-project boundaries. */
+  isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
 }
 
 const MAX_JSON_BODY_BYTES = 256 * 1024
@@ -270,6 +272,20 @@ function requireOwner(auth: GovernanceAuthContext): { ownerId: string; actor: Le
   }
 }
 
+function requireOwnerProjectAccess(
+  ownerId: string,
+  projectId: string,
+  ctx: GovernanceRouteContext,
+): void {
+  if (
+    ctx.isOwnerAuthorizedForProject &&
+    !ctx.isOwnerAuthorizedForProject(ownerId, projectId)
+  ) {
+    throw new GovernanceForbiddenError('forbidden')
+  }
+  ctx.service.authorizeOwnerProject(ownerId, projectId)
+}
+
 function requireProjectId(raw: string | null | undefined): string {
   if (!raw || raw.trim().length === 0) {
     throw new GovernanceRequestError('projectId is required')
@@ -414,11 +430,15 @@ export async function handleGovernanceRequest(
       }
       if (method === 'POST') {
         const auth = resolveAuth(req, ctx)
-        const { actor } = requireOwner(auth)
+        const { ownerId, actor } = requireOwner(auth)
         const body = await readJsonBody(req)
         const rawActor = body.actor as LedgerActor | undefined
+        const projectId = requireProjectId(
+          typeof body.projectId === 'string' ? body.projectId : null,
+        )
+        requireOwnerProjectAccess(ownerId, projectId, ctx)
         const input: LedgerEventAppendInput = {
-          projectId: requireProjectId(typeof body.projectId === 'string' ? body.projectId : null),
+          projectId,
           idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
           timestamp: typeof body.timestamp === 'string' ? body.timestamp : undefined,
           actor:
@@ -475,12 +495,13 @@ export async function handleGovernanceRequest(
         return true
       }
       const auth = resolveAuth(req, ctx)
-      const { actor } = requireOwner(auth)
+      const { ownerId, actor } = requireOwner(auth)
       const eventId = decodePathParam(correctionMatch[1], 'eventId')
       const body = await readJsonBody(req)
       const projectId = requireProjectId(
         typeof body.projectId === 'string' ? body.projectId : searchParams.get('projectId'),
       )
+      requireOwnerProjectAccess(ownerId, projectId, ctx)
       const input: LedgerCorrectionInput = {
         projectId,
         eventId,
@@ -532,10 +553,14 @@ export async function handleGovernanceRequest(
       }
       if (method === 'POST') {
         const auth = resolveAuth(req, ctx)
-        const { actor } = requireOwner(auth)
+        const { ownerId, actor } = requireOwner(auth)
         const body = await readJsonBody(req)
+        const projectId = requireProjectId(
+          typeof body.projectId === 'string' ? body.projectId : null,
+        )
+        requireOwnerProjectAccess(ownerId, projectId, ctx)
         const reqBody: GovernanceControlRequest = {
-          projectId: requireProjectId(typeof body.projectId === 'string' ? body.projectId : null),
+          projectId,
           kind: body.kind as GovernanceControlKind,
           targetKind: body.targetKind as GovernanceControlTargetKind,
           targetId: typeof body.targetId === 'string' ? body.targetId : '',
@@ -591,12 +616,14 @@ export async function handleGovernanceRequest(
       const { ownerId } = requireOwner(auth)
       if (method === 'GET') {
         const projectId = requireProjectId(searchParams.get('projectId'))
+        requireOwnerProjectAccess(ownerId, projectId, ctx)
         sendJson(res, 200, ctx.service.getRetention(projectId))
         return true
       }
       if (method === 'PUT') {
         const body = await readJsonBody(req)
         const projectId = requireProjectId(typeof body.projectId === 'string' ? body.projectId : null)
+        requireOwnerProjectAccess(ownerId, projectId, ctx)
         const retentionDays = body.retentionDays as number
         const result = ctx.service.updateRetention(projectId, retentionDays, ownerId, {
           runSweep: body.runSweep === true,
@@ -613,9 +640,10 @@ export async function handleGovernanceRequest(
     // 8. GET / POST /api/v1/governance/grants
     if (pathname === `${GOVERNANCE_PREFIX}/grants`) {
       const auth = resolveAuth(req, ctx)
-      const { actor } = requireOwner(auth)
+      const { ownerId, actor } = requireOwner(auth)
       if (method === 'GET') {
         const projectId = requireProjectId(searchParams.get('projectId'))
+        requireOwnerProjectAccess(ownerId, projectId, ctx)
         sendJson(res, 200, {
           projectId,
           grants: ctx.service.listGrants(projectId),
@@ -624,8 +652,12 @@ export async function handleGovernanceRequest(
       }
       if (method === 'POST') {
         const body = await readJsonBody(req)
+        const projectId = requireProjectId(
+          typeof body.projectId === 'string' ? body.projectId : null,
+        )
+        requireOwnerProjectAccess(ownerId, projectId, ctx)
         const reqBody: ViewerGrantCreateRequest = {
-          projectId: requireProjectId(typeof body.projectId === 'string' ? body.projectId : null),
+          projectId,
           label: typeof body.label === 'string' ? body.label : '',
           scopes: Array.isArray(body.scopes) ? (body.scopes as ViewerGrantScope[]) : [],
           expiresAt:
@@ -650,13 +682,16 @@ export async function handleGovernanceRequest(
         return true
       }
       const auth = resolveAuth(req, ctx)
-      const { actor } = requireOwner(auth)
+      const { ownerId, actor } = requireOwner(auth)
       const grantId = decodePathParam(revokeMatch[1], 'grantId')
       const body = await readJsonBody(req)
       const projectId =
         typeof body.projectId === 'string'
           ? body.projectId
           : searchParams.get('projectId')
+      if (projectId) {
+        requireOwnerProjectAccess(ownerId, projectId, ctx)
+      }
       const reqBody: ViewerGrantRevokeRequest = {
         reason: typeof body.reason === 'string' ? body.reason : '',
         idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',

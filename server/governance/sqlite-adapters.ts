@@ -203,7 +203,10 @@ function rowToActor(row: LedgerProjectionRow): LedgerActor {
       }
 }
 
-function projectControlRow(row: LedgerProjectionRow): GovernanceControlRecord | null {
+function projectControlRow(
+  row: LedgerProjectionRow,
+  failedKeys?: ReadonlySet<string>,
+): GovernanceControlRecord | null {
   if (!row.payload_json) return null
   let payload: Record<string, unknown>
   try {
@@ -218,8 +221,16 @@ function projectControlRow(row: LedgerProjectionRow): GovernanceControlRecord | 
   const impact = typeof payload.impact === 'string' ? payload.impact : ''
   if (!kind || !targetKind || !targetId) return null
 
-  const defaultStatus: GovernanceControlStatus = kind === 'rollback' ? 'rolled_back' : 'applied'
-  const defaultVerification: GovernanceVerificationStatus = 'verified'
+  const rawIdempotencyKey = row.idempotency_key.startsWith('control:')
+    ? row.idempotency_key.slice('control:'.length)
+    : row.idempotency_key
+  const didFail = failedKeys?.has(`control-fail:${rawIdempotencyKey}`) === true
+  const defaultStatus: GovernanceControlStatus = didFail
+    ? 'denied'
+    : kind === 'rollback'
+      ? 'rolled_back'
+      : 'applied'
+  const defaultVerification: GovernanceVerificationStatus = didFail ? 'unverified' : 'verified'
 
   return {
     id: `ctrl-${row.id}`,
@@ -237,6 +248,19 @@ function projectControlRow(row: LedgerProjectionRow): GovernanceControlRecord | 
     ledgerEventId: row.id,
     createdAt: row.timestamp,
   }
+}
+
+function loadFailedControlKeys(db: DatabaseSync, projectId: string): Set<string> {
+  const rows = db
+    .prepare(
+      `SELECT idempotency_key
+       FROM ledger_events
+       WHERE project_id = ? AND source = 'governance'
+         AND idempotency_key LIKE 'control-fail:%'
+         AND action LIKE 'governance.control.%.failed'`,
+    )
+    .all(projectId) as Array<{ idempotency_key: string }>
+  return new Set(rows.map((r) => r.idempotency_key))
 }
 
 export function createSqliteGovernanceControlStore(db: DatabaseSync): GovernanceControlStore {
@@ -269,10 +293,22 @@ export function createSqliteGovernanceControlStore(db: DatabaseSync): Governance
            LIMIT 1`,
         )
         .get(projectId, ledgerKey) as LedgerProjectionRow | undefined
-      return row ? projectControlRow(row) : null
+      if (!row) return null
+      const failRow = db
+        .prepare(
+          `SELECT idempotency_key
+           FROM ledger_events
+           WHERE project_id = ? AND source = 'governance' AND idempotency_key = ?
+             AND action LIKE 'governance.control.%.failed'
+           LIMIT 1`,
+        )
+        .get(projectId, `control-fail:${idempotencyKey}`) as { idempotency_key: string } | undefined
+      const failedKeys = failRow ? new Set([failRow.idempotency_key]) : undefined
+      return projectControlRow(row, failedKeys)
     },
 
     listByProject(projectId) {
+      const failedKeys = loadFailedControlKeys(db, projectId)
       const rows = db
         .prepare(
           `SELECT id, project_id, idempotency_key, timestamp, actor_id, actor_kind,
@@ -293,7 +329,7 @@ export function createSqliteGovernanceControlStore(db: DatabaseSync): Governance
           results.push({ ...cached, actor: { ...cached.actor } })
           continue
         }
-        const projected = projectControlRow(row)
+        const projected = projectControlRow(row, failedKeys)
         if (projected) results.push(projected)
       }
       for (const [eventId, rec] of overlayByEventId.entries()) {

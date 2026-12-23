@@ -78,6 +78,23 @@ function getSearchParams(req: IncomingMessage): URLSearchParams {
   return new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
 }
 
+function hasQueryCredentials(searchParams: URLSearchParams): boolean {
+  for (const key of searchParams.keys()) {
+    const lower = key.toLowerCase()
+    if (
+      lower === 'token' ||
+      lower === 'secret' ||
+      lower === 'auth' ||
+      lower === 'session' ||
+      lower === 'viewertoken' ||
+      lower === 'viewer_token'
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 function getSingleHeader(req: IncomingMessage, name: string): string | undefined {
   const raw = req.headers[name]
   if (raw === undefined) return undefined
@@ -245,9 +262,14 @@ export async function handleEvaluationsRequest(
       }
     }
 
+    const params = getSearchParams(req)
+    if (hasQueryCredentials(params)) {
+      sendJson(res, 403, { error: 'forbidden' })
+      return true
+    }
+
     const actor = authenticateOwnerOnly(req, ctx)
     const method = (req.method ?? 'GET').toUpperCase()
-    const params = getSearchParams(req)
     const maxBytes = ctx.maxJsonBodyBytes ?? DEFAULT_MAX_JSON_BODY_BYTES
 
     // GET /api/v1/evaluations/rubrics?projectId=...

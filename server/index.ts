@@ -1741,6 +1741,7 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       (await handleGovernanceRequest(req, res, {
         service: options.governanceService,
         sessionManager: options.sessionManager,
+        isOwnerAuthorizedForProject: options.isOwnerAuthorizedForProject,
       }))
     ) {
       return
@@ -2440,6 +2441,7 @@ async function main(): Promise<void> {
     grantStore: viewerGrantStore,
     controlStore: governanceControlStore,
     exportStore: governanceExportStore,
+    isOwnerAuthorizedForProject,
     evaluationCountProvider: (projectId) => evaluationRepository.listEvaluations(projectId).length,
     controlAdapters: {
       freeze: runProjectControlAdapter('freeze'),
