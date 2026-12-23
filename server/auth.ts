@@ -1,8 +1,14 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
+import type { DatabaseSync } from 'node:sqlite'
 
 export const SESSION_COOKIE_NAME = 'watchhouse_session'
 export const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000
+export const REMEMBER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+export const MIN_OWNER_SECRET_LENGTH = 16
+export const MAX_OWNER_SECRET_LENGTH = 256
+const SCRYPT_KEYLEN = 32
+const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1 } as const
 
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost'])
 
@@ -126,22 +132,173 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB)
 }
 
+export type OwnerSecretHashRecord = {
+  salt: string
+  hash: string
+}
+
+export type OwnerSecretStore = {
+  get(): OwnerSecretHashRecord | null
+  setIfUnset(salt: string, hash: string): boolean
+  replace(salt: string, hash: string): void
+}
+
+export type OwnerSessionStore = {
+  get(tokenHash: string): SessionRecord | null
+  set(tokenHash: string, record: SessionRecord, remember: boolean): void
+  delete(tokenHash: string): void
+  clear(): void
+  pruneExpired(nowMs: number): void
+}
+
+export function generateOwnerSecret(): string {
+  return `wh-${randomBytes(16).toString('hex')}`
+}
+
+function hashSessionToken(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('base64url')
+}
+
+export function hashOwnerSecret(secret: string): OwnerSecretHashRecord {
+  const salt = randomBytes(16).toString('base64url')
+  const derived = scryptSync(secret, salt, SCRYPT_KEYLEN, SCRYPT_OPTIONS)
+  return {
+    salt,
+    hash: derived.toString('base64url'),
+  }
+}
+
+export function verifyOwnerSecretHash(
+  secret: string,
+  record: OwnerSecretHashRecord,
+): boolean {
+  try {
+    const expected = Buffer.from(record.hash, 'base64url')
+    if (expected.length === 0) return false
+    const actual = scryptSync(secret, record.salt, expected.length, SCRYPT_OPTIONS)
+    return timingSafeEqual(actual, expected)
+  } catch {
+    return false
+  }
+}
+
+export function createSqliteOwnerSecretStore(
+  db: DatabaseSync,
+  clock: () => number = Date.now,
+): OwnerSecretStore {
+  return {
+    get(): OwnerSecretHashRecord | null {
+      const row = db
+        .prepare('SELECT secret_salt, secret_hash FROM owner_auth_settings WHERE id = 1')
+        .get() as { secret_salt?: string; secret_hash?: string } | undefined
+      if (!row?.secret_salt || !row?.secret_hash) return null
+      return { salt: row.secret_salt, hash: row.secret_hash }
+    },
+    setIfUnset(salt: string, hash: string): boolean {
+      const nowIso = new Date(clock()).toISOString()
+      const result = db
+        .prepare(
+          `INSERT OR IGNORE INTO owner_auth_settings (id, secret_salt, secret_hash, updated_at)
+           VALUES (1, ?, ?, ?)`,
+        )
+        .run(salt, hash, nowIso)
+      return Number(result.changes) === 1
+    },
+    replace(salt: string, hash: string): void {
+      const nowIso = new Date(clock()).toISOString()
+      db.prepare(
+        `INSERT INTO owner_auth_settings (id, secret_salt, secret_hash, updated_at)
+         VALUES (1, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           secret_salt = excluded.secret_salt,
+           secret_hash = excluded.secret_hash,
+           updated_at = excluded.updated_at`,
+      ).run(salt, hash, nowIso)
+    },
+  }
+}
+
+export function createSqliteOwnerSessionStore(
+  db: DatabaseSync,
+  clock: () => number = Date.now,
+): OwnerSessionStore {
+  return {
+    get(tokenHash: string): SessionRecord | null {
+      const row = db
+        .prepare(
+          'SELECT owner_id, expires_at_ms FROM owner_sessions WHERE token_hash = ?',
+        )
+        .get(tokenHash) as { owner_id?: string; expires_at_ms?: number } | undefined
+      if (!row?.owner_id || typeof row.expires_at_ms !== 'number') return null
+      return {
+        ownerId: row.owner_id,
+        expiresAtMs: row.expires_at_ms,
+      }
+    },
+    set(tokenHash: string, record: SessionRecord, remember: boolean): void {
+      const nowIso = new Date(clock()).toISOString()
+      db.prepare(
+        `INSERT INTO owner_sessions (token_hash, owner_id, expires_at_ms, remember, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(token_hash) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           expires_at_ms = excluded.expires_at_ms,
+           remember = excluded.remember`,
+      ).run(tokenHash, record.ownerId, record.expiresAtMs, remember ? 1 : 0, nowIso)
+    },
+    delete(tokenHash: string): void {
+      db.prepare('DELETE FROM owner_sessions WHERE token_hash = ?').run(tokenHash)
+    },
+    clear(): void {
+      db.prepare('DELETE FROM owner_sessions').run()
+    },
+    pruneExpired(nowMs: number): void {
+      db.prepare('DELETE FROM owner_sessions WHERE expires_at_ms <= ?').run(nowMs)
+    },
+  }
+}
+
+export type AuthMode = 'env' | 'local'
+
+export type AuthStatusPayload = {
+  mode: AuthMode
+  setupRequired: boolean
+  authenticated: boolean
+}
+
+export type GenerateSecretResult =
+  | { ok: true; secret: string; replaced: boolean }
+  | { ok: false; status: 409; error: string }
+
 export type SessionRecord = {
   ownerId: string
   expiresAtMs: number
 }
 
+export type IssueSessionOptions = {
+  remember?: boolean
+}
+
 export type SessionManager = {
+  getAuthStatus(req: IncomingMessage): AuthStatusPayload
+  generateAndConfigureSecret(options?: { replace?: boolean }): GenerateSecretResult
   verifyBootstrapBearer(req: IncomingMessage): boolean
-  issueSessionCookie(ownerId?: string): { token: string; cookie: string }
+  issueSessionCookie(
+    ownerId?: string,
+    options?: IssueSessionOptions,
+  ): { token: string; cookie: string }
+  revokeRequestSession(req: IncomingMessage): string
   authenticateRequest(req: IncomingMessage): SessionRecord | null
   revokeAll(): void
 }
 
 export type SessionManagerOptions = {
-  bootstrapSecret: string
+  bootstrapSecret?: string
+  secretStore?: OwnerSecretStore
+  sessionStore?: OwnerSessionStore
   ownerId?: string
   ttlMs?: number
+  rememberTtlMs?: number
   clock?: () => number
 }
 
@@ -150,74 +307,189 @@ export function createSessionManager(
 ): SessionManager {
   const {
     bootstrapSecret,
+    secretStore,
+    sessionStore,
     ownerId = 'local-owner',
     ttlMs = DEFAULT_SESSION_TTL_MS,
+    rememberTtlMs = REMEMBER_SESSION_TTL_MS,
     clock = Date.now,
   } = options
 
-  if (!bootstrapSecret || bootstrapSecret.length < 16) {
-    throw new Error('bootstrapSecret must be at least 16 characters')
+  const mode: AuthMode = bootstrapSecret !== undefined ? 'env' : 'local'
+  if (mode === 'env') {
+    if (!bootstrapSecret || bootstrapSecret.length < MIN_OWNER_SECRET_LENGTH) {
+      throw new Error(
+        `bootstrapSecret must be at least ${MIN_OWNER_SECRET_LENGTH} characters`,
+      )
+    }
+  } else if (!secretStore) {
+    throw new Error('Either bootstrapSecret or secretStore must be provided')
   }
 
   const sessions = new Map<string, SessionRecord>()
-  const ttlSeconds = Math.max(1, Math.floor(ttlMs / 1000))
+  const rememberTtlSeconds = Math.max(1, Math.floor(rememberTtlMs / 1000))
+  const clearCookie = `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`
 
   function pruneExpired(nowMs: number): void {
-    for (const [token, record] of sessions) {
+    for (const [tokenHash, record] of sessions) {
       if (record.expiresAtMs <= nowMs) {
-        sessions.delete(token)
+        sessions.delete(tokenHash)
       }
     }
+    sessionStore?.pruneExpired(nowMs)
+  }
+
+  function hasQueryCredential(url: string): boolean {
+    if (!url.includes('?')) return false
+    const query = url.slice(url.indexOf('?') + 1)
+    return /(^|&)(token|secret|auth|session)=/i.test(query)
+  }
+
+  function getSessionToken(req: IncomingMessage): string | null {
+    const rawCookie = getSingleHeader(req, 'cookie')
+    if (!rawCookie) return null
+    const cookies = parseCookies(rawCookie)
+    return cookies.get(SESSION_COOKIE_NAME) ?? null
+  }
+
+  function authenticateRequest(req: IncomingMessage): SessionRecord | null {
+    const token = getSessionToken(req)
+    if (!token) return null
+    const tokenHash = hashSessionToken(token)
+    const nowMs = clock()
+    let record = sessions.get(tokenHash) ?? null
+    if (!record && sessionStore) {
+      record = sessionStore.get(tokenHash)
+      if (record && record.expiresAtMs > nowMs) {
+        sessions.set(tokenHash, record)
+      }
+    }
+    if (!record) return null
+    if (record.expiresAtMs <= nowMs) {
+      sessions.delete(tokenHash)
+      sessionStore?.delete(tokenHash)
+      return null
+    }
+    return record
+  }
+
+  function revokeAll(): void {
+    sessions.clear()
+    sessionStore?.clear()
   }
 
   return {
+    getAuthStatus(req: IncomingMessage): AuthStatusPayload {
+      const setupRequired = mode === 'local' && secretStore?.get() === null
+      return {
+        mode,
+        setupRequired,
+        authenticated: authenticateRequest(req) !== null,
+      }
+    },
+
+    generateAndConfigureSecret(
+      setupOptions?: { replace?: boolean },
+    ): GenerateSecretResult {
+      if (mode === 'env') {
+        return {
+          ok: false,
+          status: 409,
+          error: 'Owner secret is managed by WATCHHOUSE_OWNER_SECRET.',
+        }
+      }
+      if (!secretStore) {
+        return {
+          ok: false,
+          status: 409,
+          error: 'Owner secret store is unavailable.',
+        }
+      }
+      const hasExisting = secretStore.get() !== null
+      const allowReplace = setupOptions?.replace === true
+      if (hasExisting && !allowReplace) {
+        return {
+          ok: false,
+          status: 409,
+          error: 'Owner secret is already configured.',
+        }
+      }
+      const secret = generateOwnerSecret()
+      const { salt, hash } = hashOwnerSecret(secret)
+      if (hasExisting) {
+        secretStore.replace(salt, hash)
+        revokeAll()
+        return { ok: true, secret, replaced: true }
+      }
+      if (!secretStore.setIfUnset(salt, hash)) {
+        if (!allowReplace) {
+          return {
+            ok: false,
+            status: 409,
+            error: 'Owner secret is already configured.',
+          }
+        }
+        secretStore.replace(salt, hash)
+        revokeAll()
+        return { ok: true, secret, replaced: true }
+      }
+      return { ok: true, secret, replaced: false }
+    },
+
     verifyBootstrapBearer(req: IncomingMessage): boolean {
       // Never accept credentials in URL query strings.
-      const url = req.url ?? ''
-      if (url.includes('?')) {
-        const query = url.slice(url.indexOf('?') + 1)
-        if (/(^|&)(token|secret|auth|session)=/i.test(query)) {
-          return false
-        }
+      if (hasQueryCredential(req.url ?? '')) {
+        return false
       }
       const authHeader = getSingleHeader(req, 'authorization')
       if (!authHeader || !authHeader.startsWith('Bearer ')) {
         return false
       }
       const provided = authHeader.slice('Bearer '.length)
-      if (!provided) return false
-      return constantTimeEquals(provided, bootstrapSecret)
+      if (!provided || provided.length > MAX_OWNER_SECRET_LENGTH) return false
+      if (mode === 'env') {
+        return constantTimeEquals(provided, bootstrapSecret!)
+      }
+      const stored = secretStore?.get() ?? null
+      if (!stored) return false
+      return verifyOwnerSecretHash(provided, stored)
     },
 
-    issueSessionCookie(sessionOwnerId = ownerId) {
+    issueSessionCookie(
+      sessionOwnerId = ownerId,
+      issueOptions?: IssueSessionOptions,
+    ) {
+      const remember = issueOptions?.remember === true
       const nowMs = clock()
       pruneExpired(nowMs)
       const token = randomBytes(32).toString('base64url')
-      sessions.set(token, {
+      const tokenHash = hashSessionToken(token)
+      const record: SessionRecord = {
         ownerId: sessionOwnerId,
-        expiresAtMs: nowMs + ttlMs,
-      })
-      const cookie = `${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ttlSeconds}`
+        expiresAtMs: nowMs + (remember ? rememberTtlMs : ttlMs),
+      }
+      sessions.set(tokenHash, record)
+      if (remember) {
+        sessionStore?.set(tokenHash, record, true)
+      }
+      const cookie = remember
+        ? `${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${rememberTtlSeconds}`
+        : `${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/`
       return { token, cookie }
     },
 
-    authenticateRequest(req: IncomingMessage): SessionRecord | null {
-      const rawCookie = getSingleHeader(req, 'cookie')
-      if (!rawCookie) return null
-      const cookies = parseCookies(rawCookie)
-      const token = cookies.get(SESSION_COOKIE_NAME)
-      if (!token) return null
-      const record = sessions.get(token)
-      if (!record) return null
-      if (record.expiresAtMs <= clock()) {
-        sessions.delete(token)
-        return null
+    revokeRequestSession(req: IncomingMessage): string {
+      const token = getSessionToken(req)
+      if (token) {
+        const tokenHash = hashSessionToken(token)
+        sessions.delete(tokenHash)
+        sessionStore?.delete(tokenHash)
       }
-      return record
+      return clearCookie
     },
 
-    revokeAll(): void {
-      sessions.clear()
-    },
+    authenticateRequest,
+
+    revokeAll,
   }
 }

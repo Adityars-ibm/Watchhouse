@@ -714,6 +714,31 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE mcp_handoffs ADD COLUMN details_json TEXT;
     `,
   },
+  {
+    version: 10,
+    name: '010_owner_auth_settings',
+    sql: `
+      CREATE TABLE IF NOT EXISTS owner_auth_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        secret_salt TEXT NOT NULL,
+        secret_hash TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 11,
+    name: '011_owner_sessions',
+    sql: `
+      CREATE TABLE IF NOT EXISTS owner_sessions (
+        token_hash TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        remember INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync, clock: () => number = Date.now): void {

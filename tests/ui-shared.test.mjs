@@ -17,6 +17,7 @@ import {
   DEV_FIXTURES_STORAGE_KEY,
   fixturesEnabled,
   formatAuthError,
+  formatSetupError,
   formatSignOutNotice,
   notifyAuthStatus,
   subscribeAuthStatus,
@@ -261,6 +262,17 @@ describe('ui/auth plain operator copy & safety invariants', () => {
       assert.ok(msg.length > 0)
       assert.doesNotMatch(msg, /httponly/i)
     }
+    for (const status of [403, 409, 500, null]) {
+      const msg = formatSetupError(status)
+      assert.ok(msg.length > 0)
+      assert.doesNotMatch(msg, /httponly/i)
+    }
+    const ownerAuthSource = readFileSync(
+      new URL('../src/ui/OwnerAuth.tsx', import.meta.url),
+      'utf8',
+    )
+    assert.doesNotMatch(ownerAuthSource, /WATCHHOUSE_OWNER_SECRET/)
+    assert.doesNotMatch(ownerAuthSource, /\.env\b/)
   })
 
   it('contains zero dangerouslySetInnerHTML or HttpOnly jargon in src/ui/', () => {

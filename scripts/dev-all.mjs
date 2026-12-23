@@ -1,5 +1,4 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -104,7 +103,6 @@ export function buildStartupPlan({
   envHints = {},
   platform = process.platform,
   bobDetector = detectBobOnPath,
-  generateSecret = () => `wh-${randomBytes(16).toString('hex')}`,
 } = {}) {
   const readValue = (key) => {
     const fromEnv = env[key]
@@ -170,9 +168,7 @@ export function buildStartupPlan({
     }
     ownerSecretDisplay = '(loaded from .env)'
   } else {
-    const generated = generateSecret()
-    serverEnv.WATCHHOUSE_OWNER_SECRET = generated
-    ownerSecretDisplay = generated
+    ownerSecretDisplay = '(manage in UI — open Watchhouse to create or sign in)'
   }
 
   const uiArgs =

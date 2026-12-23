@@ -3,13 +3,14 @@ import { createManager } from './manager/service.ts'
 import { createOnboarding, projectAccess, type Onboarding } from './onboarding/service.ts'
 import { githubReader, IntakeError } from './onboarding/github.ts'
 import { effectiveBindings } from './onboarding/bindings.ts'
-import { randomBytes } from 'node:crypto'
 import { completeTeamWork } from './onboarding/work.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { pathToFileURL } from 'node:url'
 import {
   buildDefaultAllowedOrigins,
   createSessionManager,
+  createSqliteOwnerSecretStore,
+  createSqliteOwnerSessionStore,
   isLoopbackBindHost,
   validateLoopbackRequest,
   type SessionManager,
@@ -231,8 +232,9 @@ function readJsonBody(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Pro
       totalBytes += chunk.length
       if (totalBytes > maxBytes) {
         done = true
+        chunks.length = 0
+        req.resume()
         reject(new PayloadTooLargeError('Request payload exceeds maximum allowed size'))
-        req.destroy()
         return
       }
       chunks.push(chunk)
@@ -272,8 +274,9 @@ function readOptionalJsonBody(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYT
       totalBytes += chunk.length
       if (totalBytes > maxBytes) {
         done = true
+        chunks.length = 0
+        req.resume()
         reject(new PayloadTooLargeError('Request payload exceeds maximum allowed size'))
-        req.destroy()
         return
       }
       chunks.push(chunk)
@@ -486,7 +489,68 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (pathname === '/api/v1/auth/status') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      sendJson(res, 200, options.sessionManager.getAuthStatus(req))
+      return
+    }
+
+    if (pathname === '/api/v1/auth/setup') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      let replace = false
+      let remember = false
+      try {
+        const body = await readOptionalJsonBody(req, 4096)
+        if (body !== undefined) {
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            sendJson(res, 400, { error: 'Invalid setup request body.' })
+            return
+          }
+          replace = (body as { replace?: unknown }).replace === true
+          remember = (body as { remember?: unknown }).remember === true
+        }
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(
+            res,
+            413,
+            { error: 'Request payload is too large.' },
+            { Connection: 'close' },
+          )
+          return
+        }
+        sendJson(res, 400, { error: 'Invalid setup request body.' })
+        return
+      }
+      const result = options.sessionManager.generateAndConfigureSecret({ replace })
+      if (!result.ok) {
+        sendJson(res, result.status, { error: result.error })
+        return
+      }
+      const { cookie } = options.sessionManager.issueSessionCookie(undefined, {
+        remember,
+      })
+      sendJson(
+        res,
+        200,
+        { ok: true, secret: result.secret, replaced: result.replaced },
+        { 'Set-Cookie': cookie },
+      )
+      return
+    }
+
     if (pathname === '/api/v1/auth/session') {
+      if (method === 'DELETE') {
+        const clearCookie = options.sessionManager.revokeRequestSession(req)
+        sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearCookie })
+        return
+      }
       if (method !== 'POST') {
         sendJson(res, 405, { error: 'method_not_allowed' })
         return
@@ -495,7 +559,32 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         sendJson(res, 401, { error: 'unauthorized' })
         return
       }
-      const { cookie } = options.sessionManager.issueSessionCookie()
+      let remember = false
+      try {
+        const body = await readOptionalJsonBody(req, 4096)
+        if (body !== undefined) {
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            sendJson(res, 400, { error: 'Invalid sign-in request body.' })
+            return
+          }
+          remember = (body as { remember?: unknown }).remember === true
+        }
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(
+            res,
+            413,
+            { error: 'Request payload is too large.' },
+            { Connection: 'close' },
+          )
+          return
+        }
+        sendJson(res, 400, { error: 'Invalid sign-in request body.' })
+        return
+      }
+      const { cookie } = options.sessionManager.issueSessionCookie(undefined, {
+        remember,
+      })
       sendJson(res, 200, { ok: true }, { 'Set-Cookie': cookie })
       return
     }
@@ -1923,7 +2012,6 @@ async function main(): Promise<void> {
     console.error('WATCHHOUSE_OWNER_SECRET must be at least 16 characters.')
     process.exit(1)
   }
-  const bootstrapSecret = envSecret || randomBytes(24).toString('base64url')
 
   const registryStore = openRegistryStore({
     dbPath: process.env.WATCHHOUSE_DB_PATH?.trim() || 'watchhouse.local.sqlite',
@@ -2249,10 +2337,21 @@ async function main(): Promise<void> {
     registryStore,
   })
 
-  const sessionManager = createSessionManager({
-    bootstrapSecret,
-    ownerId,
-  })
+  const ownerSecretStore = envSecret
+    ? undefined
+    : createSqliteOwnerSecretStore(registryStore.db)
+  const ownerSessionStore = createSqliteOwnerSessionStore(registryStore.db)
+  const sessionManager = envSecret
+    ? createSessionManager({
+        bootstrapSecret: envSecret,
+        sessionStore: ownerSessionStore,
+        ownerId,
+      })
+    : createSessionManager({
+        secretStore: ownerSecretStore,
+        sessionStore: ownerSessionStore,
+        ownerId,
+      })
 
   const mcpTokens = parseMcpTokensEnv(process.env.WATCHHOUSE_MCP_TOKENS)
   const mcpHandler =
@@ -2469,6 +2568,11 @@ async function main(): Promise<void> {
     void drainQueue()
   }
 
+  const secretSource = envSecret
+    ? 'env'
+    : ownerSecretStore?.get()
+      ? 'local'
+      : 'setup_required'
   console.log(
     JSON.stringify({
       ts: new Date().toISOString(),
@@ -2477,13 +2581,9 @@ async function main(): Promise<void> {
       origin: `http://${bound.host}:${bound.port}`,
       bindingsCount: bindingsResult.value.bindings.length,
       pollIntervalMs,
-      secretSource: envSecret ? 'env' : 'generated',
+      secretSource,
     }),
   )
-  if (!envSecret) {
-    // Only print ephemeral generated secret once to local terminal stdout; never log in HTTP responses.
-    console.log(`WATCHHOUSE_OWNER_SECRET (ephemeral): ${bootstrapSecret}`)
-  }
 
   const shutdown = async (): Promise<void> => {
     if (drainTimer) clearInterval(drainTimer)

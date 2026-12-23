@@ -454,6 +454,73 @@ header.wh-app-header > nav.wh-app-nav > button.wh-app-tab {
 .wh-auth-form label {
   font-size: 12.5px;
   color: #d6dbe6;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wh-auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid #303645;
+  background: #13161d;
+}
+
+.wh-auth-tab {
+  height: 30px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #a9b2c4;
+  font-size: 12.5px;
+  font-weight: 560;
+}
+
+.wh-auth-tab:hover {
+  color: #eef1f7;
+}
+
+.wh-auth-tab.active {
+  background: #252b38;
+  color: #fff;
+}
+
+.wh-auth-form label.wh-auth-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #c8d0df;
+  cursor: pointer;
+}
+
+.wh-auth-form label.wh-auth-check input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex: none;
+}
+
+.wh-auth-secret-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid #3c4252;
+  background: #11141a;
+}
+
+.wh-auth-secret-box code {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  font-size: 12.5px;
+  color: #96eec5;
+  user-select: all;
 }
 
 .wh-auth-actions {

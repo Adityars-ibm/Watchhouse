@@ -140,6 +140,74 @@ test('live server/index.ts boots cleanly with mock Bob shim and serves health + 
   }
 })
 
+test('live server/index.ts boots in UI setup mode when WATCHHOUSE_OWNER_SECRET is unset', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'watchhouse-live-setup-'))
+  const shim = writeMockBobShim(dir)
+  const dbPath = join(dir, 'watchhouse.sqlite')
+  const port = 19900 + Math.floor(Math.random() * 900)
+  const baseUrl = `http://127.0.0.1:${port}`
+  const env = { ...process.env }
+  delete env.WATCHHOUSE_OWNER_SECRET
+
+  const child = spawn(
+    process.execPath,
+    ['--experimental-strip-types', 'server/index.ts'],
+    {
+      env: {
+        ...env,
+        WATCHHOUSE_API_HOST: '127.0.0.1',
+        WATCHHOUSE_API_PORT: String(port),
+        WATCHHOUSE_DEV_PORT: '5173',
+        WATCHHOUSE_DB_PATH: dbPath,
+        WATCHHOUSE_PROVIDER: 'bob',
+        WATCHHOUSE_BOB_BIN: shim,
+        WATCHHOUSE_MANAGER: '0',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  )
+
+  let stdout = ''
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk.toString('utf8')
+  })
+
+  try {
+    await waitForHealth(baseUrl)
+    const statusRes = await fetch(`${baseUrl}/api/v1/auth/status`)
+    assert.equal(statusRes.status, 200)
+    assert.deepEqual(await statusRes.json(), {
+      mode: 'local',
+      setupRequired: true,
+      authenticated: false,
+    })
+    assert.match(stdout, /"secretSource":"setup_required"/)
+
+    const setupRes = await fetch(`${baseUrl}/api/v1/auth/setup`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ remember: true }),
+    })
+    assert.equal(setupRes.status, 200)
+    const setupJson = await setupRes.json()
+    assert.match(setupJson.secret, /^wh-[0-9a-f]{32}$/)
+    const cookie = setupRes.headers.get('set-cookie')?.split(';')[0]
+    assert.ok(cookie)
+
+    const officeRes = await fetch(`${baseUrl}/api/v1/office`, {
+      headers: { Cookie: cookie },
+    })
+    assert.equal(officeRes.status, 200)
+  } finally {
+    child.kill('SIGTERM')
+    await waitForExit(child)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Bob Shell end-to-end wiring: sign-in -> onboarding -> room -> run dispatch -> completion', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'watchhouse-bob-e2e-'))
   const shim = writeMockBobShim(dir)

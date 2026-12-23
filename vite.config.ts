@@ -7,6 +7,7 @@ const apiOrigin =
   `http://127.0.0.1:${apiPort}`
 
 export default defineConfig({
+  clearScreen: false,
   envDir: false,
   server: {
     proxy: {
