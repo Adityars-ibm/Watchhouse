@@ -3,7 +3,6 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -21,6 +20,10 @@ import {
   type RawDamSession,
   validateAgentId,
 } from '../dam/cli-adapter.ts'
+import {
+  prepareBobWorkspace,
+  type LocalAgentContext,
+} from './bob-workspace.ts'
 import { buildStructuredPrompt } from './dam-run-provider.ts'
 import type {
   ProviderCancelInput,
@@ -642,33 +645,24 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           ? projectWorkspaces['*']
           : undefined)
 
-      let agentWorkspace: string
-      let isEphemeralGoalWorkspace = false
-      if (configuredWorkspace !== undefined) {
-        agentWorkspace = validateConfiguredWorkspace(configuredWorkspace, allowedWorkspaceRoots)
-      } else {
-        const rawDirName = safeAgentId.replace(/[^A-Za-z0-9._-]/g, '_')
-        const safeDirName =
-          !rawDirName || rawDirName === '.' || rawDirName === '..' ? 'agent' : rawDirName
-        const agentRoot = join(workspaceRoot, safeDirName)
-        mkdirSync(agentRoot, { recursive: true, mode: 0o700 })
-        // Avoid reading other goals' files or reusing a previous project's workspace.
-        if (input.planning?.managerId) {
-          agentWorkspace = mkdtempSync(join(agentRoot, 'goal-'))
-          isEphemeralGoalWorkspace = true
-        } else {
-          agentWorkspace = agentRoot
-        }
-      }
-
-      function cleanup() {
-        if (!isEphemeralGoalWorkspace) return
-        try {
-          rmSync(agentWorkspace, { recursive: true, force: true, maxRetries: 3 })
-        } catch {
-          console.warn('Could not remove managed Bob workspace')
-        }
-      }
+      const validatedConfiguredWorkspace =
+        configuredWorkspace !== undefined
+          ? validateConfiguredWorkspace(configuredWorkspace, allowedWorkspaceRoots)
+          : undefined
+      const rawAgentContext = (
+        input as ProviderSubmitInput & { agentContext?: LocalAgentContext }
+      ).agentContext
+      const preparedWorkspace = prepareBobWorkspace({
+        workspaceRoot,
+        configuredWorkspace: validatedConfiguredWorkspace,
+        projectId: input.projectId,
+        bindingId: input.bindingId,
+        pinnedRevision: input.pinnedRevision,
+        agentId: safeAgentId,
+        memoryContext: input.memoryContext,
+        agentContext: rawAgentContext,
+      })
+      const agentWorkspace = preparedWorkspace.workspacePath
       const sessionId = `bob-${input.runId}`
       const nowIso = new Date(clock()).toISOString()
 
@@ -717,7 +711,6 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       try {
         handle = starter(bobBin, args, { cwd: agentWorkspace })
       } catch {
-        cleanup()
         state.state = 'failed'
         state.updatedAt = new Date(clock()).toISOString()
         state.summary = 'Failed to start local Bob Shell process'
@@ -757,7 +750,6 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       })
 
       handle.onExit((exitCode, signal) => {
-        cleanup()
         clearTimers(state)
         state.handle = null
         state.updatedAt = new Date(clock()).toISOString()

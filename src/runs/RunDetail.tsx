@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  Brain,
   Copy,
   X,
   Clock,
@@ -8,11 +9,152 @@ import {
   Database,
 } from 'lucide-react'
 import type { RunDetail, RunDetailHandoff } from '../../contracts/run-control-v2.ts'
+import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { label } from './Controls.tsx'
 import { formatRunDuration, isTerminalRun } from './validation.ts'
+
+export type InjectedSkillRef = {
+  id: string
+  version: string
+  title: string
+}
+
+export type InjectedContext = {
+  profileName: string
+  role: string
+  preset: string
+  personalityVersion: string
+  flavourName: string
+  flavourVersion: string
+  skills: InjectedSkillRef[]
+  projectMemoryCount: number
+  privateNoteCount: number
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null
+}
+
+function nonNegativeInt(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    return null
+  }
+  return value === 0 ? 0 : value
+}
+
+function parseInjectedSkill(value: unknown): InjectedSkillRef | null {
+  if (!isPlainObject(value)) return null
+  const id = nonEmptyString(value.id)
+  const version = nonEmptyString(value.version)
+  const title = nonEmptyString(value.title)
+  if (!id || !version || !title) return null
+  return { id, version, title }
+}
+
+/**
+ * Validate and normalize an optional `injectedContext` payload into a safe shape.
+ * Returns `null` when absent or malformed.
+ */
+export function parseInjectedContext(value: unknown): InjectedContext | null {
+  if (!isPlainObject(value)) return null
+  const profileName = nonEmptyString(value.profileName)
+  const role = nonEmptyString(value.role)
+  const preset = nonEmptyString(value.preset)
+  const personalityVersion = nonEmptyString(value.personalityVersion)
+  const flavourName = nonEmptyString(value.flavourName)
+  const flavourVersion = nonEmptyString(value.flavourVersion)
+  const projectMemoryCount = nonNegativeInt(value.projectMemoryCount)
+  const privateNoteCount = nonNegativeInt(value.privateNoteCount)
+  if (
+    !profileName ||
+    !role ||
+    !preset ||
+    !personalityVersion ||
+    !flavourName ||
+    !flavourVersion ||
+    projectMemoryCount === null ||
+    privateNoteCount === null ||
+    !Array.isArray(value.skills)
+  ) {
+    return null
+  }
+  const skills: InjectedSkillRef[] = []
+  for (const item of value.skills) {
+    const parsed = parseInjectedSkill(item)
+    if (!parsed) return null
+    skills.push(parsed)
+  }
+  return {
+    profileName,
+    role,
+    preset,
+    personalityVersion,
+    flavourName,
+    flavourVersion,
+    skills,
+    projectMemoryCount,
+    privateNoteCount,
+  }
+}
+
+/**
+ * Safely extract the latest valid `injectedContext` from a run's handoff details,
+ * falling back to `inputSummary.injectedContext` when no handoff carries one.
+ * Ordering prefers the newest valid `createdAt` timestamp, breaking ties by later
+ * array position. Malformed or missing entries are ignored cleanly.
+ */
+export function extractInjectedContext(
+  handoffs:
+    | ReadonlyArray<{
+        createdAt?: string
+        details?: Record<string, unknown> | null
+      } | null | undefined>
+    | null
+    | undefined,
+  inputSummary?: Record<string, unknown> | null,
+): InjectedContext | null {
+  let best: InjectedContext | null = null
+  let bestTime = Number.NaN
+
+  if (Array.isArray(handoffs) && handoffs.length > 0) {
+    for (const handoff of handoffs) {
+      if (!handoff || !isPlainObject(handoff.details)) continue
+      const parsed = parseInjectedContext(handoff.details.injectedContext)
+      if (!parsed) continue
+      const candidateTime =
+        typeof handoff.createdAt === 'string' ? Date.parse(handoff.createdAt) : Number.NaN
+      const candidateHasTime = Number.isFinite(candidateTime)
+      const bestHasTime = Number.isFinite(bestTime)
+
+      if (best === null) {
+        best = parsed
+        bestTime = candidateTime
+      } else if (candidateHasTime && !bestHasTime) {
+        best = parsed
+        bestTime = candidateTime
+      } else if (candidateHasTime && bestHasTime) {
+        if (candidateTime >= bestTime) {
+          best = parsed
+          bestTime = candidateTime
+        }
+      } else if (!candidateHasTime && !bestHasTime) {
+        best = parsed
+      }
+    }
+  }
+
+  if (best !== null) return best
+  return isPlainObject(inputSummary)
+    ? parseInjectedContext(inputSummary.injectedContext)
+    : null
+}
 
 const money = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -76,6 +218,146 @@ function HandoffItem({ h }: { h: RunDetailHandoff }) {
   )
 }
 
+function AgentContextSection({
+  context,
+  contextSource,
+  lookupPending,
+}: {
+  context: InjectedContext | null
+  contextSource: 'recorded' | 'registry' | null
+  lookupPending: boolean
+}) {
+  return (
+    <section className="rd-section">
+      <div
+        className="rc-line"
+        style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+      >
+        <h3>
+          <Brain /> Agent context (Persona, Skills &amp; Memory)
+          <HelpTip
+            label="Agent context"
+            content="Watchhouse injects governed persona, pinned skills, and curated memory into every run and syncs them into the agent's persistent .bob/ workspace."
+          />
+        </h3>
+        {context && contextSource && (
+          <span
+            className="rc-badge"
+            style={{
+              color: contextSource === 'recorded' ? '#75e3b0' : '#ffca79',
+              background:
+                contextSource === 'recorded' ? '#57dfa014' : '#ffbf5c15',
+            }}
+          >
+            {contextSource === 'recorded'
+              ? 'Pinned at run start'
+              : 'Current registry profile'}
+          </span>
+        )}
+      </div>
+
+      {context ? (
+        <div
+          style={{
+            background: '#12141a',
+            border: '1px solid #2b2f38',
+            borderRadius: 8,
+            padding: 14,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+          }}
+        >
+          <div className="rd-grid2">
+            <div>
+              <small>Profile</small>
+              <p>{context.profileName}</p>
+            </div>
+            <div>
+              <small>Role</small>
+              <p>{label(context.role)}</p>
+            </div>
+            <div>
+              <small>Preset</small>
+              <p>{label(context.preset)}</p>
+            </div>
+            <div>
+              <small>Personality</small>
+              <p>
+                <code style={{ fontSize: 12, color: '#aec6f0' }}>
+                  {context.personalityVersion}
+                </code>
+              </p>
+            </div>
+            <div>
+              <small>Flavour</small>
+              <p>
+                <code style={{ fontSize: 12, color: '#aec6f0' }}>
+                  {context.flavourName}@{context.flavourVersion}
+                </code>
+              </p>
+            </div>
+            <div>
+              <small>Memory</small>
+              <p style={{ fontSize: 13 }}>
+                {contextSource === 'recorded'
+                  ? `${context.projectMemoryCount} reviewed project, ${context.privateNoteCount} private notes`
+                  : 'Not recorded for this run'}
+              </p>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <small>Pinned skills</small>
+            {context.skills.length === 0 ? (
+              <p style={{ fontSize: 13, color: 'var(--secondary)' }}>
+                No skills pinned
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {context.skills.map((skill) => (
+                  <span
+                    key={`${skill.id}@${skill.version}`}
+                    title={skill.title}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      borderRadius: 6,
+                      padding: '2px 8px',
+                      fontSize: 11,
+                      fontFamily: 'ui-monospace, monospace',
+                      color: '#c8d0e0',
+                      background: '#1c202a',
+                      border: '1px solid #323641',
+                    }}
+                  >
+                    {skill.id}@{skill.version}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <p
+          style={{
+            fontSize: 12.5,
+            color: 'var(--secondary)',
+            background: '#12141a',
+            border: '1px solid #2b2f38',
+            borderRadius: 8,
+            padding: '10px 12px',
+          }}
+        >
+          {lookupPending
+            ? 'Checking current registry profile…'
+            : 'No pinned agent context snapshot recorded for this run (older run or fixture preview).'}
+        </p>
+      )}
+    </section>
+  )
+}
+
 export function RunDetailDrawer({
   detail,
   loading,
@@ -85,6 +367,7 @@ export function RunDetailDrawer({
   onReconcile,
   canCancel,
   canReconcile,
+  source,
 }: {
   detail: RunDetail | null
   loading: boolean
@@ -94,8 +377,14 @@ export function RunDetailDrawer({
   onReconcile?: () => void
   canCancel?: boolean
   canReconcile?: boolean
+  source?: 'fixture' | 'live'
 }) {
   const ref = useRef<HTMLDivElement>(null)
+  const [registryFallback, setRegistryFallback] = useState<{
+    key: string
+    context: InjectedContext | null
+  } | null>(null)
+  const [registryLookupKey, setRegistryLookupKey] = useState<string | null>(null)
 
   // Close on Escape unless a modal <dialog> is open on top
   useEffect(() => {
@@ -119,6 +408,83 @@ export function RunDetailDrawer({
   }, [activeRunId])
 
   const run = detail?.run
+  const recordedContext = detail
+    ? extractInjectedContext(detail.handoffs, detail.inputSummary)
+    : null
+  const fallbackKey =
+    source === 'live' && run && !recordedContext && run.projectId && run.bindingId
+      ? `${run.projectId}:${run.bindingId}`
+      : null
+
+  // Optional non-fatal fallback to current registry profile in live mode when
+  // a run has no recorded `injectedContext` snapshot.
+  useEffect(() => {
+    if (!fallbackKey || !run) return
+    const ac = new AbortController()
+    setRegistryLookupKey(fallbackKey)
+    registryClient(ac.signal)
+      .load()
+      .then((snapshot) => {
+        if (ac.signal.aborted) return
+        const binding = snapshot.bindings.find(
+          (b) => b.bindingId === run.bindingId && b.projectId === run.projectId,
+        )
+        const profile = binding
+          ? snapshot.profiles.find((p) => p.id === binding.profileId)
+          : undefined
+        if (!binding || !profile) {
+          setRegistryFallback({ key: fallbackKey, context: null })
+          return
+        }
+        setRegistryFallback({
+          key: fallbackKey,
+          context: {
+            profileName: profile.name,
+            role: binding.role,
+            preset: profile.preset,
+            personalityVersion: profile.personality.version,
+            flavourName: binding.flavour.label,
+            flavourVersion: binding.flavour.version,
+            skills: profile.skills.map((s) => ({
+              id: s.id,
+              version: s.version,
+              title: s.name,
+            })),
+            projectMemoryCount: 0,
+            privateNoteCount: 0,
+          },
+        })
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) {
+          setRegistryFallback({ key: fallbackKey, context: null })
+        }
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) {
+          setRegistryLookupKey((prev) => (prev === fallbackKey ? null : prev))
+        }
+      })
+    return () => {
+      ac.abort()
+    }
+  }, [fallbackKey, run?.bindingId, run?.projectId])
+
+  const inferredContext =
+    fallbackKey && registryFallback?.key === fallbackKey
+      ? registryFallback.context
+      : null
+  const displayedContext = recordedContext ?? inferredContext
+  const displayedContextSource = recordedContext
+    ? 'recorded'
+    : inferredContext
+      ? 'registry'
+      : null
+  const lookupPending = Boolean(
+    fallbackKey &&
+      registryLookupKey === fallbackKey &&
+      registryFallback?.key !== fallbackKey,
+  )
 
   return (
     <div
@@ -238,6 +604,13 @@ export function RunDetailDrawer({
             {run.blocker && (
               <p className="rc-blocker rd-blocker">{run.blocker}</p>
             )}
+
+            {/* Agent context (Persona, Skills & Memory) */}
+            <AgentContextSection
+              context={displayedContext}
+              contextSource={displayedContextSource}
+              lookupPending={lookupPending}
+            />
 
             {/* Final output */}
             {detail.finalText && (

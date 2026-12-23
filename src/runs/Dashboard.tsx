@@ -37,6 +37,7 @@ import {
   type Submission,
 } from './client.ts'
 import { Controls, label, type BindingOption } from './Controls.tsx'
+import { parseInjectedContext } from './RunDetail.tsx'
 
 type RunStateFilter =
   | 'all'
@@ -321,6 +322,9 @@ function Run({
   onRetry?: (row: SupervisedRunView) => void
 } & Actions) {
   const profile = data.profiles.find((x) => x.profileId === row.profileId)
+  const rowContext = parseInjectedContext(
+    (row as unknown as Record<string, unknown>).injectedContext,
+  )
   const note =
     statusNotes[row.state] ??
     (row.requiresReconciliation ? 'Reconciliation required.' : null)
@@ -354,6 +358,27 @@ function Run({
           <Badge state={row.state} />
           {row.isReviewTask && (
             <span className="rc-badge rc-review-badge">Review</span>
+          )}
+          {rowContext && (
+            <span
+              title={`Agent context: ${rowContext.profileName} (${rowContext.flavourName}@${rowContext.flavourVersion}) · ${rowContext.skills.length} ${rowContext.skills.length === 1 ? 'skill' : 'skills'} · ${rowContext.projectMemoryCount} reviewed project, ${rowContext.privateNoteCount} private notes`}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                borderRadius: 6,
+                padding: '2px 8px',
+                fontWeight: 560,
+                fontSize: 11,
+                lineHeight: 1.5,
+                color: '#aec6f0',
+                background: '#aec6f014',
+                border: '1px solid #aec6f030',
+              }}
+            >
+              {rowContext.skills.length}{' '}
+              {rowContext.skills.length === 1 ? 'skill' : 'skills'} ·{' '}
+              {rowContext.projectMemoryCount + rowContext.privateNoteCount} mem
+            </span>
           )}
           <h3>{row.taskLabel}</h3>
         </div>
