@@ -20,7 +20,14 @@ import { hashRequestPayload } from '../registry/validation.ts'
 import type { MemoryInboxStore } from '../store/memory-inbox-store.ts'
 import type { RunControlStore, RunRecord } from '../store/run-control-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
-import type { PlanningContext, ProviderMemoryContext, RunProviderAdapter } from './provider.ts'
+import type { ProfileConfig, ProjectBindingConfig } from '../../contracts/registry-v1.ts'
+import type {
+  PlanningContext,
+  ProviderAgentContext,
+  ProviderMemoryContext,
+  RunProviderAdapter,
+} from './provider.ts'
+import { resolveSkills } from './skills-catalog.ts'
 import {
   RunControlConflictError,
   RunControlForbiddenError,
@@ -226,6 +233,97 @@ function computeReservedReviewSlots(maxConcurrentRuns: number, reservedReviewPer
   }
   const raw = Math.floor((maxConcurrentRuns * reservedReviewPercent) / 100)
   return Math.min(maxConcurrentRuns - 1, raw)
+}
+
+function buildProviderAgentContext(
+  profile: ProfileConfig | undefined,
+  binding: ProjectBindingConfig | undefined,
+): ProviderAgentContext | undefined {
+  if (!profile || !binding) return undefined
+  try {
+    const personality = profile.personality
+    const flavour = binding.flavour
+    if (!profile.name || !personality || !flavour) return undefined
+
+    const skillRefs = Array.isArray(profile.skills)
+      ? profile.skills
+          .filter(
+            (s) => Boolean(s && typeof s.id === 'string' && typeof s.version === 'string'),
+          )
+          .map((s) => ({ id: s.id, version: s.version }))
+      : []
+
+    return {
+      profileName: sanitizeSummary(profile.name, 80),
+      role: sanitizeSummary(binding.role || profile.defaultRole || 'agent', 64),
+      preset: sanitizeSummary(profile.preset || 'balanced', 64),
+      personality: {
+        version: sanitizeSummary(personality.version || '1.0.0', 64),
+        voice: sanitizeSummary(personality.voice || '', 240),
+        values: (Array.isArray(personality.values) ? personality.values : [])
+          .slice(0, 12)
+          .map((v) => sanitizeSummary(String(v), 120))
+          .filter(Boolean),
+        workingStyle: sanitizeSummary(personality.workingStyle || '', 240),
+        reviewLens: sanitizeSummary(personality.reviewLens || '', 240),
+        escalationCues: (Array.isArray(personality.escalationCues)
+          ? personality.escalationCues
+          : []
+        )
+          .slice(0, 12)
+          .map((c) => sanitizeSummary(String(c), 160))
+          .filter(Boolean),
+      },
+      flavour: {
+        name: sanitizeSummary(flavour.label || flavour.id || 'default', 80),
+        version: sanitizeSummary(flavour.version || '1.0.0', 64),
+        instructionsSummary: sanitizeSummary(flavour.instructionsSummary || '', 320),
+        additionalEvidence: (Array.isArray(flavour.additionalEvidence)
+          ? flavour.additionalEvidence
+          : []
+        )
+          .slice(0, 12)
+          .map((e) => sanitizeSummary(String(e), 160))
+          .filter(Boolean),
+      },
+      skills: resolveSkills(skillRefs),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+export type InjectedContextSummary = {
+  profileName: string
+  role: string
+  preset: string
+  personalityVersion: string
+  flavourName: string
+  flavourVersion: string
+  skills: Array<{ id: string; version: string; title: string }>
+  projectMemoryCount: number
+  privateNoteCount: number
+}
+
+function buildInjectedContextSummary(
+  agentContext: ProviderAgentContext,
+  memoryContext: ProviderMemoryContext | undefined,
+): InjectedContextSummary {
+  return {
+    profileName: sanitizeSummary(agentContext.profileName, 80),
+    role: sanitizeSummary(agentContext.role, 64),
+    preset: sanitizeSummary(agentContext.preset, 64),
+    personalityVersion: sanitizeSummary(agentContext.personality.version, 64),
+    flavourName: sanitizeSummary(agentContext.flavour.name, 80),
+    flavourVersion: sanitizeSummary(agentContext.flavour.version, 64),
+    skills: agentContext.skills.slice(0, 20).map((s) => ({
+      id: sanitizeSummary(s.id, 64),
+      version: sanitizeSummary(s.version, 64),
+      title: sanitizeSummary(s.title, 120),
+    })),
+    projectMemoryCount: memoryContext?.projectMemory.length ?? 0,
+    privateNoteCount: memoryContext?.agentPrivateNotes.length ?? 0,
+  }
 }
 
 export function createRunSupervisor(options: RunSupervisorOptions): RunSupervisor {
@@ -668,6 +766,8 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
         return {
           run: updatedRun,
           damAgentId: binding.damAgentId,
+          profile,
+          binding,
           outboxId: outbox?.outboxId ?? null,
           outboxPayload: outbox?.payload ?? {},
           outboxAttempts: (outbox?.attempts ?? 0) + 1,
@@ -683,6 +783,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
     }
 
     let submitResult: Awaited<ReturnType<RunProviderAdapter['submit']>>
+    let injectedContext: InjectedContextSummary | undefined
     try {
       const rawMemoryContext = options.getMemoryContext?.({
         projectId: claimed.run.projectId,
@@ -694,6 +795,10 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           rawMemoryContext.agentPrivateNotes.length > 0)
           ? rawMemoryContext
           : undefined
+      const agentContext = buildProviderAgentContext(claimed.profile, claimed.binding)
+      if (agentContext) {
+        injectedContext = buildInjectedContextSummary(agentContext, memoryContext)
+      }
       submitResult = await provider.submit({
         ...(typeof claimed.outboxPayload.maxCostUsd === 'number'
           ? { maxCostUsd: claimed.outboxPayload.maxCostUsd }
@@ -702,6 +807,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           ? { planning: claimed.outboxPayload.planning as PlanningContext }
           : {}),
         ...(memoryContext ? { memoryContext } : {}),
+        ...(agentContext ? { agentContext } : {}),
         runId: claimed.run.runId,
         assignmentId: claimed.run.assignmentId,
         projectId: claimed.run.projectId,
@@ -868,6 +974,20 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           : 'Submitted to provider',
         requiresReconciliation: false,
       })
+
+      if (injectedContext) {
+        const existingOutput = runStore.getRunOutput(current.runId)
+        const existingSummary = safeParseJsonObject(existingOutput?.inputSummaryJson) ?? {}
+        runStore.upsertRunOutput({
+          runId: current.runId,
+          finalText: existingOutput?.finalText ?? '',
+          outputTruncated: existingOutput?.outputTruncated ?? false,
+          inputSummaryJson: JSON.stringify({
+            ...existingSummary,
+            injectedContext,
+          }),
+        })
+      }
 
       if (submitResult.usage) {
         runStore.recordUsage({

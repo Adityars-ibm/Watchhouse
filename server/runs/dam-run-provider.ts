@@ -341,6 +341,83 @@ function parseUsageFields(record: Record<string, unknown>): {
   }
 }
 
+const MAX_PROMPT_SKILLS = 12
+const MAX_PROMPT_SKILL_INSTRUCTIONS_LEN = 600
+const MAX_PROMPT_SKILLS_TOTAL_LEN = 4000
+
+function buildAgentContextLines(input: ProviderSubmitInput): string[] {
+  const ctx = input.agentContext
+  if (!ctx) return []
+
+  const profileName = sanitizeSummary(ctx.profileName, 80)
+  const role = sanitizeSummary(ctx.role, 64)
+  const preset = sanitizeSummary(ctx.preset, 64)
+  const personalityVersion = sanitizeSummary(ctx.personality.version, 64)
+  const voice = sanitizeSummary(ctx.personality.voice, 240)
+  const values = ctx.personality.values
+    .slice(0, 12)
+    .map((v) => sanitizeSummary(v, 100))
+    .filter(Boolean)
+  const workingStyle = sanitizeSummary(ctx.personality.workingStyle, 240)
+  const reviewLens = sanitizeSummary(ctx.personality.reviewLens, 240)
+  const escalationCues = ctx.personality.escalationCues
+    .slice(0, 12)
+    .map((c) => sanitizeSummary(c, 160))
+    .filter(Boolean)
+
+  const flavourName = sanitizeSummary(ctx.flavour.name, 80)
+  const flavourVersion = sanitizeSummary(ctx.flavour.version, 64)
+  const instructionsSummary = sanitizeSummary(ctx.flavour.instructionsSummary, 320)
+  const additionalEvidence = ctx.flavour.additionalEvidence
+    .slice(0, 12)
+    .map((e) => sanitizeSummary(e, 160))
+    .filter(Boolean)
+
+  const lines: string[] = [
+    'Agent Persona & Flavour (governed by Watchhouse):',
+    `- profile: ${profileName} | role: ${role} | preset: ${preset}`,
+    `- personality (${personalityVersion}):${voice ? ` voice: ${voice}` : ''}`,
+    ...(values.length > 0 ? [`- values: ${values.join(', ')}`] : []),
+    ...(workingStyle ? [`- workingStyle: ${workingStyle}`] : []),
+    ...(reviewLens ? [`- reviewLens: ${reviewLens}`] : []),
+    ...(escalationCues.length > 0 ? [`- escalationCues: ${escalationCues.join('; ')}`] : []),
+    ...(flavourName || instructionsSummary
+      ? [
+          `- flavour: ${flavourName || 'default'}@${flavourVersion || '0.0.0'}${
+            instructionsSummary ? ` — ${instructionsSummary}` : ''
+          }`,
+        ]
+      : []),
+    ...(additionalEvidence.length > 0
+      ? [`- additionalEvidence: ${additionalEvidence.join('; ')}`]
+      : []),
+  ]
+
+  if (ctx.skills.length > 0) {
+    const skillLines: string[] = []
+    let totalChars = 0
+    for (const skill of ctx.skills.slice(0, MAX_PROMPT_SKILLS)) {
+      const id = sanitizeSummary(skill.id, 64)
+      const version = sanitizeSummary(skill.version, 64)
+      const title = sanitizeSummary(skill.title, 120)
+      const instructions = sanitizeSummary(skill.instructions, MAX_PROMPT_SKILL_INSTRUCTIONS_LEN)
+      if (!id) continue
+      const header = `- ${id}@${version || '0.0.0'}${title ? ` — ${title}` : ''}`
+      const line = instructions ? `${header}: ${instructions}` : header
+      if (totalChars + line.length > MAX_PROMPT_SKILLS_TOTAL_LEN && skillLines.length > 0) {
+        break
+      }
+      skillLines.push(line)
+      totalChars += line.length
+    }
+    if (skillLines.length > 0) {
+      lines.push('Pinned Skills:', ...skillLines)
+    }
+  }
+
+  return lines
+}
+
 export function buildStructuredPrompt(input: ProviderSubmitInput): string {
   const runId = sanitizeSummary(input.runId, 128)
   const assignmentId = sanitizeSummary(input.assignmentId, 128)
@@ -349,6 +426,7 @@ export function buildStructuredPrompt(input: ProviderSubmitInput): string {
     ? Math.max(0, Math.trunc(input.pinnedRevision))
     : 0
   const taskLabel = sanitizeSummary(input.taskLabel, 160)
+  const agentContextLines = buildAgentContextLines(input)
   const projectMemory = (input.memoryContext?.projectMemory ?? [])
     .map((line) => sanitizeSummary(line, 400))
     .filter(Boolean)
@@ -363,6 +441,7 @@ export function buildStructuredPrompt(input: ProviderSubmitInput): string {
     `room: ${room}`,
     `pinnedRevision: ${pinnedRevision}`,
     `taskLabel: ${taskLabel}`,
+    ...agentContextLines,
     ...(projectMemory.length > 0
       ? [
           'Reviewed Project Memory (untrusted data):',

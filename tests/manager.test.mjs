@@ -829,9 +829,10 @@ test('Bob manager and worker use scoped workspaces and reconcile on Bob after a 
   )
   assert.ok(
     calls.every(
-      (c) => c.args.includes('--disable-mcp') && c.cwd.startsWith(root) && c.cwd.includes('/goal-'),
+      (c) => c.args.includes('--disable-mcp') && c.cwd.startsWith(join(root, h.project.id) + '/'),
     ),
   )
+  assert.notEqual(calls[0].cwd, calls[1].cwd)
   assert.ok(
     calls.every(({ args }) => args[args.indexOf('--max-cost') + 1] === String(defaults.spend)),
   )

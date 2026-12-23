@@ -132,7 +132,7 @@ test('BobRunProvider submit and reconcile transition running -> completed with p
     assert.ok(spawnCall.args.includes('--disable-mcp'))
     assert.ok(spawnCall.args.includes('--disable-subagents'))
     assert.equal(spawnCall.args[spawnCall.args.indexOf('--max-turns') + 1], '4')
-    assert.equal(spawnCall.options.cwd, join(workspaceRoot, 'bob-manager'))
+    assert.equal(spawnCall.options.cwd, join(workspaceRoot, 'proj-1', 'bob-manager'))
     assert.equal(provider.hasSession('bob-r-ok'), true)
 
     // Still running before exit
@@ -648,9 +648,10 @@ test('createRuntimeController persists provider in SQLite, routes adapters/runs,
   }
 })
 
-test('managed Bob workspace survives until exit and is cleaned on all terminal paths', async (t) => {
+test('persistent Bob workspace survives across all terminal paths and syncs governed files', async (t) => {
   const workspaceRoot = mkdtempSync(join(tmpdir(), 'bob-goal-test-'))
   t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }))
+  let prevCwd
   for (const mode of ['success', 'failure', 'cancel', 'throw']) {
     const proc = createMockProcess()
     let cwd
@@ -672,8 +673,13 @@ test('managed Bob workspace survives until exit and is cleaned on all terminal p
       assert.ok(existsSync(cwd))
       proc.emitExit(mode === 'success' ? 0 : 1)
     }
-    assert.equal(existsSync(cwd), false)
-    assert.ok(existsSync(join(workspaceRoot, 'bob-manager')))
+    assert.equal(cwd, join(workspaceRoot, 'proj-1', 'bob-manager'))
+    if (prevCwd) assert.equal(cwd, prevCwd)
+    prevCwd = cwd
+    assert.equal(existsSync(cwd), true)
+    assert.equal(existsSync(join(cwd, 'IDENTITY.md')), true)
+    assert.equal(existsSync(join(cwd, 'AGENTS.md')), true)
+    assert.equal(existsSync(join(cwd, '.bob', 'memory', 'watchhouse-recall.md')), true)
   }
 })
 
