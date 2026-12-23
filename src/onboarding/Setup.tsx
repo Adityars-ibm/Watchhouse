@@ -1,4 +1,5 @@
 import { Manager } from './Manager.tsx'
+import { WorkspaceSetupCard } from './WorkspaceSetupCard.tsx'
 import { useEffect, useState } from 'react'
 import {
   ArrowRight,
@@ -255,6 +256,7 @@ export function ProjectHome({
           <ArrowRight />
         </button>
       </div>
+      <WorkspaceSetupCard key={home.id} home={home} />
       <Manager
         key={home.id + ':' + runtime.provider}
         home={home}

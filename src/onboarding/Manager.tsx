@@ -15,7 +15,6 @@ import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
 import { formatUsd } from '../ui/format.ts'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { PipelineFlowchart } from './PipelineFlowchart.tsx'
-import { WorkspaceSetupCard } from './WorkspaceSetupCard.tsx'
 
 const publishGuidance =
   'To enable draft GitHub publication, open Registry → Projects → Edit project and add "publish" to Allowed actions. Also confirm the Manager binding\'s allowed actions do not exclude "publish".'
@@ -773,7 +772,6 @@ export function Manager({
             </div>
           )}
         </fieldset>
-        <WorkspaceSetupCard home={home} />
         <details className="wh-history-details">
           <summary>History ({historyItems.length})</summary>
           {historyItems.map((item, i) => (
