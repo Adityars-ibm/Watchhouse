@@ -9,13 +9,17 @@ import type {
   ReviewVerdict,
 } from '../../contracts/delivery-v1.ts'
 import { hashRequestPayload } from '../registry/validation.ts'
+import { sanitizeSummary } from '../runs/validation.ts'
 import type { DeliveryStore, StoredPullRequest } from '../store/delivery-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
 import {
   createDisposableRepoAdapter,
   type DeliveryRepoAdapter,
+  type FetchCheckStatusResult,
   type PublishCheckInput,
+  type PublishPrCommentInput,
 } from './adapter.ts'
+import { sanitizeBody } from './github-adapter.ts'
 import {
   DeliveryConflictError,
   DeliveryForbiddenError,
@@ -84,6 +88,88 @@ export type RollbackTraceResult = {
   noOp: boolean
 }
 
+export type SyncPrCiResult = {
+  candidate: PullRequestCandidate
+  trace: DeliveryTraceRecord
+  sync: FetchCheckStatusResult
+  changed: boolean
+}
+
+export type PublishRoomCommentInput = {
+  projectId: string
+  workRef: string
+  body: string
+  kind: 'room_reveal' | 'room_decision' | 'demo_feedback'
+  tag?: string
+}
+
+export type PublishRoomCommentResult = {
+  posted: boolean
+  prId: string | null
+  changeId: string | null
+  reason?: string
+}
+
+export type FormatVerdictCommentInput = {
+  verdict: ReviewVerdict
+  candidate: PullRequestCandidate
+  bindingId?: string
+  scenarioResults?: string[]
+  findings?: string[]
+}
+
+export function formatVerdictComment(input: FormatVerdictCommentInput): string {
+  const { verdict, candidate } = input
+  const identity =
+    input.bindingId && input.bindingId !== verdict.reviewerId
+      ? `${verdict.reviewerId} (\`${input.bindingId}\`)`
+      : verdict.reviewerId
+  const verdictLabel = verdict.verdict === 'veto' ? '`veto` (block)' : `\`${verdict.verdict}\``
+  const modeLabel = verdict.isShadow ? 'shadow (non-gating)' : 'active'
+  const eligibilityLabel = verdict.eligible
+    ? 'yes'
+    : `no${verdict.ineligibilityReason ? ` — ${verdict.ineligibilityReason}` : ''}`
+  const omissionsText =
+    verdict.omissions.length > 0
+      ? verdict.omissions.map((item) => `- ${item}`).join('\n')
+      : '- None'
+  const findingsList =
+    input.findings && input.findings.length > 0 ? input.findings : candidate.unresolvedBlockers
+  const findingsText =
+    findingsList.length > 0 ? findingsList.map((item) => `- ${item}`).join('\n') : '- None'
+
+  const lines = [
+    `**[Watchhouse Review · ${identity} (${verdict.role})]**`,
+    '',
+    `- **Verdict:** ${verdictLabel}`,
+    `- **Mode:** ${modeLabel}`,
+    `- **Eligible:** ${eligibilityLabel}`,
+    `- **Peer review check:** \`${candidate.peerReviewCheck}\` (${candidate.eligibleApprovalCount}/${candidate.requiredApprovals} eligible approvals)`,
+    `- **Head SHA:** \`${verdict.headSha}\``,
+    `- **Base SHA:** \`${verdict.baseSha}\``,
+    `- **Spec digest:** \`${verdict.specDigest}\` (policy \`${verdict.policyVersion}\`)`,
+    `- **Verdict ID:** \`${verdict.verdictId}\``,
+    '',
+    '**Scope checked**',
+    verdict.scopeChecked || 'Not specified',
+    '',
+    '**Omissions**',
+    omissionsText,
+  ]
+
+  if (input.scenarioResults && input.scenarioResults.length > 0) {
+    lines.push(
+      '',
+      '**Scenario results**',
+      input.scenarioResults.map((item) => `- ${item}`).join('\n'),
+    )
+  }
+
+  lines.push('', '**Findings / blockers**', findingsText)
+
+  return sanitizeBody(lines.join('\n'))
+}
+
 export type DeliveryService = {
   getSnapshot(params?: { projectId?: string | null; ownerId?: string }): DeliverySnapshot
   createTrace(input: CreateTraceRequest, ownerId?: string): CreateTraceResult
@@ -93,6 +179,8 @@ export type DeliveryService = {
     input: SubmitVerdictRequest,
     ownerId?: string,
   ): Promise<SubmitVerdictResult>
+  publishRoomComment(input: PublishRoomCommentInput): Promise<PublishRoomCommentResult>
+  syncPrCi(prId: string, ownerId?: string): Promise<SyncPrCiResult>
   queueMerge(
     prId: string,
     input: QueueMergeRequest,
@@ -240,6 +328,46 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
     return projectId
   }
 
+  function pickTargetPrForTrace(
+    trace: DeliveryTraceRecord,
+    prs: StoredPullRequest[],
+  ): StoredPullRequest | null {
+    if (prs.length === 0) return null
+    const sorted = [...prs].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    if (!trace.specApproved) {
+      const openSpec = sorted.find((pr) => pr.kind === 'spec' && pr.mergeQueueStatus !== 'merged')
+      if (openSpec) return openSpec
+      const anySpec = sorted.find((pr) => pr.kind === 'spec')
+      if (anySpec) return anySpec
+    }
+    const openImpl = sorted.find(
+      (pr) => pr.kind !== 'spec' && pr.mergeQueueStatus !== 'merged',
+    )
+    if (openImpl) return openImpl
+    const openAny = sorted.find((pr) => pr.mergeQueueStatus !== 'merged')
+    return openAny ?? sorted[0] ?? null
+  }
+
+  function logCommentMirrorWarning(
+    event: string,
+    meta: Record<string, string | null | undefined>,
+    err: unknown,
+  ): void {
+    const message = sanitizeSummary(
+      err instanceof Error ? err.message : String(err ?? 'unknown error'),
+      400,
+    )
+    console.warn(
+      JSON.stringify({
+        ts: new Date(clock()).toISOString(),
+        level: 'warn',
+        event,
+        ...meta,
+        error: message,
+      }),
+    )
+  }
+
   function hydratePr(pr: StoredPullRequest): PullRequestCandidate {
     return {
       ...pr,
@@ -290,7 +418,7 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
       }
       if (v.eligible) {
         latestEligibleByReviewer.set(v.reviewerId, v)
-      } else if (v.verdict === 'approve') {
+      } else if (v.verdict === 'approve' && !v.isShadow) {
         hasIneligibleApproval = true
       }
     }
@@ -732,19 +860,232 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           verdict,
           noOp: false,
         }
-        return { result, projectAdapter, publishCheckInput: recomputed.publishCheckInput }
+        return {
+          result,
+          projectAdapter,
+          publishCheckInput: recomputed.publishCheckInput,
+          publishCommentInput: {
+            prId: pr.prId,
+            changeId: pr.changeId,
+            kind: 'verdict' as const,
+            tag: `verdict:${verdict.verdict}:${verdict.isShadow ? 'shadow' : 'active'}`,
+            body: formatVerdictComment({
+              verdict,
+              candidate: result.candidate,
+            }),
+          } satisfies PublishPrCommentInput,
+        }
       })
 
       if ('early' in prep && prep.early) {
         return prep.early
       }
       await prep.projectAdapter.publishCheck(prep.publishCheckInput)
+      if (typeof prep.projectAdapter.publishPrComment === 'function') {
+        try {
+          await prep.projectAdapter.publishPrComment(prep.publishCommentInput)
+        } catch (err) {
+          logCommentMirrorWarning(
+            'delivery_verdict_comment_mirror_failed',
+            { prId: prep.publishCommentInput.prId, changeId: prep.publishCommentInput.changeId },
+            err,
+          )
+        }
+      }
       if (input.idempotencyKey) {
         store.transaction(() => {
           store.saveIdempotency(input.idempotencyKey!, 'submit_verdict', payloadHash, prep.result)
         })
       }
       return prep.result
+    },
+
+    async publishRoomComment(input) {
+      const workRef = input.workRef.trim()
+      if (!workRef) {
+        return { posted: false, prId: null, changeId: null, reason: 'missing_work_ref' }
+      }
+
+      let targetPr: StoredPullRequest | null = null
+      let targetChangeId: string | null = null
+
+      const trace = store.getTrace(workRef)
+      if (trace && trace.projectId === input.projectId) {
+        targetChangeId = trace.changeId
+        targetPr = pickTargetPrForTrace(
+          trace,
+          store.listPrs({ changeId: trace.changeId, projectId: input.projectId }),
+        )
+      }
+
+      if (!targetPr) {
+        const directPr = store.getPr(workRef)
+        if (directPr && directPr.projectId === input.projectId) {
+          targetPr = directPr
+          targetChangeId = directPr.changeId
+        }
+      }
+
+      if (!targetPr) {
+        const matchingTrace = store
+          .listTraces(input.projectId)
+          .find((t) => t.decisionId === workRef || t.parentIssueId === workRef)
+        if (matchingTrace) {
+          targetChangeId = matchingTrace.changeId
+          targetPr = pickTargetPrForTrace(
+            matchingTrace,
+            store.listPrs({ changeId: matchingTrace.changeId, projectId: input.projectId }),
+          )
+        }
+      }
+
+      if (!targetPr || !targetChangeId) {
+        return { posted: false, prId: null, changeId: targetChangeId, reason: 'no_linked_pr' }
+      }
+
+      let projectAdapter: DeliveryRepoAdapter
+      try {
+        projectAdapter = resolveProjectAdapter(input.projectId)
+      } catch (err) {
+        logCommentMirrorWarning(
+          'delivery_room_comment_adapter_unavailable',
+          { projectId: input.projectId, prId: targetPr.prId, changeId: targetChangeId },
+          err,
+        )
+        return {
+          posted: false,
+          prId: targetPr.prId,
+          changeId: targetChangeId,
+          reason: 'adapter_unavailable',
+        }
+      }
+
+      if (typeof projectAdapter.publishPrComment !== 'function') {
+        return {
+          posted: false,
+          prId: targetPr.prId,
+          changeId: targetChangeId,
+          reason: 'comments_unsupported',
+        }
+      }
+
+      const body = sanitizeBody(input.body)
+      if (!body) {
+        return {
+          posted: false,
+          prId: targetPr.prId,
+          changeId: targetChangeId,
+          reason: 'empty_body',
+        }
+      }
+
+      try {
+        await projectAdapter.publishPrComment({
+          prId: targetPr.prId,
+          changeId: targetChangeId,
+          body,
+          kind: input.kind,
+          tag: input.tag,
+        })
+        return { posted: true, prId: targetPr.prId, changeId: targetChangeId }
+      } catch (err) {
+        logCommentMirrorWarning(
+          'delivery_room_comment_mirror_failed',
+          {
+            projectId: input.projectId,
+            prId: targetPr.prId,
+            changeId: targetChangeId,
+            kind: input.kind,
+          },
+          err,
+        )
+        return {
+          posted: false,
+          prId: targetPr.prId,
+          changeId: targetChangeId,
+          reason: 'publish_failed',
+        }
+      }
+    },
+
+    async syncPrCi(prId, ownerId = 'local-owner') {
+      const prep = store.transaction(() => {
+        const pr = store.getPr(prId)
+        if (!pr) {
+          throw new DeliveryNotFoundError(`PR ${prId} not found`)
+        }
+        ensureProjectAccess(ownerId, pr.projectId)
+        const trace = store.getTrace(pr.changeId)
+        if (!trace) {
+          throw new DeliveryNotFoundError(`Delivery trace ${pr.changeId} not found`)
+        }
+        const projectAdapter = resolveProjectAdapter(pr.projectId)
+        return { pr, trace, projectAdapter }
+      })
+
+      if (typeof prep.projectAdapter.fetchCheckStatus !== 'function') {
+        return {
+          candidate: hydratePr(prep.pr),
+          trace: prep.trace,
+          sync: {
+            headSha: prep.pr.headSha,
+            ciPassed: prep.pr.ciPassed,
+            state: 'unknown',
+            summary: 'Configured adapter does not support live CI status sync.',
+            checkCount: 0,
+            recordedAt: new Date(clock()).toISOString(),
+          },
+          changed: false,
+        }
+      }
+
+      // Perform external GitHub/adapter I/O strictly outside SQLite transactions.
+      const syncResult = await prep.projectAdapter.fetchCheckStatus(prep.pr.headSha)
+
+      return store.transaction(() => {
+        const currentPr = store.getPr(prId)
+        if (!currentPr) {
+          throw new DeliveryNotFoundError(`PR ${prId} not found`)
+        }
+        const currentTrace = store.getTrace(currentPr.changeId)
+        if (!currentTrace) {
+          throw new DeliveryNotFoundError(`Delivery trace ${currentPr.changeId} not found`)
+        }
+        if (currentPr.headSha !== prep.pr.headSha) {
+          return {
+            candidate: hydratePr(currentPr),
+            trace: currentTrace,
+            sync: {
+              ...syncResult,
+              ciPassed: currentPr.ciPassed,
+              state: 'unknown' as const,
+              summary: `PR head SHA changed during CI sync (${prep.pr.headSha} -> ${currentPr.headSha}); retry sync.`,
+            },
+            changed: false,
+          }
+        }
+        const changed = currentPr.ciPassed !== syncResult.ciPassed
+        if (!changed) {
+          return {
+            candidate: hydratePr(currentPr),
+            trace: currentTrace,
+            sync: syncResult,
+            changed: false,
+          }
+        }
+        const nowIso = new Date(clock()).toISOString()
+        const recomputed = recomputePrState(
+          { ...currentPr, ciPassed: syncResult.ciPassed },
+          currentTrace,
+          { nowIso },
+        )
+        return {
+          candidate: { ...recomputed.pr, verdicts: recomputed.verdicts },
+          trace: currentTrace,
+          sync: syncResult,
+          changed: true,
+        }
+      })
     },
 
     async queueMerge(prId, input, ownerId = 'local-owner') {

@@ -96,15 +96,30 @@ test('enforces advisoryOnly === true and autoPromotionAllowed === false on score
   assert.equal(validateResearchSnapshot(badAutoPromo, 'fixture'), false)
 })
 
-test('enforces quiet-source zero-run invariant and reconsideration decision link', () => {
+test('accepts quiet-source feeds with cumulative runsSubmitted, rejects negative/redacted budgets, and enforces reconsideration decision link', () => {
   const quiet = quietSourceFixture()
   assert.equal(validateResearchSnapshot(quiet, 'fixture'), true)
   assert.equal(quiet.feeds[0].quietNoChange, true)
   assert.equal(quiet.feeds[0].runsSubmitted, 0)
 
-  const badQuiet = clone(quiet)
-  badQuiet.feeds[0].runsSubmitted = 1
-  assert.equal(validateResearchSnapshot(badQuiet, 'fixture'), false)
+  // Cumulative runsSubmitted > 0 from prior changed prechecks remains valid when a later precheck is quiet
+  const quietAfterPriorRun = clone(quiet)
+  quietAfterPriorRun.feeds[0].runsSubmitted = 1
+  assert.equal(validateResearchSnapshot(quietAfterPriorRun, 'fixture'), true)
+
+  const negativeRuns = clone(quiet)
+  negativeRuns.feeds[0].runsSubmitted = -1
+  assert.equal(validateResearchSnapshot(negativeRuns, 'fixture'), false)
+
+  // Numeric tokensUsed/tokenCap are required; redacted strings are rejected
+  const liveSnap = { ...clone(researchFixture()), source: 'live' }
+  assert.equal(validateResearchSnapshot(liveSnap, 'live'), true)
+  const redactedTokens = clone(liveSnap)
+  redactedTokens.budgets[0].tokensUsed = '[REDACTED]'
+  assert.equal(validateResearchSnapshot(redactedTokens, 'live'), false)
+  const redactedCap = clone(liveSnap)
+  redactedCap.budgets[0].tokenCap = '[REDACTED]'
+  assert.equal(validateResearchSnapshot(redactedCap, 'live'), false)
 
   const recon = repeatedDiscoveryFixture()
   assert.equal(validateResearchSnapshot(recon, 'fixture'), true)

@@ -26,6 +26,106 @@ import {
   type RevealRoundRequest,
 } from './validation.ts'
 
+export type RoomMirrorEvent =
+  | {
+      type: 'reveal'
+      room: DesignRoomView
+      missingRoles: string[]
+      actorId: string
+    }
+  | {
+      type: 'decision'
+      room: DesignRoomView
+      decision: MeetingDecision
+      actorId: string
+    }
+  | {
+      type: 'demo_feedback'
+      room: DesignRoomView
+      feedback: DemoFeedbackItem
+      actorId: string
+    }
+
+const ROOM_KIND_LABELS: Record<DesignRoomView['kind'], string> = {
+  planning: 'OpenSpec / Planning Room',
+  architecture: 'Architecture Room',
+  demo: 'Demo Room',
+  retrospective: 'Retrospective Room',
+}
+
+export function formatRoomMirrorComment(event: RoomMirrorEvent): string {
+  const roomLabel = ROOM_KIND_LABELS[event.room.kind] ?? `${event.room.kind} Room`
+  if (event.type === 'reveal') {
+    const lines = [
+      `**[${roomLabel} · ${event.actorId}]**`,
+      '',
+      `Round 1 blind positions revealed for **${event.room.title}** (\`${event.room.workRef}\`).`,
+    ]
+    if (event.room.revealedPositions.length > 0) {
+      lines.push('')
+      for (const pos of event.room.revealedPositions) {
+        const challengerTag = pos.isChallenger ? ', challenger' : ''
+        lines.push(
+          `- **${pos.participantId}** (${pos.role}${challengerTag}) — \`${pos.stance}\` [${pos.severity}]: ${pos.summary}`,
+        )
+        if (pos.proposedAction) {
+          lines.push(`  - Proposed action: ${pos.proposedAction}`)
+        }
+      }
+    }
+    if (event.missingRoles.length > 0) {
+      lines.push('', `Missing roles at reveal: ${event.missingRoles.join(', ')}`)
+    }
+    return lines.join('\n')
+  }
+
+  if (event.type === 'decision') {
+    const { decision } = event
+    const lines = [
+      `**[${roomLabel} · ${decision.decidedBy}]**`,
+      '',
+      `Decision recorded for **${event.room.title}** (\`${event.room.workRef}\`).`,
+      `- **Decision ID:** \`${decision.decisionId}\``,
+      `- **Outcome:** \`${decision.outcome}\``,
+      `- **Rationale:** ${decision.rationale}`,
+    ]
+    if (decision.dissent.length > 0) {
+      lines.push(`- **Dissent:** ${decision.dissent.join('; ')}`)
+    }
+    if (decision.revisitTrigger) {
+      lines.push(`- **Revisit trigger:** ${decision.revisitTrigger}`)
+    }
+    if (decision.actionItems.length > 0) {
+      lines.push('', '**Action items**')
+      for (const item of decision.actionItems) {
+        lines.push(`- **${item.owner}:** ${item.summary} (${item.dueCondition})`)
+      }
+    }
+    lines.push('', '_Note: Room decisions do not count as PR approval votes._')
+    return lines.join('\n')
+  }
+
+  const { feedback } = event
+  const lines = [
+    `**[${roomLabel} · ${feedback.authorId}]**`,
+    '',
+    `Demo feedback recorded for **${event.room.title}** (\`${event.room.workRef}\`).`,
+    `- **Author:** ${feedback.authorId} (${feedback.role})`,
+    `- **Kind:** \`${feedback.kind}\``,
+    `- **Summary:** ${feedback.summary}`,
+  ]
+  if (feedback.reopensSpecGate) {
+    lines.push('- **Spec gate:** Scope change reopens the OpenSpec gate and requires re-demo.')
+  }
+  if (feedback.evidence.length > 0) {
+    lines.push('', '**Evidence**')
+    for (const ev of feedback.evidence) {
+      lines.push(ev.uri ? `- [${ev.label}](${ev.uri}) (${ev.kind})` : `- ${ev.label} (${ev.kind})`)
+    }
+  }
+  return lines.join('\n')
+}
+
 export type RoomsServiceOptions = {
   store: RoomsStore
   registryStore?: RegistryStore
@@ -34,6 +134,8 @@ export type RoomsServiceOptions = {
   clock?: () => number
   isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   getProjectName?: (projectId: string) => string | null
+  /** Optional non-fatal callback invoked strictly outside SQLite transactions. */
+  onRoomEvent?: (event: RoomMirrorEvent) => void | Promise<void>
 }
 
 export type CreateRoomResult = {
@@ -117,7 +219,36 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
     clock = Date.now,
     isOwnerAuthorizedForProject = () => true,
     getProjectName,
+    onRoomEvent,
   } = options
+
+  function emitRoomEvent(event: RoomMirrorEvent): void {
+    if (!onRoomEvent) return
+    const warn = (err: unknown) => {
+      const error = sanitizeSummary(
+        err instanceof Error ? err.message : String(err ?? 'unknown error'),
+        400,
+      )
+      console.warn(
+        JSON.stringify({
+          ts: new Date(clock()).toISOString(),
+          level: 'warn',
+          event: 'room_event_mirror_failed',
+          roomId: event.room.id,
+          type: event.type,
+          error,
+        }),
+      )
+    }
+    try {
+      const maybePromise = onRoomEvent(event)
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+        void (maybePromise as Promise<void>).catch(warn)
+      }
+    } catch (err) {
+      warn(err)
+    }
+  }
 
   function ensureProjectAccess(ownerId: string, projectId: string): void {
     if (!isOwnerAuthorizedForProject(ownerId, projectId)) {
@@ -579,7 +710,7 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
       forceAfterDeadline: input.forceAfterDeadline ?? false,
     })
 
-    return store.transaction(() => {
+    const result = store.transaction(() => {
       const room = requireRoom(roomId, ownerId)
 
       if (input.idempotencyKey) {
@@ -644,6 +775,15 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
         noOp: false,
       }
     })
+    if (!result.noOp) {
+      emitRoomEvent({
+        type: 'reveal',
+        room: result.room,
+        missingRoles: result.missingRoles,
+        actorId: ownerId,
+      })
+    }
+    return result
   }
 
   function recordDecision(
@@ -663,7 +803,7 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
       escalateDeadlock: input.escalateDeadlock ?? false,
     })
 
-    return store.transaction(() => {
+    const result = store.transaction(() => {
       const room = requireRoom(roomId, ownerId)
 
       const replay = checkIdempotency<{
@@ -866,6 +1006,15 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
         noOp: false,
       }
     })
+    if (!result.noOp && result.decision) {
+      emitRoomEvent({
+        type: 'decision',
+        room: result.room,
+        decision: result.decision,
+        actorId: result.decision.decidedBy || ownerId,
+      })
+    }
+    return result
   }
 
   function submitDemoFeedback(
@@ -882,7 +1031,7 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
       evidence: input.evidence,
     })
 
-    return store.transaction(() => {
+    const result = store.transaction(() => {
       const room = requireRoom(roomId, ownerId)
       const replay = checkIdempotency<{
         roomId: string
@@ -936,6 +1085,15 @@ export function createRoomsService(options: RoomsServiceOptions): RoomsService {
         noOp: false,
       }
     })
+    if (!result.noOp) {
+      emitRoomEvent({
+        type: 'demo_feedback',
+        room: result.room,
+        feedback: result.feedback,
+        actorId: result.feedback.authorId || ownerId,
+      })
+    }
+    return result
   }
 
   return {

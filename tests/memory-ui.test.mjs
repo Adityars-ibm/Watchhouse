@@ -296,3 +296,20 @@ test('Memory live loads include bindingId only in Project memory mode and create
     { status: 403 },
   )
 })
+
+test('Memory Browser assigns distinct React keys to ReviewHistory and PrivateNoteForm siblings', async () => {
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync(
+    new URL('../src/memory/Memory.tsx', import.meta.url),
+    'utf8',
+  )
+  const reviewKey = source.match(/<ReviewHistory[\s\S]*?key=\{([^}]+)\}/)?.[1]
+  const formKey = source.match(/<PrivateNoteForm[\s\S]*?key=\{([^}]+)\}/)?.[1]
+  assert.ok(reviewKey, 'ReviewHistory should have an explicit key')
+  assert.ok(formKey, 'PrivateNoteForm should have an explicit key')
+  assert.notEqual(
+    reviewKey.trim(),
+    formKey.trim(),
+    'ReviewHistory and PrivateNoteForm siblings must not share the same key',
+  )
+})

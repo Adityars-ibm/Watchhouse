@@ -1,6 +1,6 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Observer, SourceSwitcher, type Mode } from './office/Observer.tsx'
+import { Observer, type Mode } from './office/Observer.tsx'
 import { Registry } from './registry/Registry.tsx'
 import { Runs } from './runs/Runs.tsx'
 import { Memory } from './memory/Memory.tsx'
@@ -8,149 +8,244 @@ import { Inbox } from './inbox/Inbox.tsx'
 import { Rooms } from './rooms/Rooms.tsx'
 import { Delivery } from './delivery/Delivery.tsx'
 import { Research } from './research/Research.tsx'
+import { AppHeader, ShellContext } from './ui/AppHeader.tsx'
+import { type AuthStatus } from './ui/OwnerAuth.tsx'
+import {
+  countPendingInboxRequests,
+  parseNavState,
+  serializeNavSearch,
+  type AppTab,
+} from './ui/navigation.ts'
 import '@fontsource-variable/inter/index.css'
 import './style.css'
 
-type PanelName =
-  | 'registry'
-  | 'runs'
-  | 'memory'
-  | 'inbox'
-  | 'rooms'
-  | 'delivery'
-  | 'research'
-  | null
-
 function App() {
-  const [projectId, setProjectId] = useState('')
+  const initialNav = parseNavState(window.location.search)
+  const [activeTab, setActiveTab] = useState<AppTab>(initialNav.tab)
+  const [projectId, setProjectId] = useState<string>(initialNav.projectId)
   const [roomId, setRoomId] = useState('')
-  const [panel, showPanel] = useState<PanelName>(null)
   const [mode, setMode] = useState<Mode>('live')
-  const sourceInput = useRef<HTMLSelectElement>(null)
-  const previousMode = useRef(mode)
-  useLayoutEffect(() => {
-    if (previousMode.current !== mode) sourceInput.current?.focus()
-    previousMode.current = mode
-  }, [mode])
+  const [sessionEpoch, setSessionEpoch] = useState(0)
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('checking')
+  const [inboxPendingCount, setInboxPendingCount] = useState(0)
 
   const live = mode === 'live'
-  const onLiveChange = (next: boolean) => setMode(next ? 'live' : 'fixture')
-
-  if (panel === 'registry')
-    return (
-      <Registry
-        back={() => showPanel(null)}
-        live={live}
-        onLiveChange={onLiveChange}
-      />
-    )
-  if (panel === 'runs')
-    return (
-      <Runs
-        back={() => showPanel(null)}
-        live={live}
-        onLiveChange={onLiveChange}
-      />
-    )
-  if (panel === 'memory')
-    return (
-      <Memory
-        initialProject={live ? projectId : undefined}
-        back={() => showPanel(null)}
-        live={live}
-        onLiveChange={onLiveChange}
-      />
-    )
-  if (panel === 'inbox')
-    return (
-      <Inbox
-        back={() => showPanel(null)}
-        live={live}
-        onLiveChange={onLiveChange}
-      />
-    )
-  if (panel === 'rooms')
-    return (
-      <Rooms
-        initialRoom={live ? roomId : undefined}
-        back={() => showPanel(null)}
-        live={live}
-        onLiveChange={onLiveChange}
-      />
-    )
-  if (panel === 'delivery')
-    return (
-      <Delivery
-        back={() => showPanel(null)}
-        live={live}
-        onLiveChange={onLiveChange}
-      />
-    )
-  if (panel === 'research')
-    return (
-      <Research
-        openRoom={(id) => {
-          setRoomId(id)
-          showPanel('rooms')
-        }}
-        back={() => showPanel(null)}
-        live={live}
-        onLiveChange={onLiveChange}
-      />
-    )
-
-  const panelEntries = (
-    <div className="panel-entries">
-      <button
-        className="btn registry-entry"
-        onClick={() => showPanel('registry')}
-      >
-        Registry
-      </button>
-      <button className="btn" onClick={() => showPanel('runs')}>
-        Runs
-      </button>
-      <button className="btn" onClick={() => showPanel('memory')}>
-        Memory
-      </button>
-      <button className="btn" onClick={() => showPanel('inbox')}>
-        Needs You
-      </button>
-      <button
-        className="btn"
-        onClick={() => {
-          setRoomId('')
-          showPanel('rooms')
-        }}
-      >
-        Rooms
-      </button>
-      <button className="btn" onClick={() => showPanel('delivery')}>
-        Delivery
-      </button>
-      <button className="btn" onClick={() => showPanel('research')}>
-        Research
-      </button>
-    </div>
+  const onLiveChange = useCallback(
+    (next: boolean) => setMode(next ? 'live' : 'fixture'),
+    [],
   )
 
-  return (
-    <Observer
-      key={mode}
-      project={live ? projectId : undefined}
-      onProject={setProjectId}
-      visit={(panel, id) => {
-        setRoomId(id ?? '')
-        showPanel(panel)
-      }}
-      mode={mode}
-      source={
-        <>
-          <SourceSwitcher inputRef={sourceInput} mode={mode} change={setMode} />
-          {panelEntries}
-        </>
+  const syncUrl = useCallback(
+    (nextTab: AppTab, nextProjectId: string, replace = false) => {
+      const nextSearch = serializeNavSearch(
+        { tab: nextTab, projectId: nextProjectId },
+        window.location.search,
+      )
+      if (nextSearch === window.location.search) return
+      const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash}`
+      if (replace) {
+        window.history.replaceState(null, '', nextUrl)
+      } else {
+        window.history.pushState(null, '', nextUrl)
       }
-    />
+    },
+    [],
+  )
+
+  useEffect(() => {
+    const handlePopState = () => {
+      const next = parseNavState(window.location.search)
+      setActiveTab(next.tab)
+      setProjectId(next.projectId)
+    }
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [])
+
+  useEffect(() => {
+    if (!live || authStatus !== 'signed_in') {
+      setInboxPendingCount(0)
+      return
+    }
+    const controller = new AbortController()
+    fetch('/api/v1/inbox', {
+      signal: controller.signal,
+      cache: 'no-store',
+    })
+      .then(async (res) => {
+        if (controller.signal.aborted) return
+        if (res.status === 401 || res.status === 403) {
+          setInboxPendingCount(0)
+          setAuthStatus('signed_out')
+          return
+        }
+        if (!res.ok) return
+        const payload: unknown = await res.json().catch(() => null)
+        if (controller.signal.aborted || !payload || typeof payload !== 'object')
+          return
+        const requests = (payload as { requests?: { status: string }[] }).requests
+        setInboxPendingCount(countPendingInboxRequests(requests))
+      })
+      .catch(() => {
+        // Non-fatal badge fetch.
+      })
+    return () => controller.abort()
+  }, [live, authStatus, sessionEpoch, activeTab])
+
+  const selectTab = useCallback(
+    (nextTab: AppTab) => {
+      if (nextTab === 'rooms') setRoomId('')
+      setActiveTab(nextTab)
+      syncUrl(nextTab, projectId)
+    },
+    [projectId, syncUrl],
+  )
+
+  const handleProjectChange = useCallback(
+    (nextProjectId: string) => {
+      setProjectId(nextProjectId)
+      syncUrl(activeTab, nextProjectId)
+    },
+    [activeTab, syncUrl],
+  )
+
+  const goOffice = useCallback(() => {
+    selectTab('office')
+  }, [selectTab])
+
+  const handleSignedIn = useCallback(() => {
+    setAuthStatus('signed_in')
+    setSessionEpoch((n) => n + 1)
+  }, [])
+
+  const handleSignedOut = useCallback(() => {
+    setAuthStatus('signed_out')
+    setInboxPendingCount(0)
+    setSessionEpoch((n) => n + 1)
+  }, [])
+
+  const handleAuthStatusChange = useCallback((next: AuthStatus) => {
+    setAuthStatus(next)
+  }, [])
+
+  let view
+  switch (activeTab) {
+    case 'registry':
+      view = (
+        <Registry
+          key={`registry-${sessionEpoch}`}
+          back={goOffice}
+          live={live}
+          onLiveChange={onLiveChange}
+        />
+      )
+      break
+    case 'runs':
+      view = (
+        <Runs
+          key={`runs-${sessionEpoch}`}
+          back={goOffice}
+          live={live}
+          onLiveChange={onLiveChange}
+        />
+      )
+      break
+    case 'memory':
+      view = (
+        <Memory
+          key={`memory-${projectId}-${sessionEpoch}`}
+          initialProject={live ? projectId : undefined}
+          back={goOffice}
+          live={live}
+          onLiveChange={onLiveChange}
+        />
+      )
+      break
+    case 'inbox':
+      view = (
+        <Inbox
+          key={`inbox-${sessionEpoch}`}
+          back={goOffice}
+          live={live}
+          onLiveChange={onLiveChange}
+        />
+      )
+      break
+    case 'rooms':
+      view = (
+        <Rooms
+          key={`rooms-${roomId}-${sessionEpoch}`}
+          initialRoom={live ? roomId : undefined}
+          back={goOffice}
+          live={live}
+          onLiveChange={onLiveChange}
+        />
+      )
+      break
+    case 'delivery':
+      view = (
+        <Delivery
+          key={`delivery-${sessionEpoch}`}
+          back={goOffice}
+          live={live}
+          onLiveChange={onLiveChange}
+        />
+      )
+      break
+    case 'research':
+      view = (
+        <Research
+          key={`research-${sessionEpoch}`}
+          openRoom={(id) => {
+            setRoomId(id)
+            setActiveTab('rooms')
+            syncUrl('rooms', projectId)
+          }}
+          back={goOffice}
+          live={live}
+          onLiveChange={onLiveChange}
+        />
+      )
+      break
+    case 'office':
+    default:
+      view = (
+        <Observer
+          key={`${mode}-${sessionEpoch}`}
+          project={live ? projectId : undefined}
+          onProject={handleProjectChange}
+          visit={(panel, id) => {
+            setRoomId(id ?? '')
+            setActiveTab(panel)
+            syncUrl(panel, projectId)
+          }}
+          mode={mode}
+          source={null}
+        />
+      )
+      break
+  }
+
+  return (
+    <ShellContext.Provider value={true}>
+      <AppHeader
+        activeTab={activeTab}
+        onSelectTab={selectTab}
+        projectId={projectId}
+        onProjectChange={handleProjectChange}
+        live={live}
+        onLiveChange={onLiveChange}
+        inboxPendingCount={live ? inboxPendingCount : 0}
+        authStatus={authStatus}
+        sessionEpoch={sessionEpoch}
+        onAuthStatusChange={handleAuthStatusChange}
+        onSignedIn={handleSignedIn}
+        onSignedOut={handleSignedOut}
+      />
+      <div className="wh-shell" data-wh-shell="true">
+        {view}
+      </div>
+    </ShellContext.Provider>
   )
 }
 

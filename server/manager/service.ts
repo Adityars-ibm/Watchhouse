@@ -4,6 +4,7 @@ import {
   permission,
   actions,
   type Goal,
+  type GoalLinks,
   type Policy,
   type Step,
   type ManagerView,
@@ -21,6 +22,7 @@ import type { PlanningContext } from '../runs/provider.ts'
 import type { githubWorkspace } from './github.ts'
 import type { DeliveryStore } from '../store/delivery-store.ts'
 import { demoState, version, verified, recordHumanMerge } from './delivery.ts'
+import { validateGitHubRepo } from '../delivery/github-adapter.ts'
 
 import type { OwnerInboxService } from '../inbox/service.ts'
 type Options = {
@@ -54,6 +56,13 @@ function terminal(g?: Goal) {
 }
 function hash(data: unknown) {
   return createHash('sha256').update(JSON.stringify(data)).digest('hex')
+}
+function parseRefNumber(ref: string | undefined): number | undefined {
+  if (!ref) return undefined
+  const match = /^(?:#|pr-)?(\d+)$/i.exec(ref.trim())
+  if (!match) return undefined
+  const num = Number(match[1])
+  return Number.isSafeInteger(num) && num >= 1 ? num : undefined
 }
 export function createManager(o: Options) {
   const { store, registry, planning, memory, delivery, research, ownerId, clock = Date.now } = o
@@ -366,9 +375,14 @@ export function createManager(o: Options) {
           g.steps.push(...plan.steps)
           g.rationale = plan.rationale
           t.output = plan.rationale
-        } catch {
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : ''
+          const safe = detail ? sanitizeSummary(detail, 240) : ''
           g.status = 'paused'
-          g.reason = 'Invalid manager plan. Review the team and goal.'
+          g.reason =
+            safe && !safe.includes('[redacted]')
+              ? 'Invalid manager plan: ' + safe
+              : 'Invalid manager plan. Review the team and goal.'
           return
         }
       } else t.output = output
@@ -558,6 +572,7 @@ export function createManager(o: Options) {
             level: project.autonomyLevel,
             limits: project.limits,
           }),
+          'Rules: Never assign a review step to the binding that authors spec or implement (if only one independent reviewer exists in the team, include one review step using that independent reviewer). Keep each instruction, check, and rationale concise (under 1000 characters).',
         )
       else
         evidence.push(
@@ -777,6 +792,55 @@ export function createManager(o: Options) {
       updatedAt: new Date(clock()).toISOString(),
     })
   }
+  function goalLinks(c: Context, g: Goal): GoalLinks | undefined {
+    let repo: string | undefined
+    if (c.intake.review_json) {
+      try {
+        const parsed = JSON.parse(String(c.intake.review_json)) as {
+          report?: { repository?: { name?: string } }
+        }
+        const name = parsed?.report?.repository?.name?.trim()
+        if (name) {
+          repo = validateGitHubRepo(name)
+        }
+      } catch {
+        // Ignore malformed or unsafe review_json metadata.
+      }
+    }
+    const changeId = 'goal-' + g.id
+    const snapshot = delivery?.getSnapshot?.({ projectId: c.id })
+    const trace = snapshot?.traces.find((t) => t.changeId === changeId)
+    const issueNumber = parseRefNumber(trace?.parentIssueId)
+    const scoped =
+      snapshot?.candidates.filter(
+        (p) => p.changeId === changeId && p.policyVersion === version(g),
+      ) ?? []
+    const candidates =
+      scoped.length > 0
+        ? scoped
+        : (snapshot?.candidates.filter((p) => p.changeId === changeId) ?? [])
+    const pickLatest = (kind: 'spec' | 'implementation') =>
+      candidates
+        .filter((p) => p.kind === kind)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+    const specPrNumber = parseRefNumber(pickLatest('spec')?.prId)
+    const implPrNumber = parseRefNumber(pickLatest('implementation')?.prId)
+    const links: GoalLinks = {}
+    if (repo) links.repo = repo
+    if (issueNumber !== undefined) {
+      links.issueNumber = issueNumber
+      if (repo) links.issueUrl = `https://github.com/${repo}/issues/${issueNumber}`
+    }
+    if (specPrNumber !== undefined) {
+      links.specPrNumber = specPrNumber
+      if (repo) links.specPrUrl = `https://github.com/${repo}/pull/${specPrNumber}`
+    }
+    if (implPrNumber !== undefined) {
+      links.implPrNumber = implPrNumber
+      if (repo) links.implPrUrl = `https://github.com/${repo}/pull/${implPrNumber}`
+    }
+    return Object.keys(links).length > 0 ? links : undefined
+  }
   function command(owner: string, input: Request): ManagerView {
     check(
       owner === ownerId && input && typeof input.projectId === 'string',
@@ -889,6 +953,7 @@ export function createManager(o: Options) {
                 g.pending = undefined
                 g.request = undefined
                 g.status = 'active'
+                g.reason = 'Retrying ' + t.id
               } else if (action === 'pause') g.status = 'paused'
               else if (action === 'resume') {
                 check(
@@ -918,6 +983,8 @@ export function createManager(o: Options) {
         }
       }
       const binding = c.team.find((b) => b.bindingId === input.binding)
+      const links = s.goal ? goalLinks(c, s.goal) : undefined
+      const goalView = s.goal ? (links ? { ...s.goal, links } : s.goal) : undefined
       return {
         provider: runtime(),
         scheduleProvider: s.scheduleProvider,
@@ -925,7 +992,7 @@ export function createManager(o: Options) {
         revision: s.revision,
         registry: c.reg.revision,
         policy,
-        goal: s.goal,
+        goal: goalView,
         amendmentRequested:
           !!s.goal?.room && !terminal(s.goal) && demos(id, s.goal).pending.length > 0,
         events: s.events,
@@ -1188,7 +1255,7 @@ export function createManager(o: Options) {
           specDigest: digest,
           policyVersion: version(g),
           ciPassed: false,
-          ownerDecisionSatisfied: false,
+          ownerDecisionSatisfied: room.decision.outcome === 'accept',
           idempotencyKey: change + '-' + stage + (g.amendment ? '-r' + g.amendment.revision : ''),
         })
       }

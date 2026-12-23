@@ -20,12 +20,14 @@ import type {
 } from '../../contracts/onboarding-v1.ts'
 import { Dialog, Pixel } from '../office/presentation.tsx'
 import { onboardingClient, SetupError } from './client.ts'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { TechDetails } from '../ui/MarkdownBlock.tsx'
 import { Findings } from './Report.tsx'
 import { Team } from './Team.tsx'
 import './setup.css'
 
 export type Entry = 'choose' | 'idea' | 'github' | 'team' | 'meeting'
-export type Destination = 'memory' | 'registry' | 'rooms'
+export type Destination = 'memory' | 'registry' | 'rooms' | 'inbox'
 const levels = ['Observe', 'Suggest', 'Develop', 'Deliver', 'Operate']
 export function Choices({
   open,
@@ -107,12 +109,12 @@ export function RuntimePicker({
           <Server />
           <b>DAM Server (Remote)</b>
           <span>
-            Connect to a deployed DAM server (DAM_SERVER) to observe and run
-            isolated remote agents.
+            Connect to a deployed remote DAM server to observe and run isolated
+            agents.
           </span>
           {!runtime.damConfigured && (
             <small className="intake-runtime-note">
-              DAM_SERVER not configured
+              Remote DAM server not configured
             </small>
           )}
         </button>
@@ -165,30 +167,37 @@ export function ProjectHome({
     <section className="intake intake-home">
       <div>
         <div className="intake-kicker">
-          {levels[home.level]} · Project brief
+          {levels[home.level]} (L{home.level}) · Project brief
+          <HelpTip
+            label="Autonomy levels"
+            content="L0 Observe (read-only) · L1 Suggest (plans on demand) · L2 Develop (changes for human merge) · L3 Deliver (approved low-risk changes) · L4 Operate (scheduled workflows)."
+          />
         </div>
         <h2>{home.name}</h2>
         <p>{home.goal || 'Set a goal before your first meeting.'}</p>
-        {home.review && (
-          <p>
-            {home.review.report.repository.name} ·{' '}
-            {
-              home.review.decisions.filter(
-                (d) =>
-                  d.status === 'open' &&
-                  home.review?.report.findings.some(
-                    (f) => f.id === d.id && f.category === 'Assumption',
-                  ),
-              ).length
-            }{' '}
-            open questions
-          </p>
-        )}
+        {home.review && (() => {
+          const openQuestions = home.review.decisions.filter(
+            (d) =>
+              d.status === 'open' &&
+              home.review?.report.findings.some(
+                (f) => f.id === d.id && f.category === 'Assumption',
+              ),
+          ).length
+          return (
+            <p>
+              {home.review.report.repository.name} · {openQuestions}{' '}
+              {openQuestions === 1 ? 'open question' : 'open questions'}
+            </p>
+          )
+        })()}
         {runtime.provider === 'bob' ? (
           <p>Runtime: Bob Shell (Local)</p>
         ) : (
           !observing && (
-            <p>DAM is disconnected. Configure DAM_SERVER to discover agents.</p>
+            <p>
+              Remote DAM server is disconnected. Configure it on the host to
+              discover agents, or switch to Bob Shell (Local).
+            </p>
           )
         )}
         <RuntimePicker
@@ -226,7 +235,12 @@ export function ProjectHome({
           <ArrowRight />
         </button>
       </div>
-      <Manager key={home.id + ':' + runtime.provider} home={home} room={(id) => visit('rooms', id)} />
+      <Manager
+        key={home.id + ':' + runtime.provider}
+        home={home}
+        room={(id) => visit('rooms', id)}
+        inbox={() => visit('inbox')}
+      />
     </section>
   )
 }
@@ -451,10 +465,17 @@ export function Setup({
                   <>
                     <h3>Connect GitHub on the server</h3>
                     <p>
-                      Set WATCHHOUSE_IMPORT_REPOS and WATCHHOUSE_IMPORT_TOKEN
-                      for read-only access, then restart the API. Keep
-                      credentials out of project descriptions.
+                      Read-only GitHub repository import is not configured on
+                      this server yet. Keep credentials out of project
+                      descriptions.
                     </p>
+                    <TechDetails label="Server configuration">
+                      <p>
+                        Set <code>WATCHHOUSE_IMPORT_REPOS</code> and{' '}
+                        <code>WATCHHOUSE_IMPORT_TOKEN</code> on the API server
+                        for read-only access, then restart the API.
+                      </p>
+                    </TechDetails>
                     {!home && (
                       <button
                         type="button"
@@ -581,8 +602,20 @@ export function Setup({
                     </>
                   ) : (
                     <p>
-                      {home.meeting.spend ? '$'+home.meeting.spend+' reserved' : 'No spend cap'} · {home.meeting.tokens ? home.meeting.tokens+' tokens reserved' : 'no token cap'} per participant. Starting
-                      queues two agent runs for a blind first round.
+                      {home.meeting.spend
+                        ? '$' + home.meeting.spend + ' reserved'
+                        : 'No spend cap'}{' '}
+                      ·{' '}
+                      {home.meeting.tokens
+                        ? home.meeting.tokens.toLocaleString('en-US') +
+                          ' tokens reserved'
+                        : 'No token cap'}{' '}
+                      per participant. Starting queues two agent runs for a
+                      blind first round.{' '}
+                      <HelpTip
+                        label="Per-run reservations"
+                        content="Each participant reserves up to this amount from the project budget while running. Leaving a cap at 0 means no cap is enforced for that limit."
+                      />
                     </p>
                   )}
                 </>

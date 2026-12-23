@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { Dialog } from '../office/presentation.tsx'
+import { HelpTip } from '../ui/HelpTip.tsx'
 import type {
   RunControlSnapshot,
   ControlRoomId,
@@ -134,7 +135,13 @@ export function Controls({
           {data.source === 'live' ? 'Live control' : 'Fixture preview only'}
         </p>
       </div>
-      <p className={danger ? 'notice' : ''}>{explanations[command]}</p>
+      <p className={danger ? 'notice' : ''}>
+        {explanations[command]}{' '}
+        <HelpTip
+          label="Reconcile vs Cancel vs Freeze"
+          content="Reconcile checks an unconfirmed run without re-submitting it. Cancel requests stopping a single run (requires confirmation and reason). Freeze halts dispatches and writes across the whole project (requires confirmation and reason)."
+        />
+      </p>
       <form className="stack" onSubmit={submit}>
         {intent.kind === 'dispatch' ? (
           <>

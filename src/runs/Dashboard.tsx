@@ -8,6 +8,9 @@ import {
   TriangleAlert,
 } from 'lucide-react'
 import { Pixel } from '../office/presentation.tsx'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
 import type {
   BudgetUsage,
   ProjectControlStatus,
@@ -33,59 +36,75 @@ const money = new Intl.NumberFormat('en-US', {
 })
 const tokens = new Intl.NumberFormat('en-US')
 
-function humanTime(iso: string): string {
-  return iso.slice(11, 19) + ' UTC'
-}
-
-function humanDate(iso: string): string {
-  try {
-    return new Date(iso).toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    })
-  } catch {
-    return iso.slice(0, 16).replace('T', ' ')
-  }
-}
-
 function Meter({
   name,
   used,
   cap,
   format,
+  unreported = false,
+  secondary,
 }: {
   name: string
   used: number
   cap: number
   format: Intl.NumberFormat
+  unreported?: boolean
+  secondary?: string
 }) {
   const unlimited = cap <= 0
-  const ratio = unlimited ? 0 : Math.min(1, used / cap)
+  const ratio = unreported || unlimited ? 0 : Math.min(1, used / cap)
   return (
-    <div className={'rc-meter' + (!unlimited && ratio >= 1 ? ' limit' : '')}>
+    <div className={'rc-meter' + (!unreported && !unlimited && ratio >= 1 ? ' limit' : '')}>
       <div>
         <span>{name}</span>
-        <b>
-          {format.format(used)}{' '}
-          <span>/ {unlimited ? 'No cap' : format.format(cap)}</span>
-        </b>
+        {unreported ? (
+          <b>
+            <span>Not reported by runtime</span>
+          </b>
+        ) : (
+          <b>
+            {format.format(used)}{' '}
+            <span>/ {unlimited ? 'No cap' : format.format(cap)}</span>
+          </b>
+        )}
       </div>
       <progress
         aria-label={name}
         aria-valuetext={
-          unlimited
-            ? format.format(used) + ' (no cap)'
-            : format.format(used) + ' of ' + format.format(cap)
+          unreported
+            ? 'Not reported by runtime'
+            : unlimited
+              ? format.format(used) + ' (no cap)'
+              : format.format(used) + ' of ' + format.format(cap)
         }
         value={ratio}
         max={1}
       />
+      {secondary && <small className="rc-zero">{secondary}</small>}
     </div>
   )
 }
-function Budget({ usage }: { usage: BudgetUsage }) {
+function Budget({
+  usage,
+  projectSpendCapUsd,
+  showHelp = false,
+}: {
+  usage: BudgetUsage
+  projectSpendCapUsd?: number
+  showHelp?: boolean
+}) {
+  const tokensNotReported = usage.tokensUsed === 0 && usage.spendUsd > 0
+  const showProjectShare =
+    projectSpendCapUsd !== undefined &&
+    projectSpendCapUsd > 0 &&
+    usage.spendUsd > 0 &&
+    projectSpendCapUsd !== usage.spendCapUsd
+  const projectSharePct = showProjectShare
+    ? Math.min(100, (usage.spendUsd / projectSpendCapUsd) * 100)
+    : 0
+  const spendSecondary = showProjectShare
+    ? `${projectSharePct < 0.1 ? '<0.1' : projectSharePct.toFixed(1)}% of ${money.format(projectSpendCapUsd)} project cap`
+    : undefined
   return (
     <div className="rc-budget">
       <Meter
@@ -93,13 +112,24 @@ function Budget({ usage }: { usage: BudgetUsage }) {
         used={usage.spendUsd}
         cap={usage.spendCapUsd}
         format={money}
+        secondary={spendSecondary}
       />
       <Meter
         name="Tokens"
         used={usage.tokensUsed}
         cap={usage.tokenCap}
         format={tokens}
+        unreported={tokensNotReported}
       />
+      {showHelp && (
+        <small className="rc-zero">
+          0 = no cap{' '}
+          <HelpTip
+            label="Budget bars"
+            content="Project bars scale against project caps. Per-run spend bars scale against the run's own reservation/cap, with share of project cap shown below when applicable. When spend is non-zero and tokens are 0, token usage is marked Not reported by runtime."
+          />
+        </small>
+      )}
       {usage.zeroCostModel && usage.tokenCap > 0 && (
         <small className="rc-zero">Zero-cost model · token cap enforced</small>
       )}
@@ -133,14 +163,22 @@ const projectCommands: ProjectControlCommand[] = [
   'freeze',
   'unfreeze',
 ]
-function Project({ data, open, p }: { p: ProjectControlStatus } & Actions) {
+function Project({
+  data,
+  open,
+  p,
+  highlighted = false,
+}: { p: ProjectControlStatus; highlighted?: boolean } & Actions) {
   const { projectId, dispatchState } = p
   const caps = data.capabilities
   const commands = projectCommands.filter((cmd) =>
     canProjectControl(p, caps, cmd),
   )
   return (
-    <article className="rc-panel rc-project">
+    <article
+      className="rc-panel rc-project"
+      style={highlighted ? { borderColor: 'var(--gold)' } : undefined}
+    >
       <div className="rc-line">
         <h3>{p.projectName}</h3>
         <Badge state={dispatchState} />
@@ -159,7 +197,7 @@ function Project({ data, open, p }: { p: ProjectControlStatus } & Actions) {
           <b>{p.reconcilingCount}</b> reconciling
         </span>
       </div>
-      <Budget usage={p.budget} />
+      <Budget usage={p.budget} showHelp />
       {dispatchState === 'paused' && (
         <p>Dispatch paused. Active runs continue.</p>
       )}
@@ -189,6 +227,10 @@ function Project({ data, open, p }: { p: ProjectControlStatus } & Actions) {
               {label(command)}
             </button>
           ))}
+          <HelpTip
+            label="Freeze vs Cancel vs Reconcile"
+            content="Pause stops new dispatches while active runs continue. Freeze stops dispatches and writes across the project (requires confirmation). Cancel stops one run. Reconcile checks an unconfirmed run without re-submitting it."
+          />
         </div>
       )}
     </article>
@@ -254,10 +296,13 @@ function Run({
           {row.room ? label(row.room) : 'Unlocated'}
         </p>
         <small>
-          Pinned r{row.pinnedRevision} · Fence {row.leaseFencingToken ?? '—'} ·{' '}
-          {row.runId}
-          {dur && ` · ${dur}`}
-          {row.startedAt && ` · Started ${humanDate(row.startedAt)}`}
+          {dur ? `${dur}` : 'Duration pending'}
+          {row.startedAt && (
+            <>
+              {' · Started '}
+              <Timestamp value={row.startedAt} />
+            </>
+          )}
         </small>
         {note && !row.blocker && <p className="rc-note">{note}</p>}
         {row.blocker && <p className="rc-blocker">{row.blocker}</p>}
@@ -267,25 +312,49 @@ function Run({
         <p>
           <span>Handoff</span> {row.handoffSummary ?? 'None reported'}
         </p>
-        <details onClick={(e) => e.stopPropagation()}>
-          <summary>Assignment details</summary>
-          <small>Binding · {row.bindingId}</small>
-          <small>Assignment · {row.assignmentId}</small>
-          <small>Lease expires · {row.leaseExpiresAt ?? 'Unavailable'}</small>
-          <small>Updated · {row.updatedAt}</small>
-          {row.cancelRequestedAt && (
-            <small>Cancel requested · {row.cancelRequestedAt}</small>
-          )}
-          {row.terminalConfirmedAt && (
-            <small>Terminal confirmation · {row.terminalConfirmedAt}</small>
-          )}
-        </details>
+        <div onClick={(e) => e.stopPropagation()}>
+          <TechDetails label="Technical details">
+            <small>
+              Pinned r{row.pinnedRevision} · Fence {row.leaseFencingToken ?? '—'}{' '}
+              <HelpTip
+                label="Fencing tokens"
+                content="A monotonically increasing lease number assigned to each run attempt so stale or superseded workers cannot overwrite newer state."
+              />
+            </small>
+            <small>Run · {row.runId}</small>
+            <small>Binding · {row.bindingId}</small>
+            <small>Assignment · {row.assignmentId}</small>
+            {row.damSessionId && <small>Session · {row.damSessionId}</small>}
+            <small>
+              Lease expires ·{' '}
+              {row.leaseExpiresAt ? (
+                <Timestamp value={row.leaseExpiresAt} />
+              ) : (
+                'Unavailable'
+              )}
+            </small>
+            <small>
+              Updated · <Timestamp value={row.updatedAt} />
+            </small>
+            {row.cancelRequestedAt && (
+              <small>
+                Cancel requested · <Timestamp value={row.cancelRequestedAt} />
+              </small>
+            )}
+            {row.terminalConfirmedAt && (
+              <small>
+                Terminal confirmation ·{' '}
+                <Timestamp value={row.terminalConfirmedAt} />
+              </small>
+            )}
+          </TechDetails>
+        </div>
       </div>
       <div
         className="rc-run-side"
         onClick={(e) => e.stopPropagation()}
       >
-        <Budget usage={row.usage} />
+        <Budget usage={row.usage} projectSpendCapUsd={p.budget.spendCapUsd} />
         {(['cancel', 'reconcile'] as const)
           .filter((cmd) => canRunControl(p, data.capabilities, row, cmd))
           .map((command) => (
@@ -372,9 +441,7 @@ function Feed({ data }: { data: RunControlSnapshot }) {
               <b>
                 {project?.projectName} #{e.sequence}
               </b>
-              <time title={e.timestamp} dateTime={e.timestamp}>
-                {humanTime(e.timestamp)}
-              </time>
+              <Timestamp value={e.timestamp} />
             </div>
             <small>
               {label(e.actor)} · {label(e.kind)}
@@ -408,6 +475,7 @@ export function Dashboard({
   send,
   busy,
   bindingOptions = [],
+  activeProjectId = '',
   onOpenRunDetail,
   onOpenControl,
 }: {
@@ -415,6 +483,7 @@ export function Dashboard({
   send: (req: Submission) => boolean
   busy: boolean
   bindingOptions?: BindingOption[]
+  activeProjectId?: string
   onOpenRunDetail: (runId: string) => void
   onOpenControl?: (intent: Intent) => void
 }) {
@@ -440,7 +509,11 @@ export function Dashboard({
           </h2>
           <div className="rc-projects">
             {data.projects.map((p) => (
-              <Project key={p.projectId} {...{ p, data, open }} />
+              <Project
+                key={p.projectId}
+                {...{ p, data, open }}
+                highlighted={Boolean(activeProjectId && p.projectId === activeProjectId)}
+              />
             ))}
             {!data.projects.length && <p>No visible projects.</p>}
           </div>

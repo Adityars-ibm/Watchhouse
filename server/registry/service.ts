@@ -569,11 +569,27 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
     const nowIso = new Date(clock()).toISOString()
     const currentBindings = new Map(current.bindings.map((b) => [b.bindingId, b]))
     const itemByBindingId = new Map<string, PlanDiffItem>()
+    const changedProjectIds = new Set<string>()
+    const changedProfileIds = new Set<string>()
     for (const item of diff.items) {
       if (item.kind === 'binding') {
         itemByBindingId.set(item.id, item)
       }
+      if (item.classification === 'unchanged') continue
+      if (
+        item.classification === 'missing_access' &&
+        item.kind === 'project' &&
+        stableStringify(item.before) === stableStringify(item.after)
+      ) {
+        continue
+      }
+      if (item.kind === 'project') changedProjectIds.add(item.id)
+      if (item.kind === 'profile') changedProfileIds.add(item.id)
     }
+
+    const nextProjects = request.projects.map((project) =>
+      changedProjectIds.has(project.id) ? { ...project, revision: newRevision } : project,
+    )
 
     const retiredBindingIds: string[] = []
     const nextBindings: ProjectBindingConfig[] = []
@@ -603,13 +619,17 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
         diffItem?.classification === 'create' ||
         diffItem?.classification === 'update' ||
         diffItem?.classification === 'missing_access'
+      const upstreamChanged =
+        changedProjectIds.has(binding.projectId) || changedProfileIds.has(binding.profileId)
 
       nextBindings.push({
         ...binding,
-        // Keep unchanged active bindings pinned at their prior revision.
-        pinnedRevision: isCreatedOrUpdated
-          ? newRevision
-          : (before?.pinnedRevision ?? binding.pinnedRevision),
+        // Keep unchanged active bindings pinned at their prior revision;
+        // advance pins when the binding or its project/profile changed.
+        pinnedRevision:
+          isCreatedOrUpdated || upstreamChanged
+            ? newRevision
+            : (before?.pinnedRevision ?? binding.pinnedRevision),
         retiredAt: null,
         retirementReason: null,
       })
@@ -642,7 +662,7 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
 
     store.applyRevisionState({
       newRevision,
-      projects: request.projects,
+      projects: nextProjects,
       profiles: request.profiles,
       skills: collectSkills(current.skills, request.profiles),
       bindings: nextBindings,

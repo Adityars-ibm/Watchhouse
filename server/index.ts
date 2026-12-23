@@ -60,6 +60,7 @@ import {
   MemoryNotFoundError,
   MemoryPolicyError,
   MemoryRequestError,
+  validateCreateDriftConflictRequest,
   validateCreateHandoffRequest,
   validateCreatePrivateNoteRequest,
   validatePromoteMemoryRequest,
@@ -88,10 +89,16 @@ import {
   validateIngestSignalRequest,
   validatePrecheckFeedRequest,
   validatePromotePitchRequest,
+  validateRegisterFeedRequest,
   validateSendToPlanningRequest,
   validateUpdateBudgetCapsRequest,
 } from './research/validation.ts'
-import { createRoomsService, type RoomsService } from './rooms/service.ts'
+import {
+  createRoomsService,
+  formatRoomMirrorComment,
+  type RoomMirrorEvent,
+  type RoomsService,
+} from './rooms/service.ts'
 import {
   RoomsConflictError,
   RoomsForbiddenError,
@@ -187,6 +194,7 @@ const RUN_DETAIL_RE = /^\/api\/v1\/runs\/([^/]+)$/
 const RUN_CMD_RE = /^\/api\/v1\/runs\/([^/]+)\/command$/
 const MCP_BINDING_HANDOFF_RE = /^\/api\/v1\/mcp\/bindings\/([^/]+)\/handoff$/
 const MEMORY_PROMOTE_RE = /^\/api\/v1\/memory\/([^/]+)\/promote$/
+const MEMORY_DRIFT_CONFLICT_RESOLVE_RE = /^\/api\/v1\/memory\/drift-conflicts\/([^/]+)\/resolve$/
 const INBOX_REPLY_RE = /^\/api\/v1\/inbox\/([^/]+)\/reply$/
 const INBOX_VERIFY_RE = /^\/api\/v1\/inbox\/([^/]+)\/verify$/
 const ROOMS_POSITIONS_RE = /^\/api\/v1\/rooms\/([^/]+)\/positions$/
@@ -195,6 +203,7 @@ const ROOMS_DECISION_RE = /^\/api\/v1\/rooms\/([^/]+)\/decision$/
 const ROOMS_DEMO_FEEDBACK_RE = /^\/api\/v1\/rooms\/([^/]+)\/demo-feedback$/
 const DELIVERY_PR_VERDICTS_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/verdicts$/
 const DELIVERY_PR_QUEUE_MERGE_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/queue-merge$/
+const DELIVERY_PR_SYNC_CI_RE = /^\/api\/v1\/delivery\/prs\/([^/]+)\/sync-ci$/
 const DELIVERY_TRACE_ARCHIVE_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/archive$/
 const DELIVERY_TRACE_ROLLBACK_RE = /^\/api\/v1\/delivery\/traces\/([^/]+)\/rollback$/
 const RESEARCH_FEED_PRECHECK_RE = /^\/api\/v1\/research\/feeds\/([^/]+)\/precheck$/
@@ -362,6 +371,11 @@ function sendRunControlError(res: ServerResponse, err: unknown): void {
   sendJson(res, 503, { error: 'unavailable' })
 }
 
+function formatDomainErrorBody(code: string, err: Error): { error: string; message?: string } {
+  const message = sanitizeSummary(err.message ?? '', 240)
+  return message ? { error: code, message } : { error: code }
+}
+
 function sendDomainError(res: ServerResponse, err: unknown): void {
   if (err instanceof PayloadTooLargeError) {
     sendJson(res, 413, { error: 'payload_too_large' })
@@ -376,7 +390,7 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
     err instanceof RegistryRequestError ||
     err instanceof RunControlRequestError
   ) {
-    sendJson(res, 400, { error: 'invalid_request' })
+    sendJson(res, 400, formatDomainErrorBody('invalid_request', err))
     return
   }
   if (
@@ -396,7 +410,7 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
     err instanceof DeliveryNotFoundError ||
     err instanceof ResearchNotFoundError
   ) {
-    sendJson(res, 404, { error: 'not_found' })
+    sendJson(res, 404, formatDomainErrorBody('not_found', err))
     return
   }
   if (
@@ -406,7 +420,7 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
     err instanceof DeliveryConflictError ||
     err instanceof ResearchConflictError
   ) {
-    sendJson(res, 409, { error: 'conflict' })
+    sendJson(res, 409, formatDomainErrorBody('conflict', err))
     return
   }
   if (
@@ -416,7 +430,7 @@ function sendDomainError(res: ServerResponse, err: unknown): void {
     err instanceof DeliveryPolicyError ||
     err instanceof ResearchPolicyError
   ) {
-    sendJson(res, 422, { error: 'policy_violation' })
+    sendJson(res, 422, formatDomainErrorBody('policy_violation', err))
     return
   }
   sendJson(res, 503, { error: 'unavailable' })
@@ -1044,6 +1058,65 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (pathname === '/api/v1/memory/drift-conflicts') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.memoryService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateCreateDriftConflictRequest(body)
+        sendJson(
+          res,
+          200,
+          options.memoryService.recordDriftConflict({
+            ...parsed,
+            ownerId: session.ownerId,
+          }),
+        )
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    const memoryDriftResolveMatch = MEMORY_DRIFT_CONFLICT_RESOLVE_RE.exec(pathname)
+    if (memoryDriftResolveMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.memoryService) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const conflictId = decodePathParam(memoryDriftResolveMatch[1], 'conflictId')
+        sendJson(
+          res,
+          200,
+          options.memoryService.resolveDriftConflict(conflictId, session.ownerId),
+        )
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
     if (pathname === '/api/v1/inbox') {
       if (method !== 'GET') {
         sendJson(res, 405, { error: 'method_not_allowed' })
@@ -1366,6 +1439,30 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    const deliverySyncCiMatch = DELIVERY_PR_SYNC_CI_RE.exec(pathname)
+    if (deliverySyncCiMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.delivery) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const prId = decodePathParam(deliverySyncCiMatch[1], 'prId')
+        sendJson(res, 200, await options.delivery.syncPrCi(prId, session.ownerId))
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
     const deliveryQueueMergeMatch = DELIVERY_PR_QUEUE_MERGE_RE.exec(pathname)
     if (deliveryQueueMergeMatch) {
       if (method !== 'POST') {
@@ -1468,6 +1565,30 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
             ownerId: session.ownerId,
           }),
         )
+      } catch (err) {
+        sendDomainError(res, err)
+      }
+      return
+    }
+
+    if (pathname === '/api/v1/research/feeds') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' })
+        return
+      }
+      const session = options.sessionManager.authenticateRequest(req)
+      if (!session) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      if (!options.research) {
+        sendJson(res, 503, { error: 'unavailable' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const parsed = validateRegisterFeedRequest(body)
+        sendJson(res, 200, options.research.registerFeed(parsed, session.ownerId))
       } catch (err) {
         sendDomainError(res, err)
       }
@@ -1711,6 +1832,28 @@ export function createRunMemoryHooks(
   }
 }
 
+export function createRoomDeliveryMirrorHook(
+  getDelivery: () => Pick<DeliveryService, 'publishRoomComment'> | undefined,
+): (event: RoomMirrorEvent) => Promise<void> {
+  return async (event) => {
+    const delivery = getDelivery()
+    if (!delivery) return
+    const kind =
+      event.type === 'reveal'
+        ? 'room_reveal'
+        : event.type === 'decision'
+          ? 'room_decision'
+          : 'demo_feedback'
+    await delivery.publishRoomComment({
+      projectId: event.room.projectId,
+      workRef: event.room.workRef,
+      body: formatRoomMirrorComment(event),
+      kind,
+      tag: `room:${event.room.kind}:${event.type}`,
+    })
+  }
+}
+
 function logRedacted(entry: DamAdapterLogEvent | PollerLogEvent): void {
   const line = JSON.stringify({
     ts: new Date().toISOString(),
@@ -1721,6 +1864,14 @@ function logRedacted(entry: DamAdapterLogEvent | PollerLogEvent): void {
   } else {
     console.log(line)
   }
+}
+
+export function parseBobTimeoutMs(raw: string | undefined, fallback = 180_000): number {
+  const trimmed = raw?.trim()
+  if (!trimmed) return fallback
+  const n = Number(trimmed)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) return fallback
+  return n
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -1812,10 +1963,12 @@ async function main(): Promise<void> {
   }
   let onBobSessionExit: ((runId: string) => void) | undefined
 
+  const bobTimeoutMs = parseBobTimeoutMs(process.env.WATCHHOUSE_BOB_TIMEOUT_MS, 180_000)
+
   const bobRunProvider = createBobRunProvider({
     allowedAgentIds: bobAgents,
     bindingToAgentId,
-    defaultTimeoutMs: 180_000,
+    defaultTimeoutMs: bobTimeoutMs,
     ...(bobWorkspaceRoot ? { workspaceRoot: bobWorkspaceRoot } : {}),
     ...(bobProjectWorkspaces ? { projectWorkspaces: bobProjectWorkspaces } : {}),
     ...(bobAllowedRoots.length > 0 ? { allowedWorkspaceRoots: bobAllowedRoots } : {}),
@@ -2032,12 +2185,14 @@ async function main(): Promise<void> {
     store: memoryInboxStore,
     ...inboxCallbacks,
   })
+  let deliveryRef: DeliveryService | undefined
   const rooms = createRoomsService({
     isOwnerAuthorizedForProject,
     store: roomsStore,
     registryStore,
     inboxStore: memoryInboxStore,
     memoryStore: memoryInboxStore,
+    onRoomEvent: createRoomDeliveryMirrorHook(() => deliveryRef),
   })
   const deliveryStore = createDeliveryStore({
     db: registryStore.db,
@@ -2083,6 +2238,7 @@ async function main(): Promise<void> {
       return cached
     },
   })
+  deliveryRef = delivery
   const researchStore = createResearchStore({
     db: registryStore.db,
     transaction: registryStore.transaction,

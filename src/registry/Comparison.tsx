@@ -7,13 +7,48 @@ import type {
 } from '../../contracts/registry-v1.ts'
 import { applyEnabled } from './validation.ts'
 import { title } from './Editors.tsx'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { TechDetails } from '../ui/MarkdownBlock.tsx'
 
-function display(value: unknown): string {
+function summarizeValue(value: unknown): string {
   if (value == null) return '—'
-  if (Array.isArray(value)) return value.map(display).join(', ') || 'None'
-  return typeof value === 'object'
-    ? JSON.stringify(value, null, 2)
-    : String(value)
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No'
+  if (typeof value === 'number') return value.toLocaleString('en-US')
+  if (Array.isArray(value)) {
+    if (value.length === 0) return 'None'
+    if (value.every((v) => typeof v !== 'object' || v === null)) {
+      return value.map(summarizeValue).join(', ')
+    }
+    return `${value.length} item${value.length === 1 ? '' : 's'}`
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+    if (entries.length === 0) return 'None'
+    return entries
+      .map(([k, v]) => {
+        const label = k.replace(/[A-Z]/g, (c) => ' ' + c.toLowerCase())
+        if (v && typeof v === 'object') {
+          return `${label}: ${Array.isArray(v) ? v.length + ' items' : 'updated'}`
+        }
+        return `${label}: ${summarizeValue(v)}`
+      })
+      .join(' · ')
+  }
+  return String(value)
+}
+
+function CellValue({ value }: { value: unknown }) {
+  if (value !== null && typeof value === 'object') {
+    return (
+      <>
+        <span>{summarizeValue(value)}</span>
+        <TechDetails label="Raw JSON diff">
+          <pre>{JSON.stringify(value, null, 2)}</pre>
+        </TechDetails>
+      </>
+    )
+  }
+  return <>{summarizeValue(value)}</>
 }
 export function Comparison({
   plan,
@@ -32,7 +67,11 @@ export function Comparison({
       <div className="rg-heading">
         <h2>
           <GitCompareArrows />
-          Dry run
+          Dry run{' '}
+          <HelpTip
+            label="Registry dry run"
+            content="Run plan validates isolation, grants, and limits and shows a field-level diff without modifying live state. Apply commits a new Registry revision; active runs keep their pinned revision."
+          />
         </h2>
         <div className="row">
           <button disabled={busy} onClick={dryRun} className="btn">
@@ -107,8 +146,8 @@ export function Comparison({
                           <th scope="row">
                             {k.replace(/[A-Z]/g, (c) => ' ' + c.toLowerCase())}
                           </th>
-                          <td>{display(row.before?.[k])}</td>
-                          <td>{display(row.after?.[k])}</td>
+                          <td><CellValue value={row.before?.[k]} /></td>
+                          <td><CellValue value={row.after?.[k]} /></td>
                         </tr>
                       ))}
                     </tbody>
@@ -140,7 +179,11 @@ export function Policies({
       <div className="rg-heading">
         <h2>
           <Layers3 />
-          Effective policy preview
+          Effective policy preview{' '}
+          <HelpTip
+            label="Effective policy preview"
+            content="Shows the combined limits, allowed actions, and required evidence for each binding after merging project grants with binding restrictions."
+          />
         </h2>
         {!!id && (
           <select

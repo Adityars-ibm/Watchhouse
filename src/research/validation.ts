@@ -181,11 +181,6 @@ export function validateResearchSnapshot(
     return false
   }
 
-  for (const feed of value.feeds) {
-    // Quiet source precheck must submit zero model runs.
-    if (feed.quietNoChange && feed.runsSubmitted !== 0) return false
-  }
-
   for (const pitch of value.pitches) {
     if (!(pitch.effort > 0)) return false
     if (pitch.untrustedExternal !== true) return false

@@ -1,5 +1,25 @@
-import type { DeliverySnapshot } from '../../contracts/delivery-v1.ts'
+import type {
+  DeliverySnapshot,
+  DeliveryTraceRecord,
+  PullRequestCandidate,
+} from '../../contracts/delivery-v1.ts'
 import { validateDeliverySnapshot } from './validation.ts'
+
+export type SyncPrCiState = 'passed' | 'failed' | 'pending' | 'unknown'
+
+export type SyncPrCiResponse = {
+  candidate: PullRequestCandidate
+  trace: DeliveryTraceRecord
+  sync: {
+    headSha: string
+    ciPassed: boolean
+    state: SyncPrCiState
+    summary: string
+    checkCount: number
+    recordedAt: string
+  }
+  changed: boolean
+}
 
 export class DeliveryApiError extends Error {
   readonly status: number
@@ -30,11 +50,16 @@ export function createDeliveryClient(fetchImpl: typeof fetch = fetch) {
   async function send(
     path: string,
     signal: AbortSignal,
-    options?: { body?: unknown; authorization?: string },
+    options?: {
+      method?: 'GET' | 'POST'
+      body?: unknown
+      authorization?: string
+    },
   ): Promise<Response> {
     const body = options?.body
     const authorization = options?.authorization
-    const method = body !== undefined || authorization ? 'POST' : 'GET'
+    const method =
+      options?.method ?? (body !== undefined || authorization ? 'POST' : 'GET')
     const headers: Record<string, string> = {}
     if (authorization) headers.Authorization = authorization
     else if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -125,6 +150,29 @@ export function createDeliveryClient(fetchImpl: typeof fetch = fetch) {
           { body },
         ),
       )
+    },
+
+    async syncPrCi(
+      prId: string,
+      signal: AbortSignal,
+    ): Promise<SyncPrCiResponse> {
+      const data = await json(
+        await send(
+          `/api/v1/delivery/prs/${encodeURIComponent(prId)}/sync-ci`,
+          signal,
+          { method: 'POST' },
+        ),
+      )
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        !('sync' in data) ||
+        typeof (data as { sync?: unknown }).sync !== 'object' ||
+        (data as { sync?: unknown }).sync === null
+      ) {
+        throw new DeliveryApiError(200)
+      }
+      return data as SyncPrCiResponse
     },
 
     async queueMerge(

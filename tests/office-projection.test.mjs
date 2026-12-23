@@ -162,3 +162,13 @@ test('placement orders state, known room, design, start time and opaque IDs', ()
   x.projects[0].agents[0].runs.push({ ...a, id: 'a0' })
   assert.equal(winner(), 'atlas-nova:a0')
 })
+test('preserves full UUID project IDs without truncation in snapshot validation and projection', () => {
+  const fullId = 'project-cea73151-272a-4beb-869d-6294089831a9'
+  assert.equal(fullId.length, 44)
+  const x = fixture()
+  x.projects[0].id = fullId
+  assert.ok(isOfficeSnapshot(x, 'fixture'))
+  const projected = view(x, fullId)
+  assert.equal(projected.projects.length, 1)
+  assert.equal(projected.projects[0].id, fullId)
+})

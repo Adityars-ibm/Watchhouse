@@ -96,8 +96,7 @@ function asStringList(value: unknown, field: string): string[] {
   })
 }
 
-function parseSourceRef(raw: unknown, idx: number): MemorySourceRef {
-  const field = `sources[${idx}]`
+function parseNamedSourceRef(raw: unknown, field: string): MemorySourceRef {
   if (!isRecord(raw)) {
     throw new MemoryRequestError(`${field} must be an object`)
   }
@@ -118,6 +117,10 @@ function parseSourceRef(raw: unknown, idx: number): MemorySourceRef {
     uri,
     recordedAt: asNonEmptyString(raw.recordedAt, `${field}.recordedAt`),
   }
+}
+
+function parseSourceRef(raw: unknown, idx: number): MemorySourceRef {
+  return parseNamedSourceRef(raw, `sources[${idx}]`)
 }
 
 export function validateCreateHandoffRequest(raw: unknown): CreateHandoffRequest {
@@ -199,5 +202,41 @@ export function validateCreatePrivateNoteRequest(raw: unknown): CreatePrivateNot
     summary: sanitizeSummary(asNonEmptyString(raw.summary, 'summary'), 400),
     assignmentId,
     sources,
+  }
+}
+
+export type CreateDriftConflictRequest = {
+  id?: string
+  projectId: string
+  title: string
+  summary: string
+  observedCodeRef: MemorySourceRef
+  approvedSpecRef: MemorySourceRef
+  status?: 'unresolved' | 'resolved'
+}
+
+export function validateCreateDriftConflictRequest(raw: unknown): CreateDriftConflictRequest {
+  if (!isRecord(raw)) {
+    throw new MemoryRequestError('Request body must be a JSON object')
+  }
+  let id: string | undefined
+  if (raw.id !== undefined && raw.id !== null) {
+    id = asSafeId(raw.id, 'id')
+  }
+  let status: 'unresolved' | 'resolved' | undefined
+  if (raw.status !== undefined) {
+    if (raw.status !== 'unresolved' && raw.status !== 'resolved') {
+      throw new MemoryRequestError('status must be unresolved or resolved')
+    }
+    status = raw.status
+  }
+  return {
+    ...(id ? { id } : {}),
+    projectId: asSafeId(raw.projectId, 'projectId'),
+    title: sanitizeSummary(asNonEmptyString(raw.title, 'title'), 160),
+    summary: sanitizeSummary(asNonEmptyString(raw.summary, 'summary'), 400),
+    observedCodeRef: parseNamedSourceRef(raw.observedCodeRef, 'observedCodeRef'),
+    approvedSpecRef: parseNamedSourceRef(raw.approvedSpecRef, 'approvedSpecRef'),
+    ...(status ? { status } : {}),
   }
 }

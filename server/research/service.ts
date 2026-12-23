@@ -21,6 +21,7 @@ import {
   type IngestSignalRequest,
   type PrecheckFeedRequest,
   type PromotePitchRequest,
+  type RegisterFeedRequest,
   type SendToPlanningRequest,
   type UpdateBudgetCapsRequest,
 } from './validation.ts'
@@ -79,6 +80,7 @@ export type PromotePitchResult = {
 
 export type ResearchService = {
   getSnapshot(params?: { projectId?: string | null; ownerId?: string }): ResearchSnapshot
+  registerFeed(input: RegisterFeedRequest, ownerId?: string): ResearchFeedConfig
   precheckFeed(feedId: string, input: PrecheckFeedRequest, ownerId?: string): PrecheckFeedResult
   ingestSignal(input: IngestSignalRequest, ownerId?: string): IngestSignalResult
   sendToPlanning(
@@ -318,6 +320,37 @@ export function createResearchService(options: ResearchServiceOptions): Research
         budgets,
         scorecards,
       }
+    },
+
+    registerFeed(input, ownerId = 'local-owner') {
+      ensureProjectAccess(ownerId, input.projectId)
+      return store.transaction(() => {
+        const feedId = input.feedId ?? `feed-${randomUUID().slice(0, 8)}`
+        const existing = store.getFeed(feedId)
+        if (existing && existing.projectId !== input.projectId) {
+          throw new ResearchConflictError(
+            `Research feed ${feedId} already belongs to another project.`,
+          )
+        }
+        const feed: ResearchFeedConfig = {
+          feedId,
+          projectId: input.projectId,
+          name: input.name,
+          sourceKind: input.sourceKind,
+          scheduleOwner: input.scheduleOwner ?? ownerId,
+          autonomyRequired: input.autonomyRequired,
+          enabled: input.enabled,
+          lastContentHash:
+            input.lastContentHash !== null
+              ? input.lastContentHash
+              : (existing?.lastContentHash ?? null),
+          lastCheckedAt: existing?.lastCheckedAt ?? null,
+          quietNoChange: existing?.quietNoChange ?? false,
+          runsSubmitted: existing?.runsSubmitted ?? 0,
+        }
+        store.upsertFeed(feed)
+        return feed
+      })
     },
 
     precheckFeed(feedId, input, ownerId = 'local-owner') {

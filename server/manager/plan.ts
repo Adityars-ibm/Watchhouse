@@ -5,15 +5,13 @@ import { IntakeError } from '../onboarding/github.ts'
 export function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw new IntakeError(422, message)
 }
-export function clean(value: unknown, max = 500) {
-  check(
-    typeof value === 'string' &&
-      value.trim() &&
-      value.length <= max &&
-      !sanitizeSummary(value, max).includes('[redacted]'),
-    'Invalid or sensitive text.',
-  )
-  return sanitizeSummary(value, max)
+export function clean(value: unknown, max = 500, label = 'Text') {
+  if (typeof value !== 'string' || !value.trim())
+    throw new IntakeError(422, `${label} must be non-empty text.`)
+  check(value.length <= max, `${label} exceeds ${max} characters.`)
+  const sanitized = sanitizeSummary(value, max)
+  check(!sanitized.includes('[redacted]'), `${label} contains sensitive text.`)
+  return sanitized
 }
 export function unattended(p: Policy) {
   return p.mode === 'Scheduled' || p.mode === 'Continuous'
@@ -131,8 +129,8 @@ export function parsePlan(raw: string, team: ProjectBindingConfig[]) {
       action: s.action,
       binding: s.binding,
       depends: s.depends,
-      instruction: clean(s.instruction),
-      check: clean(s.check),
+      instruction: clean(s.instruction, 1500, 'Step instruction'),
+      check: clean(s.check, 1000, 'Step check'),
       ...(s.sensitive ? { sensitive: true } : {}),
     })
   }
@@ -167,7 +165,7 @@ export function parsePlan(raw: string, team: ProjectBindingConfig[]) {
       )
     }
   }
-  return { steps, rationale: clean(plan.rationale) }
+  return { steps, rationale: clean(plan.rationale, 1500, 'Plan rationale') }
 }
 export function occurrence(policy: Policy, time: number) {
   const fields = Object.fromEntries(

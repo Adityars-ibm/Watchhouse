@@ -1,12 +1,15 @@
 import { spawn } from 'node:child_process'
 import type { CheckStatus } from '../../contracts/delivery-v1.ts'
-import { sanitizeSummary } from '../runs/validation.ts'
+import { redactSecrets, sanitizeSummary } from '../runs/validation.ts'
 import type {
   ArchiveCommitInput,
   ArchiveCommitResult,
   DeliveryRepoAdapter,
+  FetchCheckStatusResult,
   PublishCheckInput,
   PublishCheckResult,
+  PublishPrCommentInput,
+  PublishPrCommentResult,
   QueueMergeInput,
   QueueMergeResult,
   RollbackCommitInput,
@@ -251,11 +254,12 @@ function sanitizeTitle(raw: string, fallback?: string): string {
   throw new Error('GitHub title must be a non-empty string.')
 }
 
-function sanitizeBody(raw: string): string {
-  const normalized = (typeof raw === 'string' ? raw : '')
-    .replace(/\r\n/g, '\n')
-    .replace(UNSAFE_BODY_CONTROL_RE, '')
-    .trim()
+export function sanitizeBody(raw: string): string {
+  const normalized = redactSecrets(
+    (typeof raw === 'string' ? raw : '')
+      .replace(/\r\n/g, '\n')
+      .replace(UNSAFE_BODY_CONTROL_RE, ''),
+  ).trim()
   if (normalized.length > MAX_BODY_LENGTH) {
     return `${normalized.slice(0, MAX_BODY_LENGTH - 3)}...`
   }
@@ -468,6 +472,178 @@ export function createGitHubDeliveryAdapter(
         checkName: input.checkName,
         status: input.status,
         recordedAt: new Date(clock()).toISOString(),
+      }
+    },
+
+    async publishPrComment(input: PublishPrCommentInput): Promise<PublishPrCommentResult> {
+      const prNumber = parsePrNumber(input.prId)
+      const body = sanitizeBody(input.body)
+      if (!body) {
+        throw new Error('GitHub PR comment body must be non-empty.')
+      }
+
+      // Intentionally post via issues/{n}/comments (COMMENT semantics) rather than
+      // pulls/{n}/reviews APPROVE/REQUEST_CHANGES so shared tokens never fail with
+      // GitHub's "422 Can not approve your own pull request".
+      const res = await runGhCommand(
+        runner,
+        [
+          'api',
+          '--method',
+          'POST',
+          `repos/${repo}/issues/${prNumber}/comments`,
+          '-f',
+          `body=${body}`,
+        ],
+        defaultTimeoutMs,
+        'publishPrComment',
+      )
+
+      let commentId: string | null = null
+      let url: string | null = null
+      const trimmed = res.stdout.trim()
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>
+          if (typeof parsed.id === 'number' && Number.isSafeInteger(parsed.id)) {
+            commentId = String(parsed.id)
+          } else if (typeof parsed.id === 'string' && parsed.id.trim().length > 0) {
+            commentId = parsed.id.trim()
+          }
+          if (typeof parsed.html_url === 'string' && parsed.html_url.trim().length > 0) {
+            url = parsed.html_url.trim()
+          } else if (typeof parsed.url === 'string' && parsed.url.trim().length > 0) {
+            url = parsed.url.trim()
+          }
+        } catch {
+          // Ignore malformed optional metadata in gh response.
+        }
+      }
+
+      return {
+        commentId,
+        url,
+        recordedAt: new Date(clock()).toISOString(),
+      }
+    },
+
+    async fetchCheckStatus(headShaInput: string): Promise<FetchCheckStatusResult> {
+      const headSha = validateCommitSha(headShaInput, 'headSha')
+      const recordedAt = new Date(clock()).toISOString()
+      const res = await runGhCommand(
+        runner,
+        ['api', `repos/${repo}/commits/${headSha}/check-runs`],
+        defaultTimeoutMs,
+        'fetchCheckStatus',
+      )
+      const payload = parseJsonObject(res.stdout, 'fetchCheckStatus')
+      const rawRuns = payload.check_runs
+      if (!Array.isArray(rawRuns)) {
+        return {
+          headSha,
+          ciPassed: false,
+          state: 'unknown',
+          summary: sanitizeSummary('GitHub check-runs response was missing check_runs array.', 240),
+          checkCount: 0,
+          recordedAt,
+        }
+      }
+
+      const runs: Array<{ name: string; status: string; conclusion: string | null }> = []
+      for (const item of rawRuns) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return {
+            headSha,
+            ciPassed: false,
+            state: 'unknown',
+            summary: sanitizeSummary('GitHub check-runs response contained invalid entry.', 240),
+            checkCount: rawRuns.length,
+            recordedAt,
+          }
+        }
+        const entry = item as Record<string, unknown>
+        const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+        // Exclude Watchhouse's own peer-review status/checks if ever surfaced as check-runs.
+        if (name === 'dam/peer-review' || name.startsWith('dam/')) continue
+        const status = typeof entry.status === 'string' ? entry.status.toLowerCase() : ''
+        const conclusion =
+          typeof entry.conclusion === 'string' ? entry.conclusion.toLowerCase() : null
+        runs.push({ name: name || 'unnamed-check', status, conclusion })
+      }
+
+      if (runs.length === 0) {
+        return {
+          headSha,
+          ciPassed: false,
+          state: 'unknown',
+          summary: sanitizeSummary('No CI check runs found for commit.', 240),
+          checkCount: 0,
+          recordedAt,
+        }
+      }
+
+      const passingConclusions = new Set(['success', 'neutral', 'skipped'])
+      const failedRuns = runs.filter(
+        (r) =>
+          r.status === 'completed' &&
+          (r.conclusion === null || !passingConclusions.has(r.conclusion)),
+      )
+      if (failedRuns.length > 0) {
+        const names = failedRuns.map((r) => `${r.name} (${r.conclusion ?? 'no conclusion'})`).join(', ')
+        return {
+          headSha,
+          ciPassed: false,
+          state: 'failed',
+          summary: sanitizeSummary(
+            `CI failed (${failedRuns.length}/${runs.length}): ${names}`,
+            240,
+          ),
+          checkCount: runs.length,
+          recordedAt,
+        }
+      }
+
+      const pendingRuns = runs.filter((r) => r.status === 'queued' || r.status === 'in_progress')
+      if (pendingRuns.length > 0) {
+        const names = pendingRuns.map((r) => `${r.name} (${r.status})`).join(', ')
+        return {
+          headSha,
+          ciPassed: false,
+          state: 'pending',
+          summary: sanitizeSummary(
+            `CI pending (${pendingRuns.length}/${runs.length}): ${names}`,
+            240,
+          ),
+          checkCount: runs.length,
+          recordedAt,
+        }
+      }
+
+      if (
+        runs.every(
+          (r) => r.status === 'completed' && r.conclusion !== null && passingConclusions.has(r.conclusion),
+        )
+      ) {
+        return {
+          headSha,
+          ciPassed: true,
+          state: 'passed',
+          summary: sanitizeSummary(
+            `CI passed (${runs.length}/${runs.length} checks completed successfully).`,
+            240,
+          ),
+          checkCount: runs.length,
+          recordedAt,
+        }
+      }
+
+      return {
+        headSha,
+        ciPassed: false,
+        state: 'unknown',
+        summary: sanitizeSummary(`CI status could not be determined (${runs.length} checks).`, 240),
+        checkCount: runs.length,
+        recordedAt,
       }
     },
 

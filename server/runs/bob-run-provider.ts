@@ -637,6 +637,9 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
           : undefined) ??
         (projectWorkspaces && Object.prototype.hasOwnProperty.call(projectWorkspaces, input.projectId)
           ? projectWorkspaces[input.projectId]
+          : undefined) ??
+        (projectWorkspaces && Object.prototype.hasOwnProperty.call(projectWorkspaces, '*')
+          ? projectWorkspaces['*']
           : undefined)
 
       let agentWorkspace: string
@@ -669,10 +672,14 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
       const sessionId = `bob-${input.runId}`
       const nowIso = new Date(clock()).toISOString()
 
+      const disabledToolGroups = enableMcp ? 'subagent' : 'subagent,mcp'
       const args = [
         'run',
         '--format',
         'json',
+        '--trust',
+        '--disable-tool-groups',
+        disabledToolGroups,
         ...(!enableMcp ? ['--disable-mcp'] : []),
         '--disable-subagents',
         ...(input.maxCostUsd && input.maxCostUsd > 0 && Number.isFinite(input.maxCostUsd)

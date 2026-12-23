@@ -11,6 +11,8 @@ import type {
   AutonomyLevel,
 } from '../../contracts/registry-v1.ts'
 import { Dialog } from '../office/presentation.tsx'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { TechDetails } from '../ui/MarkdownBlock.tsx'
 import {
   roles,
   presets,
@@ -204,7 +206,13 @@ function ProjectForm({
       <Identity item={item} />
       <div className="rg-pair">
         <label>
-          Autonomy level
+          <span>
+            Autonomy level{' '}
+            <HelpTip
+              label="Autonomy levels"
+              content="L0 Observe (read-only) · L1 Suggest (plans on demand) · L2 Develop (changes for human merge) · L3 Deliver (approved low-risk changes) · L4 Operate (scheduled workflows)."
+            />
+          </span>
           <select name="level" defaultValue={item?.autonomyLevel ?? 0}>
             {levels.map((v, i) => (
               <option key={v} value={i}>
@@ -220,7 +228,14 @@ function ProjectForm({
           value={item?.riskTier}
         />
       </div>
-      <h3>Project limits</h3><p>Zero means no cap for spend or tokens.</p>
+      <h3>
+        Project limits{' '}
+        <HelpTip
+          label="Spend and token caps"
+          content="0 means uncapped (no limit enforced). A positive value enforces a hard ceiling across runs in this project."
+        />
+      </h3>
+      <p>Zero means no cap for spend or tokens.</p>
       <div className="rg-pair">
         <Field
           name="maxSpendUsd"
@@ -247,17 +262,32 @@ function ProjectForm({
         optional
         value={limits?.allowedActions.join(', ') ?? 'observe'}
       />
+      <p className="empty">
+        <HelpTip
+          label="Allowed actions"
+          content="Grants control what this project may do: observe, plan, implement, review, publish (draft GitHub issues/PRs), and queue. Bindings can narrow these grants but never widen them."
+        />{' '}
+        Common grants: observe, plan, implement, review, publish, queue.
+      </p>
       <Field
         name="evidence"
         label="Required evidence (comma separated)"
         optional
         value={limits?.requiredEvidence.join(', ')}
       />
-      <h3>Credential references</h3>
+      <h3>
+        Credential references{' '}
+        <span className="rg-tag">Optional / Local runtime</span>
+      </h3>
       <p>
-        Use a provider path such as dam://conn/atlas-observer. Never enter a
-        token or password.
+        Reference an existing provider connection by name or ID. Never enter a
+        token, API key, or password. Optional for local runtimes.
       </p>
+      <TechDetails label="Reference format example">
+        <p>
+          Example provider URI format: <code>dam://conn/atlas-observer</code>
+        </p>
+      </TechDetails>
       {refs.map(({ key, ref }) => (
         <fieldset key={key}>
           <legend>Reference {key + 1}</legend>
@@ -628,7 +658,11 @@ function BindingForm({
       {shadow && (
         <p>
           Shadow reviews carry no vote. Promotion requires a separate owner
-          decision with evaluation results.
+          decision with evaluation results.{' '}
+          <HelpTip
+            label="Shadow vs Active review mode"
+            content="Shadow reviewers leave advisory notes without affecting merge approval. Active reviewers count toward the 2 independent approvals required for non-fast-path PRs."
+          />
         </p>
       )}
       {profile?.preset === 'fast' && (
@@ -695,7 +729,13 @@ function BindingForm({
           value={f?.maxTokens}
         />
       </div>
-      <h3>Isolation attestation</h3>
+      <h3>
+        Isolation attestation{' '}
+        <HelpTip
+          label="Isolation evidence"
+          content="Confirms each bound agent uses its own workspace boundary and project-isolated credentials. Local Bob Shell runtimes can note the local sandbox."
+        />
+      </h3>
       <Field name="boundary" label="Boundary ID" value={i?.boundaryId} />
       <div className="rg-pair">
         <Choice
@@ -791,7 +831,13 @@ export function DecisionForm({
         {binding.bindingId} ·{' '}
         {retire
           ? 'Stops future assignments and keeps this record in history.'
-          : 'Active reviewers can vote. Review the evaluation before approving.'}
+          : 'Active reviewers can vote (2 independent approvals required for non-fast-path PRs). Review the evaluation before approving.'}{' '}
+        {!retire && (
+          <HelpTip
+            label="Promotion criteria"
+            content="Record evaluation evidence covering missed defects and false positives from Shadow reviews before promoting a reviewer to Active voting status."
+          />
+        )}
       </p>
       <Form
         button={retire ? 'Confirm retirement' : 'Approve promotion'}

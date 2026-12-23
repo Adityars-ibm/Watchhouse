@@ -61,9 +61,9 @@ export const REVIEW_ROLES = [
 ] as const satisfies readonly ReviewVerdict['role'][]
 
 export const deliveryStageLabels: Record<DeliveryStage, string> = {
-  spec_pr: 'G1 · Spec PR',
-  implementation_pr: 'G2 · Implementation',
-  merge_queue: 'G3 · Merge queue',
+  spec_pr: 'Spec PR',
+  implementation_pr: 'Implementation PR',
+  merge_queue: 'Merge queue',
   archived: 'Archived',
   rolled_back: 'Rolled back',
 }
@@ -156,13 +156,16 @@ const receiptShape = shape<DeliveryReceipt>({
   recordedAt: utc,
 })
 
+const issueRef = (v: unknown): v is string =>
+  id(v) || (typeof v === 'string' && /^#\d+$/.test(v))
+
 const traceShape = shape<DeliveryTraceRecord>({
   changeId: id,
   projectId: id,
   projectName: text,
   title: text,
   decisionId: id,
-  parentIssueId: id,
+  parentIssueId: issueRef,
   parentIssueOpen: bool,
   stage: choice(...DELIVERY_STAGES),
   riskTier: choice('low', 'medium', 'high'),
@@ -320,7 +323,7 @@ function validCandidateInvariants(
   // Passed peer-review check requires meeting approval count and no stale/veto state.
   if (
     candidate.peerReviewCheck === 'passed' &&
-    (freshApprovals < candidate.requiredApprovals || !candidate.ciPassed)
+    freshApprovals < candidate.requiredApprovals
   ) {
     return false
   }
@@ -428,7 +431,7 @@ export function traceTimelineSteps(
     },
     {
       id: 'spec-pr',
-      label: 'G1 · Spec PR',
+      label: 'Spec PR',
       detail: specDone
         ? (trace.approvedSpecDigest ?? 'Approved')
         : 'Awaiting spec merge',
@@ -440,7 +443,7 @@ export function traceTimelineSteps(
     },
     {
       id: 'impl-prs',
-      label: 'G2 · Impl PRs',
+      label: 'Impl PRs',
       detail: `${trace.implementationPrsMerged}/${trace.implementationPrsTotal} merged`,
       state: implDone
         ? 'done'
@@ -454,7 +457,7 @@ export function traceTimelineSteps(
     },
     {
       id: 'merge-queue',
-      label: 'G3 · Merge queue',
+      label: 'Merge queue',
       detail:
         trace.stage === 'archived' || implDone
           ? 'Completed'
@@ -474,7 +477,7 @@ export function traceTimelineSteps(
     },
     {
       id: 'archive',
-      label: trace.stage === 'rolled_back' ? 'Rolled back' : 'Single archive',
+      label: trace.stage === 'rolled_back' ? 'Rolled back' : 'Final archive',
       detail:
         trace.stage === 'rolled_back'
           ? (trace.rollbackReceiptId ?? 'Rollback recorded')

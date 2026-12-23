@@ -5,11 +5,12 @@ import {
   Clock,
   Zap,
   FileText,
-  ChevronDown,
-  ChevronRight,
   Database,
 } from 'lucide-react'
 import type { RunDetail, RunDetailHandoff } from '../../contracts/run-control-v2.ts'
+import { HelpTip } from '../ui/HelpTip.tsx'
+import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { Timestamp } from '../ui/Timestamp.tsx'
 import { label } from './Controls.tsx'
 import { formatRunDuration, isTerminalRun } from './validation.ts'
 
@@ -19,21 +20,6 @@ const money = new Intl.NumberFormat('en-US', {
   maximumFractionDigits: 6,
 })
 const tokens = new Intl.NumberFormat('en-US')
-
-function humanDate(iso: string): string {
-  try {
-    return new Date(iso).toLocaleString(undefined, {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    })
-  } catch {
-    return iso
-  }
-}
 
 function CopyButton({ text, copyLabel }: { text: string; copyLabel?: string }) {
   const [copied, setCopied] = useState(false)
@@ -67,7 +53,6 @@ function CopyButton({ text, copyLabel }: { text: string; copyLabel?: string }) {
 }
 
 function HandoffItem({ h }: { h: RunDetailHandoff }) {
-  const [open, setOpen] = useState(false)
   const hasDetails =
     h.details &&
     Object.values(h.details).some((v) =>
@@ -77,24 +62,15 @@ function HandoffItem({ h }: { h: RunDetailHandoff }) {
     <article className="rd-handoff">
       <div className="rc-line">
         <span className={'rc-badge ' + h.status}>{label(h.status)}</span>
-        <time className="rd-ts" title={h.idempotencyKey} dateTime={h.createdAt}>
-          {humanDate(h.createdAt)}
-        </time>
+        <span title={h.idempotencyKey}>
+          <Timestamp value={h.createdAt} className="rd-ts" />
+        </span>
       </div>
       <p>{h.summary}</p>
       {hasDetails && (
-        <>
-          <button
-            className="btn rd-expand"
-            onClick={() => setOpen((o) => !o)}
-          >
-            {open ? <ChevronDown /> : <ChevronRight />}
-            Details
-          </button>
-          {open && (
-            <pre className="rd-pre">{JSON.stringify(h.details, null, 2)}</pre>
-          )}
-        </>
+        <TechDetails label="Technical details">
+          <pre className="rd-pre">{JSON.stringify(h.details, null, 2)}</pre>
+        </TechDetails>
       )}
     </article>
   )
@@ -179,27 +155,42 @@ export function RunDetailDrawer({
 
         {run && (
           <div className="rd-body">
-            {/* IDs */}
+            {/* Technical details (IDs, pins, fencing token) */}
             <section className="rd-section">
-              <h3>Identifiers</h3>
-              <div className="rd-ids">
-                {(
-                  [
-                    ['Run', run.runId],
-                    ['Assignment', run.assignmentId],
-                    ['Binding', run.bindingId],
-                    run.damSessionId ? ['Session', run.damSessionId] : null,
-                  ] as Array<[string, string] | null>
-                )
-                  .filter((x): x is [string, string] => x !== null)
-                  .map(([lbl, val]) => (
-                    <div key={lbl} className="rd-id-row">
-                      <span>{lbl}</span>
-                      <code>{val}</code>
-                      <CopyButton text={val} copyLabel={lbl} />
-                    </div>
-                  ))}
-              </div>
+              <TechDetails label="Technical details">
+                <div className="rd-ids">
+                  <div className="rd-id-row">
+                    <span>Pinned</span>
+                    <code>r{run.pinnedRevision}</code>
+                  </div>
+                  <div className="rd-id-row">
+                    <span>
+                      Fence{' '}
+                      <HelpTip
+                        label="Fencing tokens"
+                        content="Monotonically increasing lease token that prevents stale or superseded workers from overwriting newer state."
+                      />
+                    </span>
+                    <code>{run.leaseFencingToken ?? '—'}</code>
+                  </div>
+                  {(
+                    [
+                      ['Run', run.runId],
+                      ['Assignment', run.assignmentId],
+                      ['Binding', run.bindingId],
+                      run.damSessionId ? ['Session', run.damSessionId] : null,
+                    ] as Array<[string, string] | null>
+                  )
+                    .filter((x): x is [string, string] => x !== null)
+                    .map(([lbl, val]) => (
+                      <div key={lbl} className="rd-id-row">
+                        <span>{lbl}</span>
+                        <code>{val}</code>
+                        <CopyButton text={val} copyLabel={lbl} />
+                      </div>
+                    ))}
+                </div>
+              </TechDetails>
             </section>
 
             {/* Timing & Budget */}
@@ -210,7 +201,9 @@ export function RunDetailDrawer({
               <div className="rd-grid2">
                 <div>
                   <small>Started</small>
-                  <p>{run.startedAt ? humanDate(run.startedAt) : '—'}</p>
+                  <p>
+                    <Timestamp value={run.startedAt} />
+                  </p>
                 </div>
                 <div>
                   <small>Duration</small>
@@ -232,7 +225,11 @@ export function RunDetailDrawer({
                 </div>
                 <div>
                   <small>Tokens</small>
-                  <p>{tokens.format(run.usage.tokensUsed)}</p>
+                  <p>
+                    {run.usage.tokensUsed === 0 && run.usage.spendUsd > 0
+                      ? 'Not reported by runtime'
+                      : tokens.format(run.usage.tokensUsed)}
+                  </p>
                 </div>
               </div>
             </section>
@@ -272,7 +269,9 @@ export function RunDetailDrawer({
             {Object.keys(detail.inputSummary).length > 0 && (
               <section className="rd-section">
                 <h3><Database /> Input Summary</h3>
-                <pre className="rd-pre">{JSON.stringify(detail.inputSummary, null, 2)}</pre>
+                <TechDetails label="Technical details">
+                  <pre className="rd-pre">{JSON.stringify(detail.inputSummary, null, 2)}</pre>
+                </TechDetails>
               </section>
             )}
 
@@ -284,9 +283,7 @@ export function RunDetailDrawer({
                   <div key={e.id} className="rd-event">
                     <div className="rc-line">
                       <small>{label(e.kind)}</small>
-                      <time className="rd-ts" dateTime={e.timestamp}>
-                        {humanDate(e.timestamp)}
-                      </time>
+                      <Timestamp value={e.timestamp} className="rd-ts" />
                     </div>
                     <p>{e.summary}</p>
                   </div>
@@ -295,14 +292,18 @@ export function RunDetailDrawer({
             )}
 
             {/* Actions */}
-            {(canCancel || canReconcile) && (
+            {((canCancel && onCancel) || (canReconcile && onReconcile)) && (
               <div className="rd-actions">
-                {canReconcile && (
+                <HelpTip
+                  label="Reconcile vs Cancel"
+                  content="Reconcile checks an unconfirmed run's provider state without re-submitting it. Cancel opens a confirmation dialog requiring a reason before stopping the run."
+                />
+                {canReconcile && onReconcile && (
                   <button className="btn reconcile" onClick={onReconcile}>
                     Reconcile
                   </button>
                 )}
-                {canCancel && (
+                {canCancel && onCancel && (
                   <button className="btn cancel" onClick={onCancel}>
                     Cancel
                   </button>

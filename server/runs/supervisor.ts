@@ -482,6 +482,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
       const runId = `run-${randomUUID()}`
       const assignmentId = `asgn-${randomUUID()}`
       const nowIso = new Date(clock()).toISOString()
+      const pinnedRevision = planning?.managerId ? regSnapshot.revision : binding.pinnedRevision
 
       runStore.createAssignmentAndRun({
         assignment: {
@@ -494,7 +495,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           isReviewTask: Boolean(request.isReviewTask),
           estimatedSpendUsd: estSpend,
           estimatedTokens: estTokens,
-          pinnedRevision: binding.pinnedRevision,
+          pinnedRevision,
           status: 'queued',
           idempotencyKey: request.idempotencyKey,
         },
@@ -510,7 +511,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           isReviewTask: Boolean(request.isReviewTask),
           state: 'queued',
           blocker,
-          pinnedRevision: binding.pinnedRevision,
+          pinnedRevision,
           leaseOwner: null,
           leaseFencingToken: null,
           leaseExpiresAt: null,
@@ -540,7 +541,7 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           damAgentId: binding.damAgentId,
           taskLabel: request.taskLabel,
           room: request.room ?? null,
-          pinnedRevision: binding.pinnedRevision,
+          pinnedRevision,
           idempotencyKey: request.idempotencyKey,
         },
       })
@@ -1778,6 +1779,20 @@ export function createRunSupervisor(options: RunSupervisorOptions): RunSuperviso
           outbox.payload.planning as PlanningContext,
           reconcileResult.finalText ?? '',
         )
+      }
+      if (
+        nextState === 'completed' &&
+        !TERMINAL_STATES.has(current.state) &&
+        reconcileResult.finalText?.trim()
+      ) {
+        options.onPrivateNote?.({
+          projectId: current.projectId,
+          bindingId: current.bindingId,
+          assignmentId: current.assignmentId,
+          runId: current.runId,
+          taskLabel: current.taskLabel,
+          finalText: reconcileResult.finalText,
+        })
       }
       if (outbox && reconcileResult.found) {
         runStore.upsertOutbox({
