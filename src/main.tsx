@@ -7,6 +7,7 @@ import { Memory } from './memory/Memory.tsx'
 import { Inbox } from './inbox/Inbox.tsx'
 import { Rooms } from './rooms/Rooms.tsx'
 import { Delivery } from './delivery/Delivery.tsx'
+import { Governance } from './governance/Governance.tsx'
 import { Research } from './research/Research.tsx'
 import { AppHeader, ShellContext } from './ui/AppHeader.tsx'
 import {
@@ -297,6 +298,18 @@ function App() {
           back={goOffice}
           live={live}
           onLiveChange={onLiveChange}
+        />
+      )
+      break
+    case 'governance':
+      view = (
+        <Governance
+          key={`governance-${projectId}-${sessionEpoch}`}
+          initialProject={live ? projectId : undefined}
+          back={goOffice}
+          live={live}
+          onLiveChange={onLiveChange}
+          onSignedIn={handleSignedIn}
         />
       )
       break

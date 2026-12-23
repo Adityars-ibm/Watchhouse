@@ -25,6 +25,10 @@ import { demoState, version, verified, recordHumanMerge } from './delivery.ts'
 import { validateGitHubRepo } from '../delivery/github-adapter.ts'
 
 import type { OwnerInboxService } from '../inbox/service.ts'
+import {
+  buildIdempotencyKey,
+  type LedgerService,
+} from '../governance/ledger-service.ts'
 type Options = {
   inbox?: OwnerInboxService
   github?: ReturnType<typeof githubWorkspace>
@@ -38,6 +42,7 @@ type Options = {
   ownerId: string
   clock?: () => number
   runtime?: () => Goal['provider']
+  ledger?: LedgerService
 }
 type State = {
   scheduleProvider?: Goal['provider']
@@ -87,7 +92,7 @@ export function defaultPolicyForProject(project?: {
   return base
 }
 export function createManager(o: Options) {
-  const { store, registry, planning, memory, delivery, research, ownerId, clock = Date.now } = o
+  const { store, registry, planning, memory, delivery, research, ownerId, clock = Date.now, ledger } = o
   const runtime = () => o.runtime?.() ?? 'dam'
   const { db } = store
   const { supervisor, rooms } = planning
@@ -400,6 +405,32 @@ export function createManager(o: Options) {
           g.steps.push(...plan.steps)
           g.rationale = plan.rationale
           t.output = plan.rationale
+          if (ledger) {
+            ledger.recordLedgerEvent({
+              projectId: id,
+              idempotencyKey: buildIdempotencyKey('manager', 'plan_created', g.id, t.run ?? t.id),
+              actor: { actorId: t.binding, actorKind: 'agent' },
+              correlationId: g.id,
+              source: 'manager',
+              action: 'manager.plan_created',
+              eventType: 'delegation',
+              summary: `Manager plan created for goal ${g.id} with ${plan.steps.length} delegated step${plan.steps.length === 1 ? '' : 's'}.`,
+              statedRationale: sanitizeSummary(plan.rationale, 240),
+              result: 'succeeded',
+              highRisk: false,
+              evidenceRefs: [{ kind: 'goal', id: g.id }],
+              payload: {
+                goalId: g.id,
+                stepCount: plan.steps.length,
+                steps: plan.steps.map((step) => ({
+                  id: step.id,
+                  action: step.action,
+                  binding: step.binding,
+                  sensitive: Boolean(step.sensitive),
+                })),
+              },
+            })
+          }
         } catch (err) {
           const detail = err instanceof Error ? err.message : ''
           const safe = detail ? sanitizeSummary(detail, 240) : ''
@@ -915,6 +946,26 @@ export function createManager(o: Options) {
               terminal(g) || policy.mode === s.policy.mode,
               'Finish the current goal before changing initiative.',
             )
+            if (ledger) {
+              ledger.recordLedgerEvent({
+                projectId: id,
+                idempotencyKey: buildIdempotencyKey('manager', 'policy_applied', key),
+                actor: { actorId: owner, actorKind: 'owner' },
+                correlationId: g?.id ?? id,
+                source: 'manager',
+                action: 'manager.policy_applied',
+                eventType: 'policy_check',
+                summary: `Manager policy updated (mode=${policy.mode}).`,
+                result: 'succeeded',
+                highRisk: true,
+                payload: {
+                  mode: policy.mode,
+                  spend: policy.spend,
+                  tokens: policy.tokens,
+                  registryRevision: c.reg.revision,
+                },
+              })
+            }
             if (policy.mode !== s.policy.mode) {
               s.cycles = 0
               s.next = 0
@@ -930,7 +981,43 @@ export function createManager(o: Options) {
           } else if (action === 'start') {
             check(!unattended(policy), 'Switch to Manual or Goal-driven for owner starts.')
             begin(c, s, clean(input.title, 500, 'Goal title'))
+            if (ledger && s.goal) {
+              ledger.recordLedgerEvent({
+                projectId: id,
+                idempotencyKey: buildIdempotencyKey('manager', 'goal_started', key),
+                actor: { actorId: owner, actorKind: 'owner' },
+                correlationId: s.goal.id,
+                source: 'manager',
+                action: 'manager.goal_started',
+                eventType: 'delegation',
+                summary: `Manager goal ${s.goal.id} started: ${sanitizeSummary(s.goal.title, 120)}`,
+                result: 'succeeded',
+                highRisk: false,
+                evidenceRefs: [{ kind: 'goal', id: s.goal.id }],
+                payload: {
+                  goalId: s.goal.id,
+                  mode: s.goal.mode,
+                  registryRevision: s.goal.registry,
+                  managerBinding: s.goal.steps[0]?.binding ?? null,
+                },
+              })
+            }
           } else if (action === 'freeze' || action === 'unfreeze') {
+            if (ledger) {
+              ledger.recordLedgerEvent({
+                projectId: id,
+                idempotencyKey: buildIdempotencyKey('manager', action, key),
+                actor: { actorId: owner, actorKind: 'owner' },
+                correlationId: g?.id ?? id,
+                source: 'manager',
+                action: action === 'freeze' ? 'manager.project_frozen' : 'manager.project_unfrozen',
+                eventType: 'human_intervention',
+                summary: `Manager ${action} control executed for project ${id}.`,
+                result: 'succeeded',
+                highRisk: true,
+                payload: { action, projectId: id },
+              })
+            }
             check(
               supervisor.executeProjectCommand(
                 id,
@@ -1134,6 +1221,29 @@ export function createManager(o: Options) {
       )
     }
     guard()
+    const stageName = String(input.stage)
+    if (ledger && stageName !== 'verify') {
+      // High-risk fail-closed guard before publishing issues/PRs/archives externally.
+      ledger.recordLedgerEvent({
+        projectId: id,
+        idempotencyKey: buildIdempotencyKey('manager', `publish_${stageName}_requested`, g.id, s.revision, stageName),
+        actor: { actorId: owner, actorKind: 'owner' },
+        correlationId: g.id,
+        source: 'manager',
+        action: `manager.publish_${stageName}_requested`,
+        eventType: 'release',
+        summary: `Manager publish requested for goal ${g.id} (stage=${stageName}).`,
+        result: 'recorded',
+        highRisk: true,
+        evidenceRefs: [{ kind: 'goal', id: g.id }],
+        payload: {
+          goalId: g.id,
+          changeId: change,
+          stage: stageName,
+          repo: repository.name,
+        },
+      })
+    }
     const snapshot = delivery.getSnapshot({ projectId: id })
     const candidates = snapshot.candidates.filter((p) => p.policyVersion === version(g))
     const trace = snapshot.traces.find((t) => t.decisionId === intent.decisionId)
@@ -1290,6 +1400,27 @@ export function createManager(o: Options) {
           idempotencyKey: change + '-' + stage + (g.amendment ? '-r' + g.amendment.revision : ''),
         })
       }
+    }
+    if (ledger) {
+      ledger.recordLedgerEvent({
+        projectId: id,
+        idempotencyKey: buildIdempotencyKey('manager', `publish_${stageName}_completed`, g.id, s.revision, stageName),
+        actor: { actorId: owner, actorKind: 'owner' },
+        correlationId: g.id,
+        source: 'manager',
+        action: `manager.publish_${stageName}_completed`,
+        eventType: 'release',
+        summary: `Manager publish completed for goal ${g.id} (stage=${stageName}).`,
+        result: 'succeeded',
+        highRisk: false,
+        evidenceRefs: [{ kind: 'goal', id: g.id }],
+        payload: {
+          goalId: g.id,
+          changeId: change,
+          stage: stageName,
+          repo: repository.name,
+        },
+      })
     }
     return command(owner, { projectId: id, action: 'status' })
   }

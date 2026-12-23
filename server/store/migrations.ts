@@ -714,6 +714,198 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE mcp_handoffs ADD COLUMN details_json TEXT;
     `,
   },
+  {
+    version: 10,
+    name: '010_governance_wave_a',
+    sql: `
+      CREATE TABLE IF NOT EXISTS ledger_events (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL CHECK (sequence >= 1),
+        prev_hash TEXT NOT NULL,
+        event_hash TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        actor_kind TEXT NOT NULL CHECK (actor_kind IN ('owner', 'agent', 'supervisor', 'system', 'viewer')),
+        actor_display_name TEXT,
+        correlation_id TEXT,
+        source TEXT NOT NULL,
+        action TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        stated_rationale TEXT,
+        result TEXT NOT NULL CHECK (result IN ('allowed', 'denied', 'succeeded', 'failed', 'unknown', 'blocked', 'recorded')),
+        evidence_refs_json TEXT NOT NULL,
+        high_risk INTEGER NOT NULL DEFAULT 0 CHECK (high_risk IN (0, 1)),
+        gap_json TEXT,
+        is_tombstoned INTEGER NOT NULL DEFAULT 0 CHECK (is_tombstoned IN (0, 1)),
+        tombstoned_at TEXT,
+        pinned_versions_json TEXT NOT NULL,
+        payload_json TEXT,
+        redacted_fields_json TEXT NOT NULL,
+        UNIQUE (project_id, sequence),
+        UNIQUE (project_id, idempotency_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ledger_events_project_seq
+        ON ledger_events (project_id, sequence ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_ledger_events_project_time
+        ON ledger_events (project_id, timestamp DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_ledger_events_project_corr
+        ON ledger_events (project_id, correlation_id);
+
+      CREATE INDEX IF NOT EXISTS idx_ledger_events_project_filter
+        ON ledger_events (project_id, source, event_type, result);
+
+      CREATE TABLE IF NOT EXISTS ledger_corrections (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        event_id TEXT NOT NULL REFERENCES ledger_events(id),
+        idempotency_key TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        actor_kind TEXT NOT NULL CHECK (actor_kind IN ('owner', 'agent', 'supervisor', 'system', 'viewer')),
+        actor_display_name TEXT,
+        reason TEXT NOT NULL,
+        corrected_fields_json TEXT NOT NULL,
+        evidence_refs_json TEXT NOT NULL,
+        UNIQUE (project_id, idempotency_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ledger_corrections_project_event
+        ON ledger_corrections (project_id, event_id, timestamp ASC);
+
+      CREATE TABLE IF NOT EXISTS ledger_retention_policies (
+        project_id TEXT PRIMARY KEY,
+        retention_days INTEGER NOT NULL DEFAULT 365 CHECK (retention_days > 0),
+        updated_by TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_pruned_at TEXT,
+        tombstoned_event_count INTEGER NOT NULL DEFAULT 0 CHECK (tombstoned_event_count >= 0)
+      );
+
+      CREATE TABLE IF NOT EXISTS viewer_grants (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        scopes_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired')),
+        issued_by TEXT NOT NULL,
+        issued_at TEXT NOT NULL,
+        expires_at TEXT,
+        revoked_at TEXT,
+        revoked_by TEXT,
+        revoke_reason TEXT,
+        last_used_at TEXT,
+        idempotency_key TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_viewer_grants_project
+        ON viewer_grants (project_id, issued_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_viewer_grants_token_hash
+        ON viewer_grants (token_hash);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_viewer_grants_project_idem
+        ON viewer_grants (project_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS evaluation_rubrics (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        version INTEGER NOT NULL CHECK (version >= 1),
+        status TEXT NOT NULL CHECK (status IN ('draft', 'published', 'superseded')),
+        dimensions_json TEXT NOT NULL,
+        min_evidence_weight_percent INTEGER NOT NULL,
+        require_verified_outcome INTEGER NOT NULL CHECK (require_verified_outcome IN (0, 1)),
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        approved_by TEXT,
+        published_at TEXT,
+        ledger_event_id TEXT,
+        UNIQUE (project_id, role, version)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_evaluation_rubrics_project_role
+        ON evaluation_rubrics (project_id, role, version DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_evaluations (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        agent_profile_id TEXT NOT NULL,
+        agent_display_name TEXT NOT NULL,
+        binding_id TEXT,
+        role TEXT NOT NULL,
+        rubric_id TEXT NOT NULL,
+        rubric_version INTEGER NOT NULL,
+        period_start TEXT NOT NULL,
+        period_end TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('scored', 'insufficient_evidence', 'disputed', 'corrected')),
+        outcome_verification TEXT NOT NULL CHECK (outcome_verification IN ('verified', 'unverified', 'failed')),
+        evidence_coverage_percent REAL NOT NULL,
+        min_required_coverage_percent REAL NOT NULL,
+        excluded_dimensions_json TEXT NOT NULL,
+        raw_weighted_total REAL,
+        normalized_total_score REAL,
+        score_withheld_reason TEXT,
+        dimensions_json TEXT NOT NULL,
+        critical_incidents_json TEXT NOT NULL,
+        scoring_mode TEXT NOT NULL CHECK (scoring_mode IN ('deterministic', 'human_calibrated')),
+        calibration_note TEXT,
+        disputes_json TEXT NOT NULL DEFAULT '[]',
+        pinned_versions_json TEXT NOT NULL,
+        auto_permission_grant INTEGER NOT NULL DEFAULT 0 CHECK (auto_permission_grant = 0),
+        auto_reviewer_promotion INTEGER NOT NULL DEFAULT 0 CHECK (auto_reviewer_promotion = 0),
+        auto_personality_rewrite INTEGER NOT NULL DEFAULT 0 CHECK (auto_personality_rewrite = 0),
+        visibility TEXT NOT NULL DEFAULT 'owner_only' CHECK (visibility = 'owner_only'),
+        evaluated_at TEXT NOT NULL,
+        ledger_event_id TEXT,
+        idempotency_key TEXT,
+        original_snapshot_json TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_agent_evaluations_project_agent
+        ON agent_evaluations (project_id, agent_profile_id, evaluated_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_agent_evaluations_project_role
+        ON agent_evaluations (project_id, role, evaluated_at DESC);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_evaluations_project_idem
+        ON agent_evaluations (project_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS evaluation_corrections (
+        id TEXT PRIMARY KEY,
+        evaluation_id TEXT NOT NULL REFERENCES agent_evaluations(id),
+        project_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        previous_total_score REAL,
+        corrected_total_score REAL,
+        previous_status TEXT NOT NULL CHECK (previous_status IN ('scored', 'insufficient_evidence', 'disputed', 'corrected')),
+        corrected_status TEXT NOT NULL CHECK (corrected_status IN ('scored', 'insufficient_evidence', 'disputed', 'corrected')),
+        changed_dimensions_json TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        actor_kind TEXT NOT NULL CHECK (actor_kind IN ('owner', 'agent', 'supervisor', 'system', 'viewer')),
+        actor_display_name TEXT,
+        evidence_refs_json TEXT NOT NULL,
+        ledger_event_id TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (project_id, idempotency_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_evaluation_corrections_eval
+        ON evaluation_corrections (project_id, evaluation_id, created_at ASC);
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync, clock: () => number = Date.now): void {

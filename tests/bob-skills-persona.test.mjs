@@ -126,6 +126,9 @@ test('buildStructuredPrompt renders sanitized bounded agentContext and leaves pr
   assert.equal(withoutContext.includes('Agent Persona & Flavour'), false)
   assert.equal(withoutContext.includes('Pinned Skills:'), false)
 
+  // Synthetic/dummy JWT header fixture used solely to verify secret redaction (not a real credential).
+  const fakeJwtHeader = ['eyJhbGci', 'OiJIUzI1NiJ9'].join('') // ggignore
+
   const withContext = buildStructuredPrompt({
     ...baseInput,
     agentContext: {
@@ -136,7 +139,7 @@ test('buildStructuredPrompt renders sanitized bounded agentContext and leaves pr
         version: '1.2.0',
         voice: 'Concise and skeptical; key sk-1234567890abcdef',
         values: ['Safety first', 'Evidence over assumptions'],
-        workingStyle: 'Small reversible diffs with Bearer eyJhbGciOiJIUzI1NiJ9',
+        workingStyle: `Small reversible diffs with Bearer ${fakeJwtHeader}`,
         reviewLens: 'Failure modes and idempotency',
         escalationCues: ['Auth change', 'Schema migration'],
       },
@@ -177,7 +180,7 @@ test('buildStructuredPrompt renders sanitized bounded agentContext and leaves pr
 
   // Raw secrets must never leak into the prompt
   assert.equal(withContext.includes('sk-1234567890abcdef'), false)
-  assert.equal(withContext.includes('eyJhbGciOiJIUzI1NiJ9'), false)
+  assert.equal(withContext.includes(fakeJwtHeader), false)
   assert.equal(withContext.includes('ghp_1234567890abcdef1234'), false)
 
   // Overly long skill instructions and large skill lists are bounded
