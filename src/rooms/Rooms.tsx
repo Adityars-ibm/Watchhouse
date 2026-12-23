@@ -24,6 +24,7 @@ import {
 } from 'lucide-react'
 import type {
   DemoFeedbackItem,
+  DemoFeedbackKind,
   DesignRoomsSnapshot,
   DesignRoomView,
   EvidenceLink,
@@ -707,6 +708,227 @@ function RoomDetail({
   )
 }
 
+function DemoFeedbackForm({
+  room,
+  busy,
+  onSubmit,
+}: {
+  room: DesignRoomView
+  busy: boolean
+  onSubmit: (payload: {
+    authorId: string
+    role: string
+    kind: DemoFeedbackKind
+    summary: string
+    evidence: EvidenceLink[]
+    idempotencyKey: string
+  }) => Promise<boolean>
+}) {
+  const [authorId, setAuthorId] = useState('local-owner')
+  const [role, setRole] = useState('owner')
+  const [kind, setKind] = useState<DemoFeedbackKind>('task')
+  const [summary, setSummary] = useState('')
+  const [evidenceLabel, setEvidenceLabel] = useState('')
+  const [evidenceKind, setEvidenceKind] =
+    useState<EvidenceLink['kind']>('preview')
+  const [evidenceUri, setEvidenceUri] = useState('')
+  const [formError, setFormError] = useState('')
+  const [savedNotice, setSavedNotice] = useState('')
+
+  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const trimmedAuthor = authorId.trim()
+    const trimmedRole = role.trim()
+    const trimmedSummary = summary.trim()
+    const trimmedLabel = evidenceLabel.trim()
+    const trimmedUri = evidenceUri.trim()
+
+    if (!trimmedAuthor || /\s/.test(trimmedAuthor)) {
+      setFormError('Author ID is required and must not contain spaces.')
+      return
+    }
+    if (!trimmedRole || !trimmedSummary) {
+      setFormError('Role and feedback summary are required.')
+      return
+    }
+    if (trimmedUri && !safeEvidenceHref(trimmedUri)) {
+      setFormError('Evidence URL must start with https:// and contain no credentials.')
+      return
+    }
+    if (trimmedUri && !trimmedLabel) {
+      setFormError('Add a short label for the evidence link.')
+      return
+    }
+
+    const evidence: EvidenceLink[] = trimmedLabel
+      ? [
+          {
+            label: trimmedLabel,
+            kind: evidenceKind,
+            uri: trimmedUri || null,
+          },
+        ]
+      : []
+
+    setFormError('')
+    setSavedNotice('')
+    const ok = await onSubmit({
+      authorId: trimmedAuthor,
+      role: trimmedRole,
+      kind,
+      summary: trimmedSummary,
+      evidence,
+      idempotencyKey: crypto.randomUUID(),
+    })
+    if (!ok) {
+      setFormError('Could not record demo feedback. Check the error banner and try again.')
+      return
+    }
+    setSummary('')
+    setEvidenceLabel('')
+    setEvidenceUri('')
+    setSavedNotice(
+      kind === 'scope_change'
+        ? 'Scope change recorded. Spec gate reopened and re-demo required.'
+        : 'Demo feedback recorded.',
+    )
+  }
+
+  return (
+    <section className="rooms-card" aria-label="Record demo feedback">
+      <div className="rooms-stack">
+        <h3>
+          <AlertTriangle aria-hidden="true" />
+          Record demo feedback
+        </h3>
+        <form
+          className="rooms-stack"
+          style={{ gap: 10 }}
+          onSubmit={(e) => void handleSubmit(e)}
+        >
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+              gap: 10,
+            }}
+          >
+            <label style={{ display: 'grid', gap: 4 }}>
+              Author ID
+              <input
+                value={authorId}
+                onChange={(e) => setAuthorId(e.target.value)}
+                required
+                maxLength={64}
+                placeholder="local-owner"
+              />
+            </label>
+            <label style={{ display: 'grid', gap: 4 }}>
+              Role
+              <input
+                value={role}
+                onChange={(e) => setRole(e.target.value)}
+                required
+                maxLength={64}
+                placeholder="owner"
+              />
+            </label>
+            <label style={{ display: 'grid', gap: 4 }}>
+              Feedback kind
+              <select
+                value={kind}
+                onChange={(e) => setKind(e.target.value as DemoFeedbackKind)}
+              >
+                {(Object.keys(demoFeedbackLabels) as DemoFeedbackKind[]).map(
+                  (k) => (
+                    <option key={k} value={k}>
+                      {demoFeedbackLabels[k]}
+                    </option>
+                  ),
+                )}
+              </select>
+            </label>
+          </div>
+          {kind === 'scope_change' && (
+            <p className="notice" role="status" style={{ margin: 0 }}>
+              Scope change feedback reopens the spec gate, pauses dependent
+              implementation, and requires a re-demo.
+            </p>
+          )}
+          <label style={{ display: 'grid', gap: 4 }}>
+            Summary
+            <textarea
+              rows={3}
+              value={summary}
+              onChange={(e) => setSummary(e.target.value)}
+              required
+              maxLength={512}
+              placeholder="Describe the demo observation, defect, or scope change…"
+            />
+          </label>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+              gap: 10,
+            }}
+          >
+            <label style={{ display: 'grid', gap: 4 }}>
+              Evidence label (optional)
+              <input
+                value={evidenceLabel}
+                onChange={(e) => setEvidenceLabel(e.target.value)}
+                maxLength={120}
+                placeholder="Screenshot or preview check"
+              />
+            </label>
+            <label style={{ display: 'grid', gap: 4 }}>
+              Evidence kind
+              <select
+                value={evidenceKind}
+                onChange={(e) =>
+                  setEvidenceKind(e.target.value as EvidenceLink['kind'])
+                }
+              >
+                <option value="preview">Preview</option>
+                <option value="spec">Spec</option>
+                <option value="commit">Commit</option>
+                <option value="issue">Issue</option>
+                <option value="metric">Metric</option>
+                <option value="research">Research</option>
+              </select>
+            </label>
+            <label style={{ display: 'grid', gap: 4 }}>
+              Evidence URL (optional HTTPS)
+              <input
+                value={evidenceUri}
+                onChange={(e) => setEvidenceUri(e.target.value)}
+                placeholder="https://…"
+              />
+            </label>
+          </div>
+          {formError && (
+            <p role="alert" className="notice" style={{ margin: 0 }}>
+              {formError}
+            </p>
+          )}
+          {savedNotice && (
+            <p role="status" className="notice" style={{ margin: 0 }}>
+              {savedNotice}
+            </p>
+          )}
+          <div className="rooms-line">
+            <button className="btn primary" disabled={busy} type="submit">
+              {busy ? 'Recording…' : 'Record feedback'}
+            </button>
+            <small className="muted">Room: {room.workRef}</small>
+          </div>
+        </form>
+      </div>
+    </section>
+  )
+}
+
 function RoomsWorkspace({
   initialRoom,
   live,
@@ -728,6 +950,7 @@ function RoomsWorkspace({
   const [kindFilter, setKindFilter] = useState<MeetingRoomKind | 'all'>('all')
   const [selectedId, setSelectedId] = useState(initialRoom ?? '')
   const [agentNames, setAgentNames] = useState<AgentNameMap>({})
+  const [nowMs, setNowMs] = useState(Date.now)
   const current = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -776,11 +999,11 @@ function RoomsWorkspace({
   async function load(
     operation?: (signal: AbortSignal) => Promise<void>,
     nextProjectId = projectFilter,
-  ) {
+  ): Promise<boolean> {
     if (!live) {
       setData(loadRoomFixture(fixtureName))
       setError(null)
-      return
+      return true
     }
     current.current?.abort()
     const controller = new AbortController()
@@ -790,16 +1013,18 @@ function RoomsWorkspace({
     setError(null)
     try {
       await operation?.(signal)
-      if (signal.aborted) return
+      if (signal.aborted) return false
       const snapshot = await client.load(signal, nextProjectId || undefined)
-      if (signal.aborted) return
+      if (signal.aborted) return false
       setData(snapshot)
       setError(null)
+      return true
     } catch (err) {
-      if (signal.aborted) return
+      if (signal.aborted) return false
       const apiErr = err instanceof RoomsApiError ? err : new RoomsApiError(503)
       setData(null)
       setError(apiErr)
+      return false
     } finally {
       if (!signal.aborted) {
         current.current = null
@@ -820,6 +1045,16 @@ function RoomsWorkspace({
   const filtered = data ? filterRooms(data, projectFilter, kindFilter) : []
   const activeRoom =
     filtered.find((r) => r.id === selectedId) ?? filtered[0] ?? null
+  useEffect(() => {
+    if (!live || !activeRoom || !isBlindRound(activeRoom)) return
+    const msUntilDeadline = Date.parse(activeRoom.deadlineAt) - Date.now()
+    if (msUntilDeadline <= 0) return
+    const timer = setTimeout(
+      () => setNowMs(Date.now()),
+      Math.min(msUntilDeadline + 50, 30_000),
+    )
+    return () => clearTimeout(timer)
+  }, [live, activeRoom, nowMs])
   useEffect(() => {
     if (!live || busy || !activeRoom || !isBlindRound(activeRoom) ||
         !activeRoom.submissionStatuses.some(s=>!s.submitted)) return
@@ -1022,7 +1257,6 @@ function RoomsWorkspace({
                   <TeamWork key={activeRoom.id} room={activeRoom} />
                 )}
               {live &&
-                activeRoom.kind === 'planning' &&
                 !activeRoom.decision &&
                 !isDeadlocked(activeRoom) && (
                   <section className="rooms-card">
@@ -1031,7 +1265,7 @@ function RoomsWorkspace({
                         (s) => !s.submitted,
                       )
                       const pastDeadline =
-                        Date.parse(activeRoom.deadlineAt) <= Date.now()
+                        Date.parse(activeRoom.deadlineAt) <= nowMs
                       const canForceReveal = hasMissing && pastDeadline
                       return (
                         <div className="rooms-stack">
@@ -1058,6 +1292,13 @@ function RoomsWorkspace({
                               reveal. Force reveal unlocks after the deadline.
                             </p>
                           )}
+                          {canForceReveal && (
+                            <p className="notice" role="status" style={{ margin: 0 }}>
+                              Deadline has passed. Forcing reveal unlocks
+                              submitted responses and marks missing roles absent
+                              (never counted as agreement).
+                            </p>
+                          )}
                         </div>
                       )
                     })() : (
@@ -1080,6 +1321,7 @@ function RoomsWorkspace({
                             form.get('reason') ?? '',
                           ).trim()
                           if (!rationale) return
+                          const isPlanning = activeRoom.kind === 'planning'
                           void load(async (signal) => {
                             await client.recordDecision(
                               activeRoom.id,
@@ -1089,11 +1331,19 @@ function RoomsWorkspace({
                                 dissent: activeRoom.revealedPositions
                                   .filter((p) => p.stance !== 'accept')
                                   .map((p) => p.summary),
-                                issueTitle:
-                                  activeRoom.title === 'First planning meeting'
-                                    ? activeRoom.question.slice(0, 200)
-                                    : activeRoom.title,
-                                issueSummary: activeRoom.question.slice(0, 500),
+                                ...(isPlanning
+                                  ? {
+                                      issueTitle:
+                                        activeRoom.title ===
+                                        'First planning meeting'
+                                          ? activeRoom.question.slice(0, 200)
+                                          : activeRoom.title,
+                                      issueSummary: activeRoom.question.slice(
+                                        0,
+                                        500,
+                                      ),
+                                    }
+                                  : {}),
                                 actionItems:
                                   outcome === 'revise'
                                     ? [
@@ -1129,7 +1379,9 @@ function RoomsWorkspace({
                             disabled={busy || hasUnresolvedVeto(activeRoom)}
                             value="accept"
                           >
-                            Accept plan
+                            {activeRoom.kind === 'planning'
+                              ? 'Accept plan'
+                              : 'Accept decision'}
                           </button>
                           <button
                             className="btn"
@@ -1139,13 +1391,31 @@ function RoomsWorkspace({
                             Decline
                           </button>
                           <button className="btn" disabled={busy} value="defer">
-                            Defer planning
+                            {activeRoom.kind === 'planning'
+                              ? 'Defer planning'
+                              : 'Defer'}
                           </button>
                         </div>
                       </form>
                     )}
                   </section>
                 )}
+              {live && activeRoom.kind === 'demo' && (
+                <DemoFeedbackForm
+                  key={`demo-fb-${activeRoom.id}`}
+                  room={activeRoom}
+                  busy={busy}
+                  onSubmit={(payload) =>
+                    load(async (signal) => {
+                      await client.submitDemoFeedback(
+                        activeRoom.id,
+                        payload,
+                        signal,
+                      )
+                    })
+                  }
+                />
+              )}
             </div>
           )}
         </div>

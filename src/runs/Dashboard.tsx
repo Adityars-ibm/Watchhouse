@@ -1,18 +1,21 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import {
   Activity,
   Layers3,
   ListChecks,
+  RotateCw,
+  Search,
   Users,
   Eye,
   TriangleAlert,
 } from 'lucide-react'
-import { Pixel } from '../office/presentation.tsx'
+import { Dialog, Pixel } from '../office/presentation.tsx'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import type {
   BudgetUsage,
+  ControlRoomId,
   ProjectControlStatus,
   RunControlSnapshot,
   SupervisedRunView,
@@ -25,9 +28,70 @@ import {
   isTerminalRun,
   canRunControl,
   orderedActivity,
+  rooms,
 } from './validation.ts'
-import { allowed, type Intent, type Submission } from './client.ts'
+import {
+  allowed,
+  validSubmission,
+  type Intent,
+  type Submission,
+} from './client.ts'
 import { Controls, label, type BindingOption } from './Controls.tsx'
+
+type RunStateFilter =
+  | 'all'
+  | 'active'
+  | 'queued'
+  | 'completed'
+  | 'failed'
+  | 'blocked'
+
+const RUN_STATE_FILTERS: Array<{ id: RunStateFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'active', label: 'Active' },
+  { id: 'queued', label: 'Queued' },
+  { id: 'completed', label: 'Completed' },
+  { id: 'failed', label: 'Failed' },
+  { id: 'blocked', label: 'Blocked' },
+]
+
+function matchesRunStateFilter(
+  state: SupervisedRunView['state'],
+  filter: RunStateFilter,
+): boolean {
+  switch (filter) {
+    case 'all':
+      return true
+    case 'active':
+      return (
+        state === 'running' ||
+        state === 'waiting' ||
+        state === 'cancel_requested' ||
+        state === 'reconciling' ||
+        state === 'stalled' ||
+        state === 'unknown'
+      )
+    case 'queued':
+      return state === 'queued' || state === 'paused'
+    case 'completed':
+      return state === 'completed'
+    case 'failed':
+      return state === 'failed' || state === 'cancelled'
+    case 'blocked':
+      return state === 'blocked'
+  }
+}
+
+function canRetryRun(
+  project: ProjectControlStatus,
+  capabilities: RunControlSnapshot['capabilities'],
+  row: SupervisedRunView,
+): boolean {
+  return (
+    (row.state === 'failed' || row.state === 'cancelled') &&
+    canProjectControl(project, capabilities, 'dispatch')
+  )
+}
 
 const money = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -249,10 +313,12 @@ function Run({
   data,
   open,
   onOpenDetail,
+  onRetry,
 }: {
   row: SupervisedRunView
   p: ProjectControlStatus
   onOpenDetail: (runId: string) => void
+  onRetry?: (row: SupervisedRunView) => void
 } & Actions) {
   const profile = data.profiles.find((x) => x.profileId === row.profileId)
   const note =
@@ -373,8 +439,205 @@ function Run({
               {label(command)}
             </button>
           ))}
+        {onRetry && canRetryRun(p, data.capabilities, row) && (
+          <button
+            className="btn primary"
+            onClick={() => onRetry(row)}
+          >
+            <RotateCw aria-hidden="true" />
+            Retry / Re-dispatch
+          </button>
+        )}
       </div>
     </article>
+  )
+}
+
+function RetryDispatchDialog({
+  data,
+  run,
+  busy,
+  bindingOptions,
+  close,
+  send,
+}: {
+  data: RunControlSnapshot
+  run: SupervisedRunView
+  busy: boolean
+  bindingOptions: BindingOption[]
+  close: () => void
+  send: (req: Submission) => boolean
+}) {
+  const project = data.projects.find((p) => p.projectId === run.projectId)
+  const [error, setError] = useState('')
+  const [taskLabel, setTaskLabel] = useState(run.taskLabel)
+  const [bindingId, setBindingId] = useState(run.bindingId)
+  const [room, setRoom] = useState<string>(run.room ?? '')
+  const [isReviewTask, setIsReviewTask] = useState(run.isReviewTask)
+  const [spend, setSpend] = useState('')
+  const [tokensInput, setTokensInput] = useState('')
+
+  if (!project) return null
+
+  const optionMap = new Map<string, BindingOption>()
+  for (const option of bindingOptions) {
+    if (option.projectId === run.projectId) {
+      optionMap.set(option.bindingId, option)
+    }
+  }
+  if (!optionMap.has(run.bindingId)) {
+    optionMap.set(run.bindingId, {
+      bindingId: run.bindingId,
+      projectId: run.projectId,
+      label: run.bindingId,
+    })
+  }
+  const options = [...optionMap.values()]
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (busy) return
+    const trimmedLabel = taskLabel.trim()
+    const trimmedBinding = bindingId.trim()
+    const spendTrimmed = spend.trim()
+    const tokensTrimmed = tokensInput.trim()
+    const parsedSpend =
+      spendTrimmed === '' ? undefined : Number(spendTrimmed)
+    const parsedTokens =
+      tokensTrimmed === '' ? undefined : Number(tokensTrimmed)
+    if (
+      parsedSpend !== undefined &&
+      (!Number.isFinite(parsedSpend) || parsedSpend < 0)
+    ) {
+      setError('Estimated USD must be a non-negative number.')
+      return
+    }
+    if (
+      parsedTokens !== undefined &&
+      (!Number.isSafeInteger(parsedTokens) || parsedTokens < 0)
+    ) {
+      setError('Estimated tokens must be a non-negative whole number.')
+      return
+    }
+    const request: Submission = {
+      kind: 'dispatch',
+      projectId: run.projectId,
+      body: {
+        projectId: run.projectId,
+        idempotencyKey: crypto.randomUUID(),
+        taskLabel: trimmedLabel,
+        bindingId: trimmedBinding,
+        room: (room as ControlRoomId) || null,
+        isReviewTask,
+        ...(parsedSpend !== undefined
+          ? { estimatedSpendUsd: parsedSpend }
+          : {}),
+        ...(parsedTokens !== undefined
+          ? { estimatedTokens: parsedTokens }
+          : {}),
+      },
+    }
+    if (!validSubmission(data, request)) {
+      setError(
+        'Check required fields, current permissions, and remaining project budget.',
+      )
+      return
+    }
+    setError('')
+    if (send(request)) close()
+  }
+
+  return (
+    <Dialog title="Retry / Re-dispatch run" close={close}>
+      <div>
+        <b>
+          {project.projectName} · {run.taskLabel}
+        </b>
+        <p>
+          Original run <code>{run.runId}</code> ({label(run.state)}) stays in
+          history. Confirming dispatches a new attempt with a fresh idempotency
+          key.
+        </p>
+      </div>
+      <form className="stack" onSubmit={handleSubmit}>
+        <label>
+          Agent / Binding
+          <select
+            value={bindingId}
+            required
+            onChange={(e) => setBindingId(e.target.value)}
+          >
+            {options.map((option) => (
+              <option key={option.bindingId} value={option.bindingId}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Task label
+          <input
+            value={taskLabel}
+            onChange={(e) => setTaskLabel(e.target.value)}
+            required
+            maxLength={140}
+            placeholder="Short label without prompts or secrets"
+          />
+        </label>
+        <div className="rc-pair">
+          <label>
+            Estimated USD (optional)
+            <input
+              type="number"
+              min={0}
+              step="any"
+              value={spend}
+              onChange={(e) => setSpend(e.target.value)}
+              placeholder="0"
+            />
+          </label>
+          <label>
+            Estimated tokens (optional)
+            <input
+              type="number"
+              min={0}
+              step={1}
+              value={tokensInput}
+              onChange={(e) => setTokensInput(e.target.value)}
+              placeholder="0"
+            />
+          </label>
+        </div>
+        <label>
+          Room
+          <select value={room} onChange={(e) => setRoom(e.target.value)}>
+            <option value="">Unlocated</option>
+            {rooms.map((r) => (
+              <option key={r} value={r}>
+                {label(r)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="rc-check">
+          <input
+            type="checkbox"
+            checked={isReviewTask}
+            onChange={(e) => setIsReviewTask(e.target.checked)}
+          />{' '}
+          Review task
+        </label>
+        {error && <p role="alert">{error}</p>}
+        <div className="row spread">
+          <button type="button" className="btn" onClick={close}>
+            Cancel
+          </button>
+          <button className="btn primary" disabled={busy}>
+            {busy ? 'Dispatching…' : 'Confirm re-dispatch'}
+          </button>
+        </div>
+      </form>
+    </Dialog>
   )
 }
 
@@ -488,6 +751,10 @@ export function Dashboard({
   onOpenControl?: (intent: Intent) => void
 }) {
   const [localIntent, setLocalIntent] = useState<Intent | null>(null)
+  const [retryRun, setRetryRun] = useState<SupervisedRunView | null>(null)
+  const [projectFilter, setProjectFilter] = useState('')
+  const [stateFilter, setStateFilter] = useState<RunStateFilter>('all')
+  const [searchQuery, setSearchQuery] = useState('')
   const open = onOpenControl ?? setLocalIntent
   const intent = onOpenControl ? null : localIntent
   const close = () => setLocalIntent(null)
@@ -495,6 +762,30 @@ export function Dashboard({
   useEffect(() => {
     if (invalidIntent) close()
   }, [invalidIntent])
+  const projectById = new Map(data.projects.map((p) => [p.projectId, p]))
+  const profileById = new Map(data.profiles.map((p) => [p.profileId, p]))
+  const projectScopedRuns = data.runs.filter(
+    (row) => !projectFilter || row.projectId === projectFilter,
+  )
+  const needle = searchQuery.trim().toLowerCase()
+  const filteredRuns = projectScopedRuns.filter((row) => {
+    if (!matchesRunStateFilter(row.state, stateFilter)) return false
+    if (!needle) return true
+    const project = projectById.get(row.projectId)
+    const profile = profileById.get(row.profileId)
+    return [
+      row.taskLabel,
+      row.runId,
+      row.bindingId,
+      row.assignmentId,
+      row.blocker,
+      row.lastToolSummary,
+      row.room,
+      project?.projectName,
+      profile?.name,
+    ].some((value) => value?.toLowerCase().includes(needle))
+  })
+  const hasFilters = Boolean(projectFilter || stateFilter !== 'all' || needle)
   const observer =
     !data.capabilities.runControl ||
     (!!data.projects.length && data.projects.every((p) => !p.autonomyLevel))
@@ -518,14 +809,121 @@ export function Dashboard({
             {!data.projects.length && <p>No visible projects.</p>}
           </div>
           <section className="rc-panel rc-table">
-            <h2>
-              <ListChecks />
-              Supervised runs <small>{data.runs.length}</small>
-            </h2>
-            {data.runs.map((row) => {
-              const project = data.projects.find(
-                (p) => p.projectId === row.projectId,
-              )
+            <div className="rc-line" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+              <h2>
+                <ListChecks />
+                Supervised runs{' '}
+                <small>
+                  {hasFilters
+                    ? `${filteredRuns.length} of ${data.runs.length}`
+                    : data.runs.length}
+                </small>
+              </h2>
+              {hasFilters && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ minHeight: 30, padding: '4px 10px', fontSize: 12 }}
+                  onClick={() => {
+                    setProjectFilter('')
+                    setStateFilter('all')
+                    setSearchQuery('')
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: 8,
+                marginTop: 10,
+                marginBottom: 12,
+              }}
+            >
+              {data.projects.length > 0 && (
+                <select
+                  aria-label="Filter runs by project"
+                  value={projectFilter}
+                  onChange={(e) => setProjectFilter(e.target.value)}
+                  style={{
+                    width: 'auto',
+                    minWidth: 160,
+                    height: 36,
+                    padding: '0 12px',
+                    borderRadius: 8,
+                  }}
+                >
+                  <option value="">All projects</option>
+                  {data.projects.map((p) => (
+                    <option key={p.projectId} value={p.projectId}>
+                      {p.projectName}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <div
+                style={{
+                  position: 'relative',
+                  flex: '1 1 200px',
+                  minWidth: 180,
+                }}
+              >
+                <Search
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    left: 10,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    width: 14,
+                    height: 14,
+                    color: 'var(--secondary)',
+                    pointerEvents: 'none',
+                  }}
+                />
+                <input
+                  type="search"
+                  aria-label="Search runs"
+                  placeholder="Search task, run, agent…"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  style={{
+                    height: 36,
+                    paddingLeft: 32,
+                    paddingRight: 10,
+                    borderRadius: 8,
+                  }}
+                />
+              </div>
+              <div
+                className="rooms-kind-filters"
+                role="group"
+                aria-label="Filter runs by state"
+              >
+                {RUN_STATE_FILTERS.map((f) => {
+                  const count = projectScopedRuns.filter((r) =>
+                    matchesRunStateFilter(r.state, f.id),
+                  ).length
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className="rooms-pill"
+                      aria-pressed={stateFilter === f.id}
+                      onClick={() => setStateFilter(f.id)}
+                    >
+                      {f.label} ({count})
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+            {filteredRuns.map((row) => {
+              const project = projectById.get(row.projectId)
               if (!project) return null
               return (
                 <Run
@@ -533,10 +931,14 @@ export function Dashboard({
                   p={project}
                   {...{ row, data, open }}
                   onOpenDetail={onOpenRunDetail}
+                  onRetry={setRetryRun}
                 />
               )
             })}
             {!data.runs.length && <p className="empty">No runs reported.</p>}
+            {data.runs.length > 0 && !filteredRuns.length && (
+              <p className="empty">No runs match the current filters.</p>
+            )}
           </section>
         </div>
         <div className="rc-side">
@@ -554,6 +956,16 @@ export function Dashboard({
           send={(req) => {
             if (send(req)) close()
           }}
+        />
+      )}
+      {retryRun && (
+        <RetryDispatchDialog
+          data={data}
+          run={retryRun}
+          busy={busy}
+          bindingOptions={bindingOptions}
+          close={() => setRetryRun(null)}
+          send={send}
         />
       )}
     </>

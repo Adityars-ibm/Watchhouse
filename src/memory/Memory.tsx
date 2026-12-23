@@ -31,7 +31,12 @@ import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { Panel } from './Panel'
 import { ApiError, httpsUrl } from './shared'
-import { createPrivateNote, loadLive, type Scope } from './client'
+import {
+  createPrivateNote,
+  loadLive,
+  resolveDriftConflict,
+  type Scope,
+} from './client'
 import {
   buildRecall,
   expiresAtMs,
@@ -98,7 +103,20 @@ function Citation({ source }: { source: MemorySourceRef }) {
     </span>
   )
 }
-function Drift({ conflict: d }: { conflict: DriftConflict }) {
+function Drift({
+  conflict: d,
+  live,
+  resolving,
+  error,
+  onResolve,
+}: {
+  conflict: DriftConflict
+  live: boolean
+  resolving?: boolean
+  error?: string
+  onResolve?: (conflictId: string) => void
+}) {
+  const resolved = d.status === 'resolved'
   return (
     <article className="mem-card mem-drift">
       <div className="mem-line">
@@ -109,7 +127,33 @@ function Drift({ conflict: d }: { conflict: DriftConflict }) {
           align="left"
           content="Observed code behavior differs from the approved spec. Drift stays flagged as unresolved until a reviewer updates either the code or the spec."
         />
-        <span className="mem-tag mem-warning">Unresolved</span>
+        <span
+          className={
+            'mem-tag ' + (resolved ? 'mem-reviewed' : 'mem-warning')
+          }
+        >
+          {resolved ? 'Resolved' : 'Unresolved'}
+        </span>
+        {!resolved && onResolve && (
+          <button
+            type="button"
+            className="btn"
+            style={{
+              marginLeft: 'auto',
+              minHeight: 30,
+              padding: '4px 10px',
+              fontSize: 12,
+            }}
+            disabled={resolving}
+            onClick={() => onResolve(d.id)}
+          >
+            {resolving
+              ? 'Resolving…'
+              : live
+                ? 'Mark resolved'
+                : 'Preview resolve'}
+          </button>
+        )}
       </div>
       <h2>{d.title}</h2>
       <MarkdownBlock content={d.summary} />
@@ -123,6 +167,11 @@ function Drift({ conflict: d }: { conflict: DriftConflict }) {
           <Citation source={d.approvedSpecRef} />
         </div>
       </div>
+      {error && (
+        <p role="alert" className="mem-caution" style={{ marginTop: 10 }}>
+          {error}
+        </p>
+      )}
     </article>
   )
 }
@@ -314,12 +363,18 @@ function Results({
   layer,
   live,
   agentInfo,
+  resolvingDriftId,
+  driftError,
+  onResolveDrift,
 }: {
   result: Result
   scope: Scope
   layer: string
   live: boolean
   agentInfo: Map<string, AgentInfo>
+  resolvingDriftId: string | null
+  driftError: { id: string; message: string } | null
+  onResolveDrift: (conflictId: string) => void
 }) {
   const { data, receivedAt } = result
   const snapshotMs = Date.parse(
@@ -349,6 +404,9 @@ function Results({
   const conflicts = scoped.driftConflicts.filter(
     (d) => d.status === 'unresolved',
   )
+  const resolvedConflicts = scoped.driftConflicts.filter(
+    (d) => d.status === 'resolved',
+  )
   const nextExpiry = all.reduce(
     (ms, r) => (expiresAtMs(r) > nowMs ? Math.min(ms, expiresAtMs(r)) : ms),
     Infinity,
@@ -376,8 +434,27 @@ function Results({
         )}
       </div>
       {conflicts.map((d) => (
-        <Drift key={d.id} conflict={d} />
+        <Drift
+          key={d.id}
+          conflict={d}
+          live={live}
+          resolving={resolvingDriftId === d.id}
+          error={driftError?.id === d.id ? driftError.message : undefined}
+          onResolve={onResolveDrift}
+        />
       ))}
+      {resolvedConflicts.length > 0 && (
+        <details className="mem-card" style={{ marginBottom: 16 }}>
+          <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+            Resolved drift ({resolvedConflicts.length})
+          </summary>
+          <div className="mem-stack" style={{ marginTop: 12 }}>
+            {resolvedConflicts.map((d) => (
+              <Drift key={d.id} conflict={d} live={live} />
+            ))}
+          </div>
+        </details>
+      )}
       <div className={reports.length ? 'mem-columns' : ''}>
         <div className="mem-stack">
           {rows.map((r) => (
@@ -587,6 +664,69 @@ function Browser({
   const [error, setError] = useState('')
   const [authRequired, setAuthRequired] = useState(false)
   const [result, setResult] = useState<Result | null>(null)
+  const [resolvingDriftId, setResolvingDriftId] = useState<string | null>(null)
+  const [driftError, setDriftError] = useState<{
+    id: string
+    message: string
+  } | null>(null)
+  const driftAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => () => driftAbortRef.current?.abort(), [])
+  async function handleResolveDrift(conflictId: string) {
+    if (resolvingDriftId) return
+    setDriftError(null)
+    if (!live) {
+      setResult((prev) => {
+        if (!prev || !('driftConflicts' in prev.data)) return prev
+        return {
+          ...prev,
+          data: {
+            ...prev.data,
+            driftConflicts: prev.data.driftConflicts.map((d) =>
+              d.id === conflictId ? { ...d, status: 'resolved' } : d,
+            ),
+          },
+        }
+      })
+      return
+    }
+    driftAbortRef.current?.abort()
+    const controller = new AbortController()
+    driftAbortRef.current = controller
+    setResolvingDriftId(conflictId)
+    try {
+      const updated = await resolveDriftConflict(conflictId, controller.signal)
+      if (controller.signal.aborted) return
+      setResult((prev) => {
+        if (!prev || !('driftConflicts' in prev.data)) return prev
+        return {
+          ...prev,
+          data: {
+            ...prev.data,
+            driftConflicts: prev.data.driftConflicts.map((d) =>
+              d.id === updated.id ? updated : d,
+            ),
+          },
+        }
+      })
+      change({ ...scope })
+    } catch (err) {
+      if (controller.signal.aborted) return
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthRequired(true)
+        setError(err.message)
+      } else {
+        setDriftError({
+          id: conflictId,
+          message:
+            err instanceof ApiError
+              ? err.message
+              : 'Unable to resolve drift conflict.',
+        })
+      }
+    } finally {
+      if (!controller.signal.aborted) setResolvingDriftId(null)
+    }
+  }
   function change(next: Scope) {
     setResult(null)
     setError('')
@@ -688,6 +828,59 @@ function Browser({
       : []
   return (
     <div className="mem-browser">
+      <style>{`
+        .mem-controls select:not([multiple]):not([size]) {
+          -webkit-appearance: none;
+          -moz-appearance: none;
+          appearance: none;
+          padding: 0 32px 0 12px;
+          height: 42px;
+          line-height: 40px;
+          vertical-align: middle;
+          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a4abb9' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+          background-repeat: no-repeat;
+          background-position: right 10px center;
+          background-size: 14px 14px;
+        }
+        .mem-controls select:not([multiple]):not([size])::picker-icon {
+          display: none;
+          content: none;
+        }
+        .mem-card .wh-markdown h1 {
+          font-size: 16px;
+          line-height: 1.35;
+          margin: 12px 0 6px;
+          font-weight: 650;
+        }
+        .mem-card .wh-markdown h2 {
+          font-size: 14.5px;
+          line-height: 1.35;
+          margin: 10px 0 5px;
+          font-weight: 620;
+        }
+        .mem-card .wh-markdown h3,
+        .mem-card .wh-markdown h4 {
+          font-size: 13.5px;
+          line-height: 1.35;
+          margin: 8px 0 4px;
+          font-weight: 600;
+        }
+        .mem-card .wh-markdown p {
+          margin: 6px 0;
+        }
+        .mem-card .wh-markdown ul,
+        .mem-card .wh-markdown ol {
+          margin: 6px 0;
+          padding-left: 18px;
+        }
+        .mem-card .wh-markdown pre {
+          overflow-x: auto;
+          padding: 10px 12px;
+          border-radius: 8px;
+          background: #111318;
+          border: 1px solid var(--edge);
+        }
+      `}</style>
       {live && !scope.recall && scope.projectId && projects.length > 0 && !error && (
         <ReviewHistory
           key={'review-' + scope.projectId}
@@ -868,6 +1061,9 @@ function Browser({
           layer={layer}
           live={live}
           agentInfo={agentInfo}
+          resolvingDriftId={resolvingDriftId}
+          driftError={driftError}
+          onResolveDrift={(id) => void handleResolveDrift(id)}
         />
       )}
     </div>

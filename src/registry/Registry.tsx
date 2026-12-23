@@ -504,25 +504,34 @@ function Workspace({
                     label="Shadow vs Active review mode"
                     content="Shadow reviewers leave advisory notes with no vote. Active reviewers count toward the 2 independent approvals required for non-fast-path PRs."
                   />
-                  {!dirty && (
-                    <>
-                      {b.reviewMode === 'shadow' && !blocked(b) && (
-                        <button
-                          disabled={busy}
-                          onClick={() =>
-                            confirm({ kind: 'promote', binding: b })
-                          }
-                        >
-                          Promote
-                        </button>
-                      )}
-                      <button
-                        disabled={busy}
-                        onClick={() => confirm({ kind: 'retire', binding: b })}
-                      >
-                        Retire
-                      </button>
-                    </>
+                  {b.reviewMode === 'shadow' && !blocked(b) && (
+                    <button
+                      disabled={busy || dirty}
+                      title={
+                        dirty
+                          ? 'Apply or reset staged draft changes before promoting'
+                          : undefined
+                      }
+                      onClick={() => confirm({ kind: 'promote', binding: b })}
+                    >
+                      Promote
+                    </button>
+                  )}
+                  <button
+                    disabled={busy || dirty}
+                    title={
+                      dirty
+                        ? 'Apply or reset staged draft changes before retiring'
+                        : undefined
+                    }
+                    onClick={() => confirm({ kind: 'retire', binding: b })}
+                  >
+                    Retire
+                  </button>
+                  {dirty && (
+                    <small style={{ color: 'var(--secondary)' }}>
+                      Apply or reset draft to promote/retire
+                    </small>
                   )}
                 </div>
               </article>

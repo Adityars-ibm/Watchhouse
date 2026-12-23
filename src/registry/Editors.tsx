@@ -40,6 +40,100 @@ export const title = (v: string) =>
     ? v.toUpperCase()
     : v.replaceAll('_', ' ').replace(/^./, (x) => x.toUpperCase())
 
+const CANONICAL_ACTIONS = [
+  'observe',
+  'plan',
+  'implement',
+  'review',
+  'publish',
+  'queue',
+] as const
+const actionDescriptions: Record<string, string> = {
+  observe: 'Read-only status and telemetry',
+  plan: 'Create specs, design rooms, and plans',
+  implement: 'Edit code and run tests',
+  review: 'Review changes and record verdicts',
+  publish: 'Open draft GitHub issues and PRs',
+  queue: 'Queue follow-up tasks and work items',
+}
+function uniqueStrings(items: readonly string[]) {
+  return [...new Set(items.filter(Boolean))]
+}
+function ActionCheckboxes({
+  label,
+  options,
+  selected,
+  onChange,
+  projectAllowed,
+  helper,
+}: {
+  label: string
+  options: readonly string[]
+  selected: readonly string[]
+  onChange: (next: string[]) => void
+  projectAllowed?: readonly string[]
+  helper?: ReactNode
+}) {
+  const allowedSet = projectAllowed ? new Set(projectAllowed) : null
+  return (
+    <fieldset>
+      <legend>{label}</legend>
+      {helper && (
+        <p className="empty" style={{ marginTop: 0, marginBottom: 8 }}>
+          {helper}
+        </p>
+      )}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+          gap: 6,
+        }}
+      >
+        {options.map((action) => {
+          const checked = selected.includes(action)
+          const exceedsProject = Boolean(
+            allowedSet && !allowedSet.has(action),
+          )
+          return (
+            <label
+              key={action}
+              className="rg-choice"
+              style={{
+                margin: 0,
+                alignItems: 'flex-start',
+                opacity: exceedsProject && !checked ? 0.55 : 1,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={checked}
+                disabled={exceedsProject && !checked}
+                onChange={(e) => {
+                  const next = e.target.checked
+                    ? uniqueStrings([...selected, action])
+                    : selected.filter((a) => a !== action)
+                  onChange(next)
+                }}
+              />
+              <span>
+                {title(action)}
+                {actionDescriptions[action] && (
+                  <small>{actionDescriptions[action]}</small>
+                )}
+                {exceedsProject && checked && (
+                  <small style={{ color: '#ffb197' }}>
+                    Exceeds project allowed actions
+                  </small>
+                )}
+              </span>
+            </label>
+          )
+        })}
+      </div>
+    </fieldset>
+  )
+}
 function Field({
   name,
   label,
@@ -47,6 +141,8 @@ function Field({
   optional,
   numeric,
   max,
+  step,
+  placeholder,
   reference,
   multi,
   locked,
@@ -57,6 +153,8 @@ function Field({
   optional?: boolean
   numeric?: boolean
   max?: number
+  step?: number | 'any'
+  placeholder?: string
   reference?: boolean
   multi?: boolean
   locked?: boolean
@@ -66,6 +164,7 @@ function Field({
     defaultValue: value,
     required: !optional,
     readOnly: locked,
+    placeholder,
   }
   return (
     <label>
@@ -78,7 +177,14 @@ function Field({
           type={numeric ? 'number' : 'text'}
           min={numeric ? 0 : undefined}
           max={max}
-          step={numeric && name === 'maxSpendUsd' ? 'any' : undefined}
+          step={
+            step ??
+            (numeric && name === 'maxSpendUsd'
+              ? 'any'
+              : numeric && name === 'maxTokens'
+                ? 1
+                : undefined)
+          }
           autoComplete="off"
           spellCheck={!reference}
           onChange={(e) => {
@@ -176,6 +282,9 @@ function ProjectForm({
     (item?.credentialRefs ?? []).map((ref, key) => ({ ref, key })),
   )
   const limits = item?.limits
+  const initialActions = limits?.allowedActions ?? ['observe']
+  const actionOptions = uniqueStrings([...CANONICAL_ACTIONS, ...initialActions])
+  const [selectedActions, setSelectedActions] = useState<string[]>(initialActions)
   return (
     <Form
       submit={(data) => {
@@ -190,7 +299,9 @@ function ProjectForm({
             maxTokens: Number(get('maxTokens')),
             maxSpendUsd: Number(get('maxSpendUsd')),
             maxConcurrentRuns: Number(get('runs')),
-            allowedActions: list(get('actions')),
+            allowedActions: actionOptions.filter((a) =>
+              selectedActions.includes(a),
+            ),
             requiredEvidence: list(get('evidence')),
           },
           credentialRefs: refs.map(({ key }) => ({
@@ -256,19 +367,22 @@ function ProjectForm({
         label="Concurrent runs"
         value={limits?.maxConcurrentRuns ?? 1}
       />
-      <Field
-        name="actions"
-        label="Allowed actions (comma separated)"
-        optional
-        value={limits?.allowedActions.join(', ') ?? 'observe'}
+      <ActionCheckboxes
+        label="Allowed actions"
+        options={actionOptions}
+        selected={selectedActions}
+        onChange={setSelectedActions}
+        helper={
+          <>
+            <HelpTip
+              label="Allowed actions"
+              content="Grants control what this project may do: observe, plan, implement, review, publish (draft GitHub issues/PRs), and queue. Bindings can narrow these grants but never widen them."
+            />{' '}
+            Select the grants this project allows. Bindings can narrow grants
+            but never widen them.
+          </>
+        }
       />
-      <p className="empty">
-        <HelpTip
-          label="Allowed actions"
-          content="Grants control what this project may do: observe, plan, implement, review, publish (draft GitHub issues/PRs), and queue. Bindings can narrow these grants but never widen them."
-        />{' '}
-        Common grants: observe, plan, implement, review, publish, queue.
-      </p>
       <Field
         name="evidence"
         label="Required evidence (comma separated)"
@@ -491,12 +605,25 @@ function BindingForm({
   const f = b?.flavour,
     i = b?.isolation
   const [restricted, restrict] = useState(!!f?.restrictActionsTo)
+  const [selectedProjectId, setSelectedProjectId] = useState(
+    b?.projectId ?? draft.projects[0]?.id ?? '',
+  )
+  const [restrictedActions, setRestrictedActions] = useState<string[]>(
+    f?.restrictActionsTo ?? [],
+  )
+  const [capError, setCapError] = useState('')
   const [role, setRole] = useState<string>(
     b?.role ?? draft.profiles[0]?.defaultRole,
   )
   const [profileId, setProfile] = useState(
     b?.profileId ?? draft.profiles[0]?.id,
   )
+  const selectedProject = draft.projects.find((p) => p.id === selectedProjectId)
+  const bindingActionOptions = uniqueStrings([
+    ...(selectedProject?.limits.allowedActions ?? CANONICAL_ACTIONS),
+    ...(f?.restrictActionsTo ?? []),
+    ...restrictedActions,
+  ])
   const profile = draft.profiles.find((p) => p.id === profileId)
   const shadow =
     b?.reviewMode === 'shadow' ||
@@ -505,6 +632,29 @@ function BindingForm({
     <Form
       submit={(data) => {
         const get = (k: string) => read(data, k)
+        const rawSpend = get('maxSpendUsd')
+        const rawTokens = get('maxTokens')
+        const spendNum = rawSpend === '' ? undefined : Number(rawSpend)
+        const tokenNum = rawTokens === '' ? undefined : Number(rawTokens)
+        if (
+          spendNum !== undefined &&
+          (!Number.isFinite(spendNum) || spendNum <= 0)
+        ) {
+          setCapError(
+            'Spend cap must be a positive USD amount, or leave blank to inherit the project limit.',
+          )
+          return
+        }
+        if (
+          tokenNum !== undefined &&
+          (!Number.isSafeInteger(tokenNum) || tokenNum <= 0)
+        ) {
+          setCapError(
+            'Token cap must be a positive whole number, or leave blank to inherit the project limit.',
+          )
+          return
+        }
+        setCapError('')
         const value: ProjectBindingConfig = {
           bindingId: get('id'),
           projectId: get('project'),
@@ -529,13 +679,15 @@ function BindingForm({
               : f?.reversibleOnly !== undefined
                 ? { reversibleOnly: false }
                 : {}),
-            ...(restricted ? { restrictActionsTo: list(get('actions')) } : {}),
-            ...(Number(get('maxSpendUsd')) > 0
-              ? { maxSpendUsd: Number(get('maxSpendUsd')) }
+            ...(restricted
+              ? {
+                  restrictActionsTo: bindingActionOptions.filter((a) =>
+                    restrictedActions.includes(a),
+                  ),
+                }
               : {}),
-            ...(Number(get('maxTokens')) > 0
-              ? { maxTokens: Number(get('maxTokens')) }
-              : {}),
+            ...(spendNum !== undefined ? { maxSpendUsd: spendNum } : {}),
+            ...(tokenNum !== undefined ? { maxTokens: tokenNum } : {}),
           },
           isolation: {
             boundaryId: get('boundary'),
@@ -554,7 +706,12 @@ function BindingForm({
       <div className="rg-pair">
         <label>
           Project
-          <select name="project" defaultValue={b?.projectId} required>
+          <select
+            name="project"
+            value={selectedProjectId}
+            required
+            onChange={(e) => setSelectedProjectId(e.target.value)}
+          >
             {draft.projects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
@@ -705,28 +862,54 @@ function BindingForm({
         Restrict actions
       </label>
       {restricted && (
-        <Field
-          name="actions"
-          optional
-          label="Allowed subset (blank denies all)"
-          value={f?.restrictActionsTo?.join(', ')}
+        <ActionCheckboxes
+          label="Allowed subset"
+          options={bindingActionOptions}
+          selected={restrictedActions}
+          onChange={setRestrictedActions}
+          projectAllowed={selectedProject?.limits.allowedActions}
+          helper="Select the permitted subset for this binding. Leaving all unchecked denies all actions."
         />
       )}
-      <p>Leave caps blank (or 0) to inherit project limits.</p>
+      <p>
+        Leave blank to inherit project limits. Enter a positive number to set a
+        tighter cap for this binding.
+      </p>
+      {f?.maxSpendUsd === 0 && (
+        <p className="notice" role="status">
+          Previous saved spend cap was 0; leaving it blank inherits the project
+          limit.
+        </p>
+      )}
+      {capError && (
+        <p role="alert" className="notice">
+          {capError}
+        </p>
+      )}
       <div className="rg-pair">
         <Field
           name="maxSpendUsd"
           numeric
           optional
+          step="any"
           label="Spend cap (USD)"
-          value={f?.maxSpendUsd}
+          placeholder="Inherit project limit"
+          value={
+            f?.maxSpendUsd !== undefined && f.maxSpendUsd > 0
+              ? f.maxSpendUsd
+              : ''
+          }
         />
         <Field
           name="maxTokens"
           numeric
           optional
+          step={1}
           label="Token cap"
-          value={f?.maxTokens}
+          placeholder="Inherit project limit"
+          value={
+            f?.maxTokens !== undefined && f.maxTokens > 0 ? f.maxTokens : ''
+          }
         />
       </div>
       <h3>
