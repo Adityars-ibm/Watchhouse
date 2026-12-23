@@ -358,9 +358,11 @@ test('prepareBobWorkspace redacts secrets in memory recall, identity, and skill 
   const workspaceRoot = mkdtempSync(join(tmpdir(), 'bob-ws-secrets-'))
   t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }))
 
+  // Synthetic/dummy fixtures used solely to verify secret redaction (not real credentials).
   const fakeOpenAi = 'sk-1234567890abcdef1234'
   const fakeGh = 'ghp_ABCDEFGHIJKLMN123456'
-  const fakeBearer = 'Bearer eyJhbGciOiJIUzI1NiJ9.secret'
+  const fakeJwtHeader = ['eyJhbGci', 'OiJIUzI1NiJ9'].join('') // ggignore
+  const fakeBearer = `Bearer ${fakeJwtHeader}.secret` // ggignore
 
   const prepared = prepareBobWorkspace({
     workspaceRoot,
@@ -408,7 +410,7 @@ test('prepareBobWorkspace redacts secrets in memory recall, identity, and skill 
   for (const content of [recall, identity, skill]) {
     assert.doesNotMatch(content, new RegExp(fakeOpenAi))
     assert.doesNotMatch(content, new RegExp(fakeGh))
-    assert.doesNotMatch(content, /eyJhbGciOiJIUzI1NiJ9/)
+    assert.doesNotMatch(content, new RegExp(fakeJwtHeader))
     assert.match(content, /\[redacted\]/)
   }
 })

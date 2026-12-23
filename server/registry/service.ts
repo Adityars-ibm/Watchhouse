@@ -16,6 +16,11 @@ import type {
   SkillRef,
 } from '../../contracts/registry-v1.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
+import {
+  buildIdempotencyKey,
+  buildPinnedVersions,
+  type LedgerService,
+} from '../governance/ledger-service.ts'
 import { evaluateRegistryPolicy } from './policy.ts'
 import {
   RegistryRequestError,
@@ -77,6 +82,7 @@ export type RegistryServiceOptions = {
   store: RegistryStore
   getDiscoveredAgents?: () => DiscoveredDamAgent[]
   clock?: () => number
+  ledger?: LedgerService
 }
 
 export type RegistryService = {
@@ -206,7 +212,7 @@ function sanitizeDiscoveredAgent(
 }
 
 export function createRegistryService(options: RegistryServiceOptions): RegistryService {
-  const { store, clock = Date.now } = options
+  const { store, clock = Date.now, ledger } = options
 
   function getMergedDiscoveredAgents(bindings: ProjectBindingConfig[]): DiscoveredDamAgent[] {
     const raw = options.getDiscoveredAgents?.() ?? []
@@ -267,16 +273,27 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
         continue
       }
 
+      const projectActiveBindings = request.bindings.filter(
+        (b) => b.projectId === project.id && b.status !== 'retired',
+      )
+      const isLocalOrSandboxPilot =
+        projectActiveBindings.length === 0 ||
+        projectActiveBindings.every((b) => b.isolation.workspaceType === 'sandbox')
+      const requiresCredentialRefs =
+        !isLocalOrSandboxPilot || Boolean(before && before.credentialRefs.length > 0)
+      const missingCreds = project.credentialRefs.length === 0 && requiresCredentialRefs
+
       if (!before) {
         changedProjectIds.add(project.id)
-        const missingCreds = project.credentialRefs.length === 0
         items.push({
           kind: 'project',
           id: project.id,
           classification: missingCreds ? 'missing_access' : 'create',
           summary: missingCreds
-            ? `Project "${project.name}" has no credentialRefs configured (optional for sandbox/local pilots).`
-            : `Create project "${project.name}" (rev ${project.revision}).`,
+            ? `Project "${project.name}" has no credential references configured.`
+            : project.credentialRefs.length === 0
+              ? `Create project "${project.name}" (rev ${project.revision}). No credential references configured (optional for local/sandbox pilots).`
+              : `Create project "${project.name}" (rev ${project.revision}).`,
           before: null,
           after: projectToDiffSummary(project),
         })
@@ -285,12 +302,12 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
 
       const equal = stableStringify(before) === stableStringify(project)
       if (equal) {
-        if (project.credentialRefs.length === 0) {
+        if (missingCreds) {
           items.push({
             kind: 'project',
             id: project.id,
             classification: 'missing_access',
-            summary: `Project "${project.name}" has no credentialRefs configured (optional for sandbox/local pilots).`,
+            summary: `Project "${project.name}" has no credential references configured.`,
             before: projectToDiffSummary(before),
             after: projectToDiffSummary(project),
           })
@@ -299,7 +316,10 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
             kind: 'project',
             id: project.id,
             classification: 'unchanged',
-            summary: `No changes to ${project.name} (rev ${project.revision}).`,
+            summary:
+              project.credentialRefs.length === 0
+                ? `No changes to ${project.name} (rev ${project.revision}). Credential references are optional for local/sandbox pilots.`
+                : `No changes to ${project.name} (rev ${project.revision}).`,
             before: projectToDiffSummary(before),
             after: projectToDiffSummary(project),
           })
@@ -309,10 +329,11 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
         items.push({
           kind: 'project',
           id: project.id,
-          classification: project.credentialRefs.length === 0 ? 'missing_access' : 'update',
-          summary:
-            project.credentialRefs.length === 0
-              ? `Project "${project.name}" updated without credentialRefs (optional for sandbox/local pilots).`
+          classification: missingCreds ? 'missing_access' : 'update',
+          summary: missingCreds
+            ? `Project "${project.name}" updated without credential references.`
+            : project.credentialRefs.length === 0
+              ? `Update project "${project.name}" (rev ${before.revision} -> ${project.revision}). Credential references are optional for local/sandbox pilots.`
               : `Update project "${project.name}" (rev ${before.revision} -> ${project.revision}).`,
           before: projectToDiffSummary(before),
           after: projectToDiffSummary(project),
@@ -409,7 +430,15 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
 
       if (!before) {
         const discovered = discoveredById.get(binding.damAgentId)
-        const missingInDiscovery = discoveredAgents.length > 0 && !discovered
+        const isBobRuntime =
+          discoveredAgents.length > 0 &&
+          discoveredAgents.every((a) => a.damAgentId.startsWith('bob-'))
+        const isDynamicLocalBob =
+          isBobRuntime &&
+          binding.isolation.workspaceType === 'sandbox' &&
+          binding.damAgentId.startsWith('bob-')
+        const missingInDiscovery =
+          discoveredAgents.length > 0 && !discovered && !isDynamicLocalBob
         items.push({
           kind: 'binding',
           id: binding.bindingId,
@@ -550,6 +579,27 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
 
     const diff = buildPlanDiff(current, request)
     if (!diff.canApply) {
+      if (ledger) {
+        const affectedProjects = new Set<string>(request.projects.map((p) => p.id))
+        if (affectedProjects.size === 0) affectedProjects.add('global')
+        for (const projectId of affectedProjects) {
+          ledger.recordLedgerEvent({
+            projectId,
+            idempotencyKey: buildIdempotencyKey('registry', 'apply_denied', request.idempotencyKey, projectId),
+            actor: { actorId: actorId ?? 'local-owner', actorKind: 'owner' },
+            source: 'registry',
+            action: 'registry.apply',
+            eventType: 'policy_check',
+            summary: `Registry proposal rejected by policy checks (${diff.violations.length} violation${diff.violations.length === 1 ? '' : 's'}).`,
+            result: 'denied',
+            highRisk: false,
+            payload: {
+              expectedRevision: request.expectedRevision,
+              violationCodes: diff.violations.map((v) => v.code),
+            },
+          })
+        }
+      }
       throw new RegistryPolicyError('Registry proposal rejected by policy checks', diff)
     }
 
@@ -660,6 +710,57 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
       diff,
     }
 
+    if (ledger) {
+      const affectedProjectIds = new Set<string>(changedProjectIds)
+      for (const binding of nextBindings) {
+        const diffItem = itemByBindingId.get(binding.bindingId)
+        if (diffItem && diffItem.classification !== 'unchanged') {
+          affectedProjectIds.add(binding.projectId)
+        }
+      }
+      if (affectedProjectIds.size === 0) {
+        for (const project of nextProjects) {
+          affectedProjectIds.add(project.id)
+        }
+      }
+      if (affectedProjectIds.size === 0) {
+        affectedProjectIds.add('global')
+      }
+      for (const projectId of affectedProjectIds) {
+        const hasProjectChange = changedProjectIds.has(projectId)
+        const changedBindingsForProject = nextBindings.filter((b) => {
+          const item = itemByBindingId.get(b.bindingId)
+          return b.projectId === projectId && item && item.classification !== 'unchanged'
+        })
+        const projectItem = nextProjects.find((p) => p.id === projectId)
+        ledger.recordLedgerEvent({
+          projectId,
+          idempotencyKey: buildIdempotencyKey('registry', 'apply', request.idempotencyKey, projectId),
+          timestamp: nowIso,
+          actor: { actorId: actorId ?? 'local-owner', actorKind: 'owner' },
+          correlationId: request.idempotencyKey,
+          source: 'registry',
+          action: 'registry.apply',
+          eventType: hasProjectChange ? 'policy_check' : 'assignment',
+          summary: `Registry revision ${newRevision} applied (${changedBindingsForProject.length} binding change${changedBindingsForProject.length === 1 ? '' : 's'}, ${changedProfileIds.size} profile change${changedProfileIds.size === 1 ? '' : 's'}).`,
+          result: 'succeeded',
+          highRisk: hasProjectChange || changedBindingsForProject.length > 0,
+          pinnedVersions: buildPinnedVersions({
+            policy: projectItem ? `registry@r${projectItem.revision}` : `registry@r${newRevision}`,
+          }),
+          payload: {
+            revision: newRevision,
+            changedProjectIds: Array.from(changedProjectIds),
+            changedProfileIds: Array.from(changedProfileIds),
+            changedBindingIds: changedBindingsForProject.map((b) => b.bindingId),
+            retiredBindingIds: retiredBindingIds.filter((id) =>
+              nextBindings.some((b) => b.bindingId === id && b.projectId === projectId),
+            ),
+          },
+        })
+      }
+    }
+
     store.applyRevisionState({
       newRevision,
       projects: nextProjects,
@@ -729,6 +830,34 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
     }
 
     const newRevision = currentRev + 1
+    if (ledger) {
+      const profile = store.getSnapshot([]).profiles.find((p) => p.id === existing.profileId) ?? null
+      ledger.recordLedgerEvent({
+        projectId: existing.projectId,
+        idempotencyKey: buildIdempotencyKey('registry', 'retire_binding', request.idempotencyKey, bindingId),
+        actor: { actorId: actorId ?? 'local-owner', actorKind: 'owner' },
+        correlationId: bindingId,
+        source: 'registry',
+        action: 'registry.retire_binding',
+        eventType: 'override',
+        summary: `Retired binding "${bindingId}" (${existing.role}) at revision ${newRevision}.`,
+        statedRationale: request.reason,
+        result: 'succeeded',
+        highRisk: true,
+        pinnedVersions: buildPinnedVersions({
+          profile,
+          binding: existing,
+          policy: `registry@r${newRevision}`,
+        }),
+        payload: {
+          bindingId,
+          profileId: existing.profileId,
+          role: existing.role,
+          previousRevision: currentRev,
+          revision: newRevision,
+        },
+      })
+    }
     let response!: RetireBindingResult
     store.retireBindingRecord({
       bindingId,
@@ -813,6 +942,37 @@ export function createRegistryService(options: RegistryServiceOptions): Registry
     }
 
     const newRevision = currentRev + 1
+    if (ledger) {
+      const profile = store.getSnapshot([]).profiles.find((p) => p.id === existing.profileId) ?? null
+      ledger.recordLedgerEvent({
+        projectId: existing.projectId,
+        idempotencyKey: buildIdempotencyKey('registry', 'promote_reviewer', request.idempotencyKey, bindingId),
+        actor: { actorId, actorKind: 'owner' },
+        correlationId: bindingId,
+        source: 'registry',
+        action: 'registry.promote_reviewer',
+        eventType: 'review',
+        summary: `Promoted reviewer binding "${bindingId}" (${existing.role}) from shadow to active at revision ${newRevision}.`,
+        statedRationale: request.evidenceSummary,
+        result: 'succeeded',
+        highRisk: true,
+        pinnedVersions: buildPinnedVersions({
+          profile,
+          binding: existing,
+          policy: `registry@r${newRevision}`,
+        }),
+        payload: {
+          bindingId,
+          profileId: existing.profileId,
+          role: existing.role,
+          previousMode: existing.reviewMode,
+          newMode: 'active',
+          missedDefects: request.missedDefects,
+          falsePositives: request.falsePositives,
+          revision: newRevision,
+        },
+      })
+    }
     let response!: PromoteReviewerResult
     store.promoteReviewerRecord({
       bindingId,

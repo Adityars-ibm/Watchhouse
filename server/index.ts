@@ -1,8 +1,32 @@
 import { githubWorkspace } from './manager/github.ts'
 import { createManager } from './manager/service.ts'
 import { createOnboarding, projectAccess, type Onboarding } from './onboarding/service.ts'
-import { githubReader, IntakeError } from './onboarding/github.ts'
+import {
+  ensureOnboardingReposTable,
+  githubReader,
+  IntakeError,
+  isValidRepoSlug,
+  listOnboardingRepos,
+  mergeRepoNames,
+} from './onboarding/github.ts'
+import {
+  archiveProject,
+  deleteProject,
+  ensureArchivedProjectsTable,
+  listArchivedProjects,
+  restoreProject,
+} from './onboarding/lifecycle.ts'
+import {
+  bootstrapWorkspace,
+  cloneAndInspectWorkspace,
+  ensureProjectWorkspacesTable,
+  getWorkspaceState,
+  resolveManagedProjectWorkspace,
+} from './onboarding/workspace-bootstrap.ts'
 import { effectiveBindings } from './onboarding/bindings.ts'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import { completeTeamWork } from './onboarding/work.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { pathToFileURL } from 'node:url'
@@ -16,7 +40,11 @@ import {
   type SessionManager,
 } from './auth.ts'
 import { loadStartupBindings } from './dam/bindings-loader.ts'
-import { createDamCliAdapter, type DamAdapterLogEvent } from './dam/cli-adapter.ts'
+import {
+  createDamCliAdapter,
+  type DamAdapterLogEvent,
+  validateAgentId,
+} from './dam/cli-adapter.ts'
 import { createBobCliAdapter } from './dam/bob-cli-adapter.ts'
 import { createDamPoller, type DamPoller, type PollerLogEvent } from './dam/poller.ts'
 import { createRuntimeController, type RuntimeProvider } from './runtime-provider.ts'
@@ -133,15 +161,37 @@ import {
   validateRunCommandRequest,
 } from './runs/validation.ts'
 import { createDeliveryStore } from './store/delivery-store.ts'
+import { createGovernanceStore } from './store/governance-store.ts'
 import { createMemoryInboxStore } from './store/memory-inbox-store.ts'
 import { createResearchStore } from './store/research-store.ts'
 import { createRoomsStore } from './store/rooms-store.ts'
-import { createRunControlStore } from './store/run-control-store.ts'
+import { createRunControlStore, type RunControlStore } from './store/run-control-store.ts'
 import { openRegistryStore } from './store/sqlite-store.ts'
+import { createEvaluationsService, type EvaluationsService } from './evaluations/service.ts'
+import { handleEvaluationsRequest } from './evaluations/routes.ts'
+import { createLedgerService } from './governance/ledger-service.ts'
+import { createGovernanceService, type GovernanceService } from './governance/service.ts'
+import { handleGovernanceRequest } from './governance/routes.ts'
+import {
+  createSqliteEvaluationRepository,
+  createSqliteGovernanceControlStore,
+  createSqliteGovernanceExportStore,
+  createSqliteViewerGrantStore,
+} from './governance/sqlite-adapters.ts'
+
+export type ProjectLifecycleDeps = {
+  db: DatabaseSync
+  runStore: Pick<RunControlStore, 'listRuns'>
+  workspaceRoot: string
+  getGithubToken?: () => string | undefined
+  resolveRepoFullName?: (projectId: string) => string | null
+  onProjectChanged?: () => void | Promise<void>
+}
 
 export type OfficeServerOptions = {
   manager?: ReturnType<typeof createManager>
   onboarding?: Onboarding
+  projectLifecycle?: ProjectLifecycleDeps
   poller: DamPoller
   sessionManager: SessionManager
   registry?: RegistryService
@@ -153,6 +203,9 @@ export type OfficeServerOptions = {
   rooms?: RoomsService
   delivery?: DeliveryService
   research?: ResearchService
+  governanceService?: GovernanceService
+  evaluationsService?: EvaluationsService
+  isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   host?: string
   port?: number
   allowedOrigins?: ReadonlySet<string>
@@ -188,6 +241,15 @@ function getPathname(req: IncomingMessage): string {
 }
 
 const MAX_JSON_BODY_BYTES = 256 * 1024
+const ONBOARDING_PROJECTS_ARCHIVED_PATH = '/api/v1/onboarding/projects/archived'
+const ONBOARDING_PROJECT_ARCHIVE_RE = /^\/api\/v1\/onboarding\/projects\/([^/]+)\/archive$/
+const ONBOARDING_PROJECT_RESTORE_RE = /^\/api\/v1\/onboarding\/projects\/([^/]+)\/restore$/
+const ONBOARDING_PROJECT_WORKSPACE_RE = /^\/api\/v1\/onboarding\/projects\/([^/]+)\/workspace$/
+const ONBOARDING_PROJECT_WORKSPACE_CLONE_RE =
+  /^\/api\/v1\/onboarding\/projects\/([^/]+)\/workspace\/clone$/
+const ONBOARDING_PROJECT_WORKSPACE_BOOTSTRAP_RE =
+  /^\/api\/v1\/onboarding\/projects\/([^/]+)\/workspace\/bootstrap$/
+const ONBOARDING_PROJECT_DELETE_RE = /^\/api\/v1\/onboarding\/projects\/([^/]+)$/
 const RETIRE_ROUTE_RE = /^\/api\/v1\/registry\/bindings\/([^/]+)\/retire$/
 const PROMOTE_ROUTE_RE = /^\/api\/v1\/registry\/bindings\/([^/]+)\/promote-reviewer$/
 const PROJECT_RUN_CMD_RE = /^\/api\/v1\/runs\/projects\/([^/]+)\/command$/
@@ -452,6 +514,68 @@ function decodePathParam(raw: string, label: string): string {
   }
 }
 
+function decodeProjectIdParam(raw: string): string {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(raw)
+  } catch {
+    throw new IntakeError(400, 'Invalid projectId parameter.')
+  }
+  const trimmed = decoded.trim()
+  if (
+    !trimmed ||
+    trimmed !== decoded ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('\0')
+  ) {
+    throw new IntakeError(400, 'Invalid projectId parameter.')
+  }
+  return decoded
+}
+
+function assertProjectExists(db: DatabaseSync, projectId: string): void {
+  const row = db
+    .prepare('SELECT id FROM projects WHERE id = ?')
+    .get(projectId) as { id: string } | undefined
+  if (!row) {
+    throw new IntakeError(404, 'Project not found.')
+  }
+}
+
+function resolveWorkspaceRepoFullName(
+  lifecycle: ProjectLifecycleDeps,
+  ownerId: string,
+  projectId: string,
+): string | null {
+  if (lifecycle.resolveRepoFullName) {
+    const resolved = lifecycle.resolveRepoFullName(projectId)
+    if (resolved && isValidRepoSlug(resolved.trim())) {
+      return resolved.trim()
+    }
+  }
+  try {
+    const row = lifecycle.db
+      .prepare('SELECT review_json FROM project_intake WHERE project_id = ? AND owner_id = ?')
+      .get(projectId, ownerId) as { review_json?: string | null } | undefined
+    if (row?.review_json) {
+      const parsed = JSON.parse(row.review_json) as {
+        report?: { repository?: { name?: unknown } }
+      }
+      const name =
+        typeof parsed?.report?.repository?.name === 'string'
+          ? parsed.report.repository.name.trim()
+          : ''
+      if (name && isValidRepoSlug(name)) return name
+    }
+  } catch {
+    // Ignore missing intake table or malformed metadata.
+  }
+  return null
+}
+
 export function createOfficeServer(options: OfficeServerOptions): OfficeServerHandle {
   const host = options.host ?? '127.0.0.1'
   if (!isLoopbackBindHost(host)) {
@@ -595,6 +719,204 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
         sendJson(res, 401, { error: 'Owner session required.' })
         return
       }
+
+      if (pathname === ONBOARDING_PROJECTS_ARCHIVED_PATH) {
+        if (method !== 'GET') {
+          sendJson(res, 405, { error: 'Method not allowed.' })
+          return
+        }
+        if (!options.projectLifecycle) {
+          sendJson(res, 503, { error: 'Setup unavailable.' })
+          return
+        }
+        try {
+          sendJson(res, 200, {
+            schemaVersion: 1,
+            projects: listArchivedProjects(options.projectLifecycle.db),
+          })
+        } catch (err) {
+          sendRegistryError(res, err)
+        }
+        return
+      }
+
+      const archiveProjectMatch = ONBOARDING_PROJECT_ARCHIVE_RE.exec(pathname)
+      if (archiveProjectMatch) {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' })
+          return
+        }
+        if (!options.projectLifecycle) {
+          sendJson(res, 503, { error: 'Setup unavailable.' })
+          return
+        }
+        try {
+          const projectId = decodeProjectIdParam(archiveProjectMatch[1])
+          const result = archiveProject(
+            options.projectLifecycle.db,
+            options.projectLifecycle.runStore,
+            projectId,
+          )
+          void options.projectLifecycle.onProjectChanged?.()
+          sendJson(res, 200, { schemaVersion: 1, ...result })
+        } catch (err) {
+          sendRegistryError(res, err)
+        }
+        return
+      }
+
+      const restoreProjectMatch = ONBOARDING_PROJECT_RESTORE_RE.exec(pathname)
+      if (restoreProjectMatch) {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' })
+          return
+        }
+        if (!options.projectLifecycle) {
+          sendJson(res, 503, { error: 'Setup unavailable.' })
+          return
+        }
+        try {
+          const projectId = decodeProjectIdParam(restoreProjectMatch[1])
+          const result = restoreProject(options.projectLifecycle.db, projectId)
+          void options.projectLifecycle.onProjectChanged?.()
+          sendJson(res, 200, { schemaVersion: 1, ...result })
+        } catch (err) {
+          sendRegistryError(res, err)
+        }
+        return
+      }
+
+      const workspaceCloneMatch = ONBOARDING_PROJECT_WORKSPACE_CLONE_RE.exec(pathname)
+      if (workspaceCloneMatch) {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' })
+          return
+        }
+        if (!options.projectLifecycle) {
+          sendJson(res, 503, { error: 'Setup unavailable.' })
+          return
+        }
+        try {
+          const projectId = decodeProjectIdParam(workspaceCloneMatch[1])
+          const lifecycle = options.projectLifecycle
+          assertProjectExists(lifecycle.db, projectId)
+          const repoFullName = resolveWorkspaceRepoFullName(lifecycle, session.ownerId, projectId)
+          if (!repoFullName) {
+            throw new IntakeError(422, 'Project has no connected GitHub repository.')
+          }
+          const workspace = await cloneAndInspectWorkspace(lifecycle.db, {
+            projectId,
+            repoFullName,
+            workspaceRoot: lifecycle.workspaceRoot,
+            githubToken: lifecycle.getGithubToken?.(),
+          })
+          sendJson(res, 200, { schemaVersion: 1, workspace })
+        } catch (err) {
+          sendRegistryError(res, err)
+        }
+        return
+      }
+
+      const workspaceBootstrapMatch = ONBOARDING_PROJECT_WORKSPACE_BOOTSTRAP_RE.exec(pathname)
+      if (workspaceBootstrapMatch) {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' })
+          return
+        }
+        if (!options.projectLifecycle) {
+          sendJson(res, 503, { error: 'Setup unavailable.' })
+          return
+        }
+        try {
+          const projectId = decodeProjectIdParam(workspaceBootstrapMatch[1])
+          const lifecycle = options.projectLifecycle
+          assertProjectExists(lifecycle.db, projectId)
+          const body = await readJsonBody(req)
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new IntakeError(400, 'Request body must be a JSON object.')
+          }
+          const payload = body as Record<string, unknown>
+          const repoFullName = resolveWorkspaceRepoFullName(lifecycle, session.ownerId, projectId)
+          const workspace = await bootstrapWorkspace(lifecycle.db, {
+            projectId,
+            ...(repoFullName ? { repoFullName } : {}),
+            workspaceRoot: lifecycle.workspaceRoot,
+            approved: payload.approved as boolean,
+            setupCommand: payload.setupCommand as string,
+            ...(payload.testCommand !== undefined
+              ? { testCommand: payload.testCommand as string }
+              : {}),
+            ...(payload.sandboxMode !== undefined
+              ? { sandboxMode: payload.sandboxMode as 'seatbelt' | 'stripped_env' }
+              : {}),
+          })
+          sendJson(res, 200, { schemaVersion: 1, workspace })
+        } catch (err) {
+          sendRegistryError(res, err)
+        }
+        return
+      }
+
+      const workspaceMatch = ONBOARDING_PROJECT_WORKSPACE_RE.exec(pathname)
+      if (workspaceMatch) {
+        if (method !== 'GET') {
+          sendJson(res, 405, { error: 'Method not allowed.' })
+          return
+        }
+        if (!options.projectLifecycle) {
+          sendJson(res, 503, { error: 'Setup unavailable.' })
+          return
+        }
+        try {
+          const projectId = decodeProjectIdParam(workspaceMatch[1])
+          const lifecycle = options.projectLifecycle
+          assertProjectExists(lifecycle.db, projectId)
+          const repoFullName = resolveWorkspaceRepoFullName(lifecycle, session.ownerId, projectId)
+          const workspace = getWorkspaceState(
+            lifecycle.db,
+            projectId,
+            repoFullName,
+            lifecycle.workspaceRoot,
+          )
+          sendJson(res, 200, { schemaVersion: 1, workspace })
+        } catch (err) {
+          sendRegistryError(res, err)
+        }
+        return
+      }
+
+      const deleteProjectMatch = ONBOARDING_PROJECT_DELETE_RE.exec(pathname)
+      if (deleteProjectMatch) {
+        if (method !== 'DELETE') {
+          sendJson(res, 405, { error: 'Method not allowed.' })
+          return
+        }
+        if (!options.projectLifecycle) {
+          sendJson(res, 503, { error: 'Setup unavailable.' })
+          return
+        }
+        try {
+          const projectId = decodeProjectIdParam(deleteProjectMatch[1])
+          const body = await readJsonBody(req)
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new IntakeError(400, 'Request body must be a JSON object.')
+          }
+          const confirmName = (body as Record<string, unknown>).confirmName
+          const result = deleteProject(
+            options.projectLifecycle.db,
+            options.projectLifecycle.runStore,
+            projectId,
+            confirmName as string,
+            options.projectLifecycle.workspaceRoot,
+          )
+          void options.projectLifecycle.onProjectChanged?.()
+          sendJson(res, 200, { schemaVersion: 1, ...result })
+        } catch (err) {
+          sendRegistryError(res, err)
+        }
+        return
+      }
+
       const action = pathname.slice('/api/v1/onboarding/'.length)
       if (!options.onboarding) {
         sendJson(res, 503, { error: 'Setup unavailable.' })
@@ -1810,6 +2132,29 @@ export function createOfficeServer(options: OfficeServerOptions): OfficeServerHa
       return
     }
 
+    if (
+      options.governanceService &&
+      (await handleGovernanceRequest(req, res, {
+        service: options.governanceService,
+        sessionManager: options.sessionManager,
+        isOwnerAuthorizedForProject: options.isOwnerAuthorizedForProject,
+      }))
+    ) {
+      return
+    }
+
+    if (
+      options.evaluationsService &&
+      (await handleEvaluationsRequest(req, res, {
+        evaluations: options.evaluationsService,
+        sessionManager: options.sessionManager,
+        isOwnerAuthorizedForProject: options.isOwnerAuthorizedForProject,
+        autoSeedRubrics: true,
+      }))
+    ) {
+      return
+    }
+
     sendJson(res, 404, { error: 'not_found' })
   }
 
@@ -2017,6 +2362,13 @@ async function main(): Promise<void> {
     dbPath: process.env.WATCHHOUSE_DB_PATH?.trim() || 'watchhouse.local.sqlite',
   })
   const isOwnerAuthorizedForProject = projectAccess(registryStore, ownerId)
+  const governanceStore = createGovernanceStore({
+    db: registryStore.db,
+    transaction: registryStore.transaction,
+  })
+  const ledgerService = createLedgerService({
+    store: governanceStore,
+  })
   const bindingToAgentId: Record<string, string> = Object.create(null)
 
   const bobAvailable = process.env.WATCHHOUSE_DISABLE_BOB !== '1'
@@ -2029,12 +2381,16 @@ async function main(): Promise<void> {
     ? bobAgentsEnv
     : [...DEFAULT_BOB_AGENTS, ...(managerEnabled ? ['bob-architect'] : [])]
 
-  const bobWorkspaceRoot = process.env.WATCHHOUSE_BOB_WORKSPACE_ROOT?.trim() || undefined
+  const bobWorkspaceRoot =
+    process.env.WATCHHOUSE_BOB_WORKSPACE_ROOT?.trim() || join(tmpdir(), 'watchhouse-bob')
   const bobEnableMcp = process.env.WATCHHOUSE_BOB_ENABLE_MCP === '1'
   const bobAllowedRoots = (process.env.WATCHHOUSE_BOB_ALLOWED_ROOTS ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
+  const bobAllowedWorkspaceRoots = [
+    ...new Set([...bobAllowedRoots, join(bobWorkspaceRoot, 'repos')]),
+  ]
   let bobProjectWorkspaces: Record<string, string> | undefined
   if (process.env.WATCHHOUSE_BOB_PROJECT_WORKSPACES?.trim()) {
     try {
@@ -2057,9 +2413,11 @@ async function main(): Promise<void> {
     allowedAgentIds: bobAgents,
     bindingToAgentId,
     defaultTimeoutMs: bobTimeoutMs,
-    ...(bobWorkspaceRoot ? { workspaceRoot: bobWorkspaceRoot } : {}),
+    workspaceRoot: bobWorkspaceRoot,
     ...(bobProjectWorkspaces ? { projectWorkspaces: bobProjectWorkspaces } : {}),
-    ...(bobAllowedRoots.length > 0 ? { allowedWorkspaceRoots: bobAllowedRoots } : {}),
+    allowedWorkspaceRoots: bobAllowedWorkspaceRoots,
+    resolveProjectWorkspace: (projectId) =>
+      resolveManagedProjectWorkspace(registryStore.db, projectId, bobWorkspaceRoot),
     enableMcp: bobEnableMcp,
     onSessionStateChange: (event) => {
       onBobSessionExit?.(event.runId)
@@ -2127,12 +2485,24 @@ async function main(): Promise<void> {
   const baseRegistry = createRegistryService({
     store: registryStore,
     getDiscoveredAgents: () => poller.getDiscoveredAgents(),
+    ledger: ledgerService,
   })
   const mappings = () =>
     effectiveBindings(bindingsResult.value.bindings, baseRegistry.getSnapshot(), ownerId)
   function refreshMappings(entries: ReturnType<typeof mappings>) {
     for (const id of Object.keys(bindingToAgentId)) delete bindingToAgentId[id]
     for (const b of entries) bindingToAgentId[b.bindingId] = b.damAgentId ?? b.bindingId
+    if (bobAvailable) {
+      for (const b of registryStore.getSnapshot([]).bindings) {
+        if (
+          b.status === 'active' &&
+          b.isolation.workspaceType === 'sandbox' &&
+          b.damAgentId.startsWith('bob-')
+        ) {
+          bobRunProvider.registerAgent(b.damAgentId)
+        }
+      }
+    }
     poller.replaceBindings?.(entries)
   }
   refreshMappings(mappings())
@@ -2168,8 +2538,24 @@ async function main(): Promise<void> {
             throw new RegistryPolicyError('New reviewers must start in shadow mode')
           }
           const agent = snap.discoveredAgents.find((a) => a.damAgentId === b.damAgentId)
-          if (!agent || agent.disabled || agent.overBudget)
-            throw new RegistryPolicyError('DAM agent is unavailable')
+          if (agent) {
+            if (agent.disabled || agent.overBudget)
+              throw new RegistryPolicyError('DAM agent is unavailable')
+          } else {
+            const isDynamicLocalBob =
+              bobAvailable &&
+              runtimeController.getState().provider === 'bob' &&
+              b.isolation.workspaceType === 'sandbox' &&
+              b.damAgentId.startsWith('bob-')
+            if (!isDynamicLocalBob) {
+              throw new RegistryPolicyError('DAM agent is unavailable')
+            }
+            try {
+              validateAgentId(b.damAgentId)
+            } catch {
+              throw new RegistryPolicyError('DAM agent is unavailable')
+            }
+          }
         }
         return result
       }),
@@ -2197,6 +2583,7 @@ async function main(): Promise<void> {
     isOwnerAuthorizedForProject,
     registryStore,
     store: memoryInboxStore,
+    ledger: ledgerService,
   })
   const runMemoryHooks = createRunMemoryHooks(memoryService, ownerId)
   let manager: ReturnType<typeof createManager> | undefined
@@ -2222,6 +2609,7 @@ async function main(): Promise<void> {
           }
         : observerOnlyCapabilities(),
     enforceBudgetLimits: enforceBudgetLimits || bobAvailable,
+    ledger: ledgerService,
   })
   onBobSessionExit = (runId) => {
     void runSupervisor.reconcileRunInternal(runId).catch((error) => {
@@ -2271,6 +2659,7 @@ async function main(): Promise<void> {
     registryStore,
     runStore,
     store: memoryInboxStore,
+    ledger: ledgerService,
     ...inboxCallbacks,
   })
   let deliveryRef: DeliveryService | undefined
@@ -2280,6 +2669,7 @@ async function main(): Promise<void> {
     registryStore,
     inboxStore: memoryInboxStore,
     memoryStore: memoryInboxStore,
+    ledger: ledgerService,
     onRoomEvent: createRoomDeliveryMirrorHook(() => deliveryRef),
   })
   const deliveryStore = createDeliveryStore({
@@ -2311,6 +2701,7 @@ async function main(): Promise<void> {
     isOwnerAuthorizedForProject,
     store: deliveryStore,
     registryStore,
+    ledger: ledgerService,
     resolveAdapter: (projectId) => {
       const repo = resolveProjectGithubRepo(projectId)
       if (!repo) {
@@ -2382,20 +2773,60 @@ async function main(): Promise<void> {
     enforced: () => runtime() === 'bob' || enforceBudgetLimits,
     participant: (binding, project, agent) => {
       if (bindingToAgentId[binding] !== agent) return undefined
-      if (runtime() === 'bob') return bobAgents.includes(agent) ? agent : undefined
+      if (runtime() === 'bob') return bobRunProvider.isAllowedAgent(agent) ? agent : undefined
       if (!sandboxAgents.includes(agent)) return undefined
       return mcpTokens.find((t) => t.bindingId === binding && t.projectId === project)?.participantId ?? agent
     },
   }
+  ensureOnboardingReposTable(registryStore.db)
+  ensureArchivedProjectsTable(registryStore.db)
+  ensureProjectWorkspacesTable(registryStore.db)
+  const importReposEnv = (process.env.WATCHHOUSE_IMPORT_REPOS ?? '')
+    .split(',')
+    .map((n) => n.trim())
+    .filter(Boolean)
+  const importToken = process.env.WATCHHOUSE_IMPORT_TOKEN?.trim() ?? ''
+  const managerGithubToken = process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN?.trim() ?? ''
+  const getMergedImportRepos = () =>
+    mergeRepoNames(importReposEnv, listOnboardingRepos(registryStore.db))
+  const readerToken = importToken || managerGithubToken
+  const createRepoToken = managerGithubToken || importToken
+  const managerWorkspacesByRepo = new Map<string, ReturnType<typeof githubWorkspace>>()
+  const resolveManagerWorkspace = (repo: string) => {
+    if (!managerGithubToken || !isValidRepoSlug(repo)) {
+      throw new IntakeError(422, 'Configure the approved repository and scoped token.')
+    }
+    const allowed = new Set(
+      [...(githubRepo ? [githubRepo] : []), ...getMergedImportRepos()].map((r) => r.toLowerCase()),
+    )
+    if (!allowed.has(repo.toLowerCase())) {
+      throw new IntakeError(422, 'Repository outside configured scope.')
+    }
+    const key = repo.toLowerCase()
+    let workspace = managerWorkspacesByRepo.get(key)
+    if (!workspace) {
+      workspace = githubWorkspace(registryStore.db, repo, managerGithubToken)
+      managerWorkspacesByRepo.set(key, workspace)
+    }
+    return workspace
+  }
+  const managerGithubRouter: ReturnType<typeof githubWorkspace> | undefined = managerGithubToken
+    ? {
+        issue: (t, guard) => resolveManagerWorkspace(t.repo).issue(t, guard),
+        publish: (t, stage, raw, parent, guard, expectedBase) =>
+          resolveManagerWorkspace(t.repo).publish(t, stage, raw, parent, guard, expectedBase),
+        merged: (t, number, head, baseSha) =>
+          resolveManagerWorkspace(t.repo).merged(t, number, head, baseSha),
+        archive: (t, parent, implementation) =>
+          resolveManagerWorkspace(t.repo).archive(t, parent, implementation),
+      }
+    : undefined
   if (managerEnabled)
     manager = createManager({
       runtime,
       inbox: inboxService,
       deliveryStore,
-      github:
-        githubRepo && process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN
-          ? githubWorkspace(registryStore.db, githubRepo, process.env.WATCHHOUSE_MANAGER_GITHUB_TOKEN)
-          : undefined,
+      github: managerGithubRouter,
       store: registryStore,
       registry: baseRegistry,
       planning,
@@ -2403,6 +2834,7 @@ async function main(): Promise<void> {
       delivery,
       research,
       ownerId,
+      ledger: ledgerService,
     })
   const onboarding = createOnboarding({
     ownerId,
@@ -2420,16 +2852,133 @@ async function main(): Promise<void> {
       }
       return next
     },
-    reader: githubReader(
-      (process.env.WATCHHOUSE_IMPORT_REPOS ?? '').split(',').map((n) => n.trim()),
-      process.env.WATCHHOUSE_IMPORT_TOKEN?.trim() ?? '',
-    ),
+    reader: githubReader(getMergedImportRepos, readerToken),
+    envRepos: importReposEnv,
+    readToken: readerToken,
+    writeToken: createRepoToken,
     research,
     planning,
   })
+  const viewerGrantStore = createSqliteViewerGrantStore(registryStore.db)
+  const governanceControlStore = createSqliteGovernanceControlStore(registryStore.db)
+  const governanceExportStore = createSqliteGovernanceExportStore(registryStore.db)
+  const evaluationRepository = createSqliteEvaluationRepository(
+    registryStore.db,
+    governanceStore,
+  )
+  const evaluationsService = createEvaluationsService({
+    repository: evaluationRepository,
+    ledger: governanceStore,
+    isOwnerAuthorizedForProject,
+  })
+  const runProjectControlAdapter = (command: 'freeze' | 'unfreeze' | 'pause' | 'resume') =>
+    (req: import('../contracts/governance-v1.ts').GovernanceControlRequest, actor: import('../contracts/governance-v1.ts').LedgerActor) => {
+      if (command === 'freeze' && manager && req.targetKind === 'project') {
+        manager.command(actor.actorId, {
+          projectId: req.projectId,
+          action: 'freeze',
+          reason: req.rationale,
+          idempotencyKey: req.idempotencyKey,
+        })
+        return {
+          status: 'applied' as const,
+          verificationStatus: 'verified' as const,
+        }
+      }
+      if (command === 'unfreeze' && manager && req.targetKind === 'project') {
+        manager.command(actor.actorId, {
+          projectId: req.projectId,
+          action: 'unfreeze',
+          reason: req.rationale,
+          idempotencyKey: req.idempotencyKey,
+        })
+        return {
+          status: 'applied' as const,
+          verificationStatus: 'verified' as const,
+        }
+      }
+      const receipt = runSupervisor.executeProjectCommand(
+        req.projectId,
+        {
+          command,
+          reason: req.rationale,
+          confirmed: true,
+          idempotencyKey: req.idempotencyKey,
+        },
+        actor.actorId,
+      )
+      return {
+        status: receipt.accepted ? ('applied' as const) : ('denied' as const),
+        verificationStatus:
+          receipt.accepted && !receipt.requiresReconciliation
+            ? ('verified' as const)
+            : ('unverified' as const),
+      }
+    }
+  const governanceService = createGovernanceService({
+    ledgerStore: governanceStore,
+    grantStore: viewerGrantStore,
+    controlStore: governanceControlStore,
+    exportStore: governanceExportStore,
+    isOwnerAuthorizedForProject,
+    evaluationCountProvider: (projectId) => evaluationRepository.listEvaluations(projectId).length,
+    controlAdapters: {
+      freeze: runProjectControlAdapter('freeze'),
+      unfreeze: runProjectControlAdapter('unfreeze'),
+      pause: runProjectControlAdapter('pause'),
+      resume: runProjectControlAdapter('resume'),
+      rollback: async (req, actor) => {
+        await delivery.rollbackTrace(
+          req.targetId,
+          {
+            actor: 'owner',
+            reason: req.rationale,
+            idempotencyKey: req.idempotencyKey,
+          },
+          actor.actorId,
+        )
+        return {
+          status: 'rolled_back',
+          verificationStatus: 'verified',
+        }
+      },
+      approve: async (req, actor) => {
+        if (req.targetKind !== 'inbox_request') {
+          return {
+            status: 'denied',
+            verificationStatus: 'unverified',
+          }
+        }
+        await inboxService.replyToRequest(
+          req.targetId,
+          {
+            optionId: 'approve',
+            note: req.rationale,
+            idempotencyKey: req.idempotencyKey,
+          },
+          actor.actorId,
+        )
+        return {
+          status: 'applied',
+          verificationStatus: 'verified',
+        }
+      },
+    },
+  })
+
   const officeServer = createOfficeServer({
     manager,
     onboarding,
+    projectLifecycle: {
+      db: registryStore.db,
+      runStore,
+      workspaceRoot: bobWorkspaceRoot,
+      getGithubToken: () => readerToken || undefined,
+      onProjectChanged: () => {
+        refreshMappings(mappings())
+        void poller.pollOnce()
+      },
+    },
     poller,
     sessionManager,
     registry,
@@ -2441,6 +2990,9 @@ async function main(): Promise<void> {
     rooms,
     delivery,
     research,
+    governanceService,
+    evaluationsService,
+    isOwnerAuthorizedForProject,
     host: bindHost,
     port,
     allowedOrigins: buildDefaultAllowedOrigins(port, devPort),

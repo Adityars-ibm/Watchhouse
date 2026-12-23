@@ -40,7 +40,11 @@ import {
   createOnboarding,
   projectAccess,
 } from '../server/onboarding/service.ts'
-import { githubReader } from '../server/onboarding/github.ts'
+import {
+  githubReader,
+  listOnboardingRepos,
+  mergeRepoNames,
+} from '../server/onboarding/github.ts'
 import { effectiveBindings } from '../server/onboarding/bindings.ts'
 import { createDamPoller } from '../server/dam/poller.ts'
 import { createOfficeServer } from '../server/index.ts'
@@ -937,4 +941,260 @@ test('runtime selection validates input, switches via setRuntime, and updates po
 
   runtime = { ...runtime, bobAvailable: false }
   await request('runtime', { provider: 'bob' }, 422)
+})
+
+test('githubReader formats issue sample counts clearly without raw ISO timestamps', async () => {
+  const cases = [
+    { items: [], expected: 'No open issues sampled' },
+    { items: [{ pull_request: {} }], expected: 'No open issues (sampled from 1 item)' },
+    { items: [{ number: 1 }, { number: 2 }], expected: '2 open issues sampled' },
+    {
+      items: [{ number: 1 }, { number: 2, pull_request: {} }],
+      expected: '1 open issue (sampled from 2 items)',
+    },
+  ]
+  for (const { items, expected } of cases) {
+    const reader = githubReader(['example/alpha'], 'test-only', async (url) => {
+      if (url.endsWith('/alpha')) return Response.json({ id: 1, default_branch: 'main' })
+      if (url.endsWith('/commits/main')) return Response.json({ sha: 'a'.repeat(40) })
+      if (url.includes('/git/trees/')) return Response.json({ tree: [] })
+      if (url.includes('/issues?')) return Response.json(items)
+      return new Response(null, { status: 404 })
+    })
+    const report = await reader.scan(reader.repositories[0].id)
+    const issueFinding = report.findings.find((f) => f.category === 'Issues')
+    assert.equal(issueFinding?.text, expected)
+    assert.doesNotMatch(issueFinding?.text ?? '', /\d{4}-\d{2}-\d{2}T/)
+  }
+})
+
+test('dynamic GitHub repo add/create validates input, persists across restarts, updates portfolio and scan without token leaks', async (t) => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'watchhouse-repos-')), 'test.sqlite')
+  const envRepos = ['Example/Alpha']
+  const secretReadToken = 'ghp_READSECRETTOKEN123456'
+  const secretWriteToken = 'ghp_WRITESECRETTOKEN123456'
+  const transportCalls = []
+
+  const mockedTransport = async (url, init = {}) => {
+    transportCalls.push({ url: String(url), method: init.method ?? 'GET', init })
+    const u = String(url)
+    if (init.method === 'POST' && u === 'https://api.github.com/user/repos') {
+      const body = JSON.parse(String(init.body ?? '{}'))
+      if (body.name === 'exists-repo') {
+        return Response.json(
+          { message: 'Repository creation failed.', errors: [{ message: 'name already exists on this account' }] },
+          { status: 422 },
+        )
+      }
+      if (body.name === 'denied-repo') {
+        return Response.json({ message: 'Forbidden ' + secretWriteToken }, { status: 403 })
+      }
+      return Response.json(
+        {
+          id: 42,
+          full_name: 'Acme/' + body.name,
+          html_url: 'https://github.com/Acme/' + body.name,
+        },
+        { status: 201 },
+      )
+    }
+    if (u.toLowerCase() === 'https://api.github.com/repos/acme/added') {
+      return Response.json({ id: 9, full_name: 'Acme/Added', default_branch: 'main' })
+    }
+    if (u === 'https://api.github.com/repos/Acme/Missing') {
+      return Response.json({ message: 'Not Found' }, { status: 404 })
+    }
+    if (u === 'https://api.github.com/repos/Acme/Forbidden') {
+      return Response.json({ message: 'Bad credentials ' + secretReadToken }, { status: 403 })
+    }
+    if (u === 'https://api.github.com/repos/example/alpha') {
+      return Response.json({ id: 1, full_name: 'Example/Alpha', default_branch: 'main' })
+    }
+    if (u.endsWith('/commits/main')) {
+      return Response.json({ sha: 'a'.repeat(40) })
+    }
+    if (u.includes('/git/trees/')) {
+      return Response.json({ tree: [] })
+    }
+    if (u.includes('/issues?')) {
+      return Response.json([])
+    }
+    return new Response(null, { status: 404 })
+  }
+
+  function boot(overrides = {}) {
+    const h = harness(dbPath)
+    const getRepos = () => mergeRepoNames(envRepos, listOnboardingRepos(h.store.db))
+    const reader = githubReader(getRepos, secretReadToken, mockedTransport)
+    const onboarding = createOnboarding({
+      store: h.store,
+      registry: h.registry,
+      memory: h.memory,
+      reader,
+      research: h.research,
+      planning: h.planning,
+      observing: false,
+      ownerId: 'local-owner',
+      envRepos,
+      readToken: overrides.readToken ?? secretReadToken,
+      writeToken: overrides.writeToken ?? secretWriteToken,
+      repoTransport: mockedTransport,
+    })
+    const sessionManager = createSessionManager({ bootstrapSecret: 'repos-test-secret-only' })
+    const poller = createDamPoller({ bindings: [], disabled: true, adapter: {} })
+    const office = createOfficeServer({
+      poller,
+      sessionManager,
+      onboarding,
+      registry: h.registry,
+      port: 0,
+    })
+    return { h, office, sessionManager }
+  }
+
+  let { h, office, sessionManager } = boot()
+  let { port } = await office.listen()
+  t.after(async () => {
+    await office.close()
+    h.store.close()
+  })
+
+  async function req(cookie, path, body, expectedStatus = 200) {
+    const res = await fetch('http://127.0.0.1:' + port + '/api/v1/onboarding/' + path, {
+      method: body !== undefined ? 'POST' : 'GET',
+      headers: { cookie, 'Content-Type': 'application/json' },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+    assert.equal(res.status, expectedStatus, `${path} -> ${res.status}`)
+    const text = await res.text()
+    assert.ok(!text.includes(secretReadToken), 'Response must never leak read token')
+    assert.ok(!text.includes(secretWriteToken), 'Response must never leak write token')
+    return JSON.parse(text)
+  }
+
+  // Unauthenticated request rejected
+  await req('', 'github/repos', { action: 'add', repo: 'Acme/Added' }, 401)
+  assert.equal(transportCalls.length, 0)
+
+  const cookie = sessionManager.issueSessionCookie().cookie.split(';')[0]
+
+  // Env-only behavior intact before any DB rows exist
+  const initialPortfolio = await req(cookie, 'portfolio')
+  assert.deepEqual(
+    initialPortfolio.repositories.map((r) => r.name),
+    ['Example/Alpha'],
+  )
+
+  // Validation errors on add
+  for (const bad of [
+    { action: 'add', repo: '' },
+    { action: 'add', repo: 'no-slash' },
+    { action: 'add', repo: '../escape' },
+    { action: 'add', repo: 'owner/..' },
+    { action: 'add', repo: 'owner/.' },
+    { action: 'add', repo: 'owner/a..b' },
+    { action: 'add', repo: 'owner/repo/extra' },
+    { action: 'add', repo: 'owner/bad space' },
+    { action: 'add', repo: 'Acme/Added', extra: true },
+    { action: 'unknown' },
+  ]) {
+    await req(cookie, 'github/repos', bad, 422)
+  }
+  assert.equal(transportCalls.length, 0)
+
+  // Upstream errors on add do not leak tokens or persist
+  await req(cookie, 'github/repos', { action: 'add', repo: 'Acme/Missing' }, 404)
+  await req(cookie, 'github/repos', { action: 'add', repo: 'Acme/Forbidden' }, 403)
+  assert.deepEqual(listOnboardingRepos(h.store.db), [])
+
+  // Add existing repo persists and updates portfolio immediately without restart
+  const added = await req(cookie, 'github/repos', { action: 'add', repo: 'Acme/Added' })
+  assert.deepEqual(added, {
+    repo: 'Acme/Added',
+    repos: ['Example/Alpha', 'Acme/Added'],
+  })
+  const afterAdd = await req(cookie, 'portfolio')
+  assert.deepEqual(
+    afterAdd.repositories.map((r) => r.name),
+    ['Example/Alpha', 'Acme/Added'],
+  )
+  // Immediately scannable without restart
+  const addedEntry = afterAdd.repositories.find((r) => r.name === 'Acme/Added')
+  const scanned = await req(cookie, 'scan', { repositoryId: addedEntry.id, consent: true })
+  assert.equal(scanned.report.repository.name, 'Acme/Added')
+
+  // Case-insensitive deduplication
+  const dup = await req(cookie, 'github/repos', { action: 'add', repo: 'acme/added' })
+  assert.equal(dup.repos.length, 2)
+  assert.equal(listOnboardingRepos(h.store.db).length, 1)
+
+  // Validation errors on create
+  for (const bad of [
+    { action: 'create', name: '' },
+    { action: 'create', name: '.' },
+    { action: 'create', name: '..' },
+    { action: 'create', name: 'bad..name' },
+    { action: 'create', name: 'bad/name' },
+    { action: 'create', name: 'a'.repeat(101) },
+    { action: 'create', name: 'ok-name', private: 'yes' },
+    { action: 'create', name: 'ok-name', extra: 1 },
+  ]) {
+    await req(cookie, 'github/repos', bad, 422)
+  }
+
+  // Upstream errors on create
+  const existsErr = await req(cookie, 'github/repos', { action: 'create', name: 'exists-repo' }, 422)
+  assert.match(existsErr.error, /already exists/i)
+  await req(cookie, 'github/repos', { action: 'create', name: 'denied-repo' }, 403)
+
+  // Create defaults private: true and auto_init: true, uses writeToken
+  const created = await req(cookie, 'github/repos', {
+    action: 'create',
+    name: 'fresh-pilot',
+    description: 'Pilot repo',
+  })
+  assert.deepEqual(created, {
+    repo: 'Acme/fresh-pilot',
+    url: 'https://github.com/Acme/fresh-pilot',
+    repos: ['Example/Alpha', 'Acme/Added', 'Acme/fresh-pilot'],
+  })
+  const createCall = transportCalls.find(
+    (c) => c.method === 'POST' && JSON.parse(String(c.init.body)).name === 'fresh-pilot',
+  )
+  assert.ok(createCall)
+  assert.equal(createCall.init.headers.Authorization, 'Bearer ' + secretWriteToken)
+  assert.deepEqual(JSON.parse(String(createCall.init.body)), {
+    name: 'fresh-pilot',
+    description: 'Pilot repo',
+    private: true,
+    auto_init: true,
+  })
+
+  // Create with private: false sends private: false
+  await req(cookie, 'github/repos', { action: 'create', name: 'public-pilot', private: false })
+  const publicCall = transportCalls.find(
+    (c) => c.method === 'POST' && JSON.parse(String(c.init.body)).name === 'public-pilot',
+  )
+  assert.equal(JSON.parse(String(publicCall.init.body)).private, false)
+
+  // Persists across server restart
+  await office.close()
+  h.store.close()
+  ;({ h, office, sessionManager } = boot())
+  ;({ port } = await office.listen())
+  const cookie2 = sessionManager.issueSessionCookie().cookie.split(';')[0]
+  const reloaded = await req(cookie2, 'portfolio')
+  assert.deepEqual(
+    reloaded.repositories.map((r) => r.name),
+    ['Example/Alpha', 'Acme/Added', 'Acme/fresh-pilot', 'Acme/public-pilot'],
+  )
+
+  // Missing token fails closed with 422
+  await office.close()
+  h.store.close()
+  ;({ h, office, sessionManager } = boot({ readToken: '', writeToken: '' }))
+  ;({ port } = await office.listen())
+  const cookie3 = sessionManager.issueSessionCookie().cookie.split(';')[0]
+  await req(cookie3, 'github/repos', { action: 'add', repo: 'Acme/Added' }, 422)
+  await req(cookie3, 'github/repos', { action: 'create', name: 'no-token' }, 422)
 })

@@ -56,7 +56,7 @@ export type BobProcessHandle = {
 export type BobProcessStarter = (
   command: string,
   args: string[],
-  options: { cwd: string },
+  options: { cwd: string; env?: NodeJS.ProcessEnv },
 ) => BobProcessHandle
 
 export type BobSessionStateChangeEvent = {
@@ -74,6 +74,9 @@ export type BobRunProviderOptions = {
   projectWorkspaces?: Record<string, string>
   bindingWorkspaces?: Record<string, string>
   allowedWorkspaceRoots?: readonly string[]
+  resolveProjectWorkspace?: (
+    projectId: string,
+  ) => { repoPath?: string; baseEnvPath?: string; conventionsSummary?: string } | undefined
   enableMcp?: boolean
   persistSessions?: boolean
   staleWorkspaceMaxAgeMs?: number
@@ -89,6 +92,7 @@ export type BobRunProvider = RunProviderAdapter & {
   getObservedSessions(agentId: string): RawDamSession[]
   hasSession(sessionId: string): boolean
   isAllowedAgent(agentId: string): boolean
+  registerAgent(agentId: string): void
 }
 
 const MAX_STDIO_BYTES = 5 * 1024 * 1024
@@ -251,6 +255,15 @@ function readNonNegativeNumber(value: unknown): number | null {
   return value
 }
 
+const BOB_ACRONYMS: Record<string, string> = {
+  ui: 'UI',
+  qa: 'QA',
+  api: 'API',
+  cli: 'CLI',
+  pr: 'PR',
+  db: 'DB',
+}
+
 export function formatBobAgentLabel(agentId: string): string {
   const parts = agentId
     .trim()
@@ -258,7 +271,10 @@ export function formatBobAgentLabel(agentId: string): string {
     .filter((part) => part.length > 0)
   if (parts.length === 0) return agentId
   return parts
-    .map((part) => part[0].toUpperCase() + part.slice(1))
+    .map((part) => {
+      const lower = part.toLowerCase()
+      return BOB_ACRONYMS[lower] ?? part[0].toUpperCase() + part.slice(1)
+    })
     .join(' ')
 }
 
@@ -269,14 +285,23 @@ export function formatBobAgentLabel(agentId: string): string {
 export function defaultBobProcessStarter(
   command: string,
   args: string[],
-  options: { cwd: string },
+  options: { cwd: string; env?: NodeJS.ProcessEnv },
 ): BobProcessHandle {
+  const SECRET_KEY_RE = /^(WATCHHOUSE_|DAM_|GH_TOKEN$|GITHUB_TOKEN$)/i
+  const env: NodeJS.ProcessEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !SECRET_KEY_RE.test(key)),
+  )
+  if (options.env) {
+    for (const [key, value] of Object.entries(options.env)) {
+      if (value !== undefined && !SECRET_KEY_RE.test(key)) {
+        env[key] = value
+      }
+    }
+  }
   const child = spawn(command, args, {
     cwd: options.cwd,
     // The local worker never needs the control plane's API or publication credentials.
-    env: Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-      !/^(WATCHHOUSE_|DAM_|GH_TOKEN$|GITHUB_TOKEN$)/i.test(key))),
-
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 
@@ -438,6 +463,7 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
   const projectWorkspaces = options.projectWorkspaces
   const bindingWorkspaces = options.bindingWorkspaces
   const allowedWorkspaceRoots = options.allowedWorkspaceRoots
+  const resolveProjectWorkspace = options.resolveProjectWorkspace
   const enableMcp = Boolean(options.enableMcp)
   const persistSessions = options.persistSessions !== false
   const staleWorkspaceMaxAgeMs =
@@ -634,20 +660,39 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
     async submit(input: ProviderSubmitInput): Promise<ProviderSubmitResult> {
       const safeAgentId = resolveAllowedAgentId(input.bindingId, input.damAgentId)
       const prompt = buildStructuredPrompt(input)
-      const configuredWorkspace =
-        (bindingWorkspaces && Object.prototype.hasOwnProperty.call(bindingWorkspaces, input.bindingId)
+      const bindingWorkspace =
+        bindingWorkspaces && Object.prototype.hasOwnProperty.call(bindingWorkspaces, input.bindingId)
           ? bindingWorkspaces[input.bindingId]
-          : undefined) ??
-        (projectWorkspaces && Object.prototype.hasOwnProperty.call(projectWorkspaces, input.projectId)
+          : undefined
+      const staticProjectWorkspace =
+        projectWorkspaces && Object.prototype.hasOwnProperty.call(projectWorkspaces, input.projectId)
           ? projectWorkspaces[input.projectId]
-          : undefined) ??
-        (projectWorkspaces && Object.prototype.hasOwnProperty.call(projectWorkspaces, '*')
+          : undefined
+      const wildcardProjectWorkspace =
+        projectWorkspaces && Object.prototype.hasOwnProperty.call(projectWorkspaces, '*')
           ? projectWorkspaces['*']
-          : undefined)
+          : undefined
+      const managedWorkspace =
+        !bindingWorkspace && !staticProjectWorkspace && resolveProjectWorkspace
+          ? resolveProjectWorkspace(input.projectId)
+          : undefined
+      const configuredWorkspace =
+        bindingWorkspace ??
+        staticProjectWorkspace ??
+        managedWorkspace?.repoPath ??
+        wildcardProjectWorkspace
+
+      const effectiveAllowedRoots =
+        managedWorkspace?.repoPath &&
+        configuredWorkspace === managedWorkspace.repoPath &&
+        allowedWorkspaceRoots &&
+        allowedWorkspaceRoots.length > 0
+          ? [...allowedWorkspaceRoots, workspaceRoot]
+          : allowedWorkspaceRoots
 
       const validatedConfiguredWorkspace =
         configuredWorkspace !== undefined
-          ? validateConfiguredWorkspace(configuredWorkspace, allowedWorkspaceRoots)
+          ? validateConfiguredWorkspace(configuredWorkspace, effectiveAllowedRoots)
           : undefined
       const rawAgentContext = (
         input as ProviderSubmitInput & { agentContext?: LocalAgentContext }
@@ -661,8 +706,22 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
         agentId: safeAgentId,
         memoryContext: input.memoryContext,
         agentContext: rawAgentContext,
+        conventionsSummary: managedWorkspace?.conventionsSummary,
+        sharedBaseVenvPath: managedWorkspace?.baseEnvPath,
       })
       const agentWorkspace = preparedWorkspace.workspacePath
+      const sharedBaseVenvPath = managedWorkspace?.baseEnvPath
+      const baseVenvBin = sharedBaseVenvPath ? join(sharedBaseVenvPath, 'bin') : null
+      const spawnEnvOverrides: NodeJS.ProcessEnv | undefined =
+        sharedBaseVenvPath &&
+        baseVenvBin &&
+        existsSync(baseVenvBin) &&
+        !existsSync(join(agentWorkspace, '.venv', 'bin'))
+          ? {
+              VIRTUAL_ENV: sharedBaseVenvPath,
+              PATH: process.env.PATH ? `${baseVenvBin}:${process.env.PATH}` : baseVenvBin,
+            }
+          : undefined
       const sessionId = `bob-${input.runId}`
       const nowIso = new Date(clock()).toISOString()
 
@@ -709,7 +768,11 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
 
       let handle: BobProcessHandle
       try {
-        handle = starter(bobBin, args, { cwd: agentWorkspace })
+        handle = starter(
+          bobBin,
+          args,
+          spawnEnvOverrides ? { cwd: agentWorkspace, env: spawnEnvOverrides } : { cwd: agentWorkspace },
+        )
       } catch {
         state.state = 'failed'
         state.updatedAt = new Date(clock()).toISOString()
@@ -965,6 +1028,10 @@ export function createBobRunProvider(options: BobRunProviderOptions): BobRunProv
     isAllowedAgent(agentId: string): boolean {
       if (typeof agentId !== 'string') return false
       return allowedAgentIds.has(agentId.trim())
+    },
+
+    registerAgent(agentId: string): void {
+      allowedAgentIds.add(validateAgentId(agentId))
     },
   }
 }

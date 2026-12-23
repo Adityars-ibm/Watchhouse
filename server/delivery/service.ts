@@ -12,6 +12,13 @@ import { hashRequestPayload } from '../registry/validation.ts'
 import { sanitizeSummary } from '../runs/validation.ts'
 import type { DeliveryStore, StoredPullRequest } from '../store/delivery-store.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
+import { DEFAULT_REVIEW_APPROVAL_POLICY } from '../../contracts/governance-v1.ts'
+import {
+  buildIdempotencyKey,
+  type LedgerService,
+} from '../governance/ledger-service.ts'
+
+export const REVIEW_APPROVAL_POLICY = DEFAULT_REVIEW_APPROVAL_POLICY
 import {
   createDisposableRepoAdapter,
   type DeliveryRepoAdapter,
@@ -47,6 +54,7 @@ export type DeliveryServiceOptions = {
   isOwnerAuthorizedForProject?: (ownerId: string, projectId: string) => boolean
   clock?: () => number
   getProjectName?: (projectId: string) => string | null
+  ledger?: LedgerService
 }
 
 export type CreateTraceResult = {
@@ -291,6 +299,7 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
     allowDisposableAdapter = false,
     isOwnerAuthorizedForProject = () => true,
     getProjectName,
+    ledger,
   } = options
 
   let disposableAdapter: DeliveryRepoAdapter | null = null
@@ -472,7 +481,9 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
 
     if (eligibleApprovalCount < pr.requiredApprovals) {
       blockers.push(
-        `Need ${pr.requiredApprovals} distinct eligible independent approval${pr.requiredApprovals === 1 ? '' : 's'}.`,
+        pr.requiredApprovals === 1
+          ? 'Need 1 distinct eligible independent approval (fast_path non-functional low-risk only).'
+          : `Need ${pr.requiredApprovals} distinct eligible independent approvals from any active non-author role (e.g., QA + Architect, Security, or Research).`,
       )
     }
 
@@ -643,6 +654,31 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
         }
         store.insertTrace(trace)
 
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: trace.projectId,
+            idempotencyKey: buildIdempotencyKey('delivery', 'trace_created', input.idempotencyKey ?? trace.changeId),
+            timestamp: nowIso,
+            actor: { actorId: ownerId, actorKind: 'owner' },
+            correlationId: trace.changeId,
+            source: 'delivery',
+            action: 'delivery.trace_created',
+            eventType: 'release',
+            summary: `Created delivery trace ${trace.changeId} (${trace.riskTier} risk, issue ${trace.parentIssueId}).`,
+            result: 'recorded',
+            highRisk: false,
+            evidenceRefs: [{ kind: 'delivery_trace', id: trace.changeId }],
+            payload: {
+              changeId: trace.changeId,
+              parentIssueId: trace.parentIssueId,
+              decisionId: trace.decisionId,
+              riskTier: trace.riskTier,
+              autonomyLevel: trace.autonomyLevel,
+              specApproved: trace.specApproved,
+            },
+          })
+        }
+
         const result: CreateTraceResult = { trace, noOp: false }
         if (input.idempotencyKey) {
           store.saveIdempotency(input.idempotencyKey, 'create_trace', payloadHash, result)
@@ -683,13 +719,13 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           )
         }
 
-        // Fast-path eligibility: only non-functional low-risk changes may use requiredApprovals: 1
+        // Fast-path eligibility (BUG-016): strictly non-functional low-risk changes may use requiredApprovals: 1
         if (
           input.kind === 'fast_path' &&
-          (trace.riskTier !== 'low' || input.nonFunctionalLowRisk === false)
+          (trace.riskTier !== 'low' || input.nonFunctionalLowRisk !== true)
         ) {
           throw new DeliveryPolicyError(
-            'Fast-path single approval is only allowed for non-functional low-risk changes.',
+            `Fast-path single approval (requiredApprovals: 1) is strictly restricted to non-functional low-risk changes. ${DEFAULT_REVIEW_APPROVAL_POLICY.summary}`,
           )
         }
 
@@ -799,6 +835,39 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
         return prep.early
       }
       await prep.projectAdapter.publishCheck(prep.publishCheckInput)
+      if (ledger) {
+        ledger.recordLedgerEvent({
+          projectId: prep.result.candidate.projectId,
+          idempotencyKey: buildIdempotencyKey(
+            'delivery',
+            'pr_registered',
+            input.idempotencyKey ?? `${prep.result.candidate.prId}:${prep.result.candidate.headSha}`,
+          ),
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: prep.result.candidate.changeId,
+          source: 'delivery',
+          action: 'delivery.pr_registered',
+          eventType: 'review',
+          summary: `Registered ${prep.result.candidate.kind} PR ${prep.result.candidate.prId} (requiredApprovals: ${prep.result.candidate.requiredApprovals}).`,
+          result: 'recorded',
+          highRisk: false,
+          evidenceRefs: [
+            { kind: 'pr', id: prep.result.candidate.prId },
+            { kind: 'delivery_trace', id: prep.result.candidate.changeId },
+          ],
+          payload: {
+            prId: prep.result.candidate.prId,
+            changeId: prep.result.candidate.changeId,
+            kind: prep.result.candidate.kind,
+            headSha: prep.result.candidate.headSha,
+            baseSha: prep.result.candidate.baseSha,
+            specDigest: prep.result.candidate.specDigest,
+            requiredApprovals: prep.result.candidate.requiredApprovals,
+            revisionChanged: prep.result.revisionChanged,
+            policySummary: DEFAULT_REVIEW_APPROVAL_POLICY.summary,
+          },
+        })
+      }
       if (input.idempotencyKey) {
         store.transaction(() => {
           store.saveIdempotency(input.idempotencyKey!, 'register_pr', payloadHash, prep.result)
@@ -881,6 +950,48 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
         return prep.early
       }
       await prep.projectAdapter.publishCheck(prep.publishCheckInput)
+      if (ledger) {
+        const v = prep.result.verdict
+        const c = prep.result.candidate
+        ledger.recordLedgerEvent({
+          projectId: c.projectId,
+          idempotencyKey: buildIdempotencyKey('delivery', 'verdict_submitted', input.idempotencyKey ?? v.verdictId),
+          actor: { actorId: v.reviewerId, actorKind: 'agent' },
+          correlationId: c.changeId,
+          source: 'delivery',
+          action: 'delivery.verdict_submitted',
+          eventType: 'review',
+          summary: `Verdict ${v.verdict} by ${v.reviewerId} (${v.role}) on ${c.prId} (${v.eligible ? 'eligible' : 'ineligible'}; ${c.eligibleApprovalCount}/${c.requiredApprovals} approvals).`,
+          result:
+            v.verdict === 'veto'
+              ? 'blocked'
+              : v.verdict === 'request_changes'
+                ? 'denied'
+                : v.eligible
+                  ? 'allowed'
+                  : 'recorded',
+          highRisk: false,
+          evidenceRefs: [
+            { kind: 'pr', id: c.prId },
+            { kind: 'verdict', id: v.verdictId },
+          ],
+          payload: {
+            prId: c.prId,
+            changeId: c.changeId,
+            verdictId: v.verdictId,
+            reviewerId: v.reviewerId,
+            role: v.role,
+            verdict: v.verdict,
+            eligible: v.eligible,
+            ineligibilityReason: v.ineligibilityReason,
+            isShadow: v.isShadow,
+            headSha: v.headSha,
+            requiredApprovals: c.requiredApprovals,
+            eligibleApprovalCount: c.eligibleApprovalCount,
+            peerReviewCheck: c.peerReviewCheck,
+          },
+        })
+      }
       if (typeof prep.projectAdapter.publishPrComment === 'function') {
         try {
           await prep.projectAdapter.publishPrComment(prep.publishCommentInput)
@@ -1079,6 +1190,43 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           currentTrace,
           { nowIso },
         )
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: currentPr.projectId,
+            idempotencyKey: buildIdempotencyKey('delivery', 'ci_synced', currentPr.prId, currentPr.headSha, syncResult.state, nowIso),
+            timestamp: nowIso,
+            actor: { actorId: ownerId, actorKind: 'owner' },
+            correlationId: currentPr.changeId,
+            source: 'delivery',
+            action: 'delivery.ci_synced',
+            eventType: 'policy_check',
+            summary: `CI status synced for ${currentPr.prId}: ${syncResult.state} (ciPassed=${syncResult.ciPassed}).`,
+            result:
+              syncResult.state === 'unknown'
+                ? 'unknown'
+                : syncResult.ciPassed
+                  ? 'succeeded'
+                  : 'failed',
+            highRisk: false,
+            gap:
+              syncResult.state === 'unknown'
+                ? {
+                    code: 'provider_unavailable',
+                    field: 'ciStatus',
+                    message: 'CI status returned unknown during sync.',
+                  }
+                : null,
+            evidenceRefs: [{ kind: 'pr', id: currentPr.prId }],
+            payload: {
+              prId: currentPr.prId,
+              headSha: currentPr.headSha,
+              state: syncResult.state,
+              ciPassed: syncResult.ciPassed,
+              checkCount: syncResult.checkCount,
+              changed: true,
+            },
+          })
+        }
         return {
           candidate: { ...recomputed.pr, verdicts: recomputed.verdicts },
           trace: currentTrace,
@@ -1181,7 +1329,9 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
         }
         if (currentPr.eligibleApprovalCount < currentPr.requiredApprovals) {
           throw new DeliveryPolicyError(
-            `Merge blocked: need ${currentPr.requiredApprovals} distinct eligible approval${currentPr.requiredApprovals === 1 ? '' : 's'}, have ${currentPr.eligibleApprovalCount}.`,
+            currentPr.requiredApprovals === 1
+              ? `Merge blocked: need 1 distinct eligible independent approval (fast_path non-functional low-risk only), have ${currentPr.eligibleApprovalCount}.`
+              : `Merge blocked: need ${currentPr.requiredApprovals} distinct eligible independent approvals from any active non-author role (e.g., QA + Architect, Security, or Research), have ${currentPr.eligibleApprovalCount}.`,
           )
         }
         if (currentPr.peerReviewCheck !== 'passed') {
@@ -1205,6 +1355,41 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
       if (prep.kind === 'mismatch') {
         await prep.projectAdapter.publishCheck(prep.publishCheckInput)
         throw new DeliveryPolicyError(prep.mismatchError)
+      }
+
+      if (ledger) {
+        // High-risk fail-closed guard: abort before external merge/queue call if ledger write fails.
+        ledger.recordLedgerEvent({
+          projectId: prep.currentPr.projectId,
+          idempotencyKey: buildIdempotencyKey(
+            'delivery',
+            'merge_requested',
+            input.idempotencyKey ?? `${prep.currentPr.prId}:${prep.currentPr.headSha}:${Boolean(input.mergeNow)}`,
+          ),
+          timestamp: prep.nowIso,
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: prep.currentPr.changeId,
+          source: 'delivery',
+          action: input.mergeNow ? 'delivery.merge_requested' : 'delivery.merge_queued_requested',
+          eventType: 'release',
+          summary: `High-risk ${input.mergeNow ? 'merge' : 'merge queue'} authorized for ${prep.currentPr.prId} (${prep.currentPr.eligibleApprovalCount}/${prep.currentPr.requiredApprovals} approvals).`,
+          result: 'recorded',
+          highRisk: true,
+          evidenceRefs: [
+            { kind: 'pr', id: prep.currentPr.prId },
+            { kind: 'delivery_trace', id: prep.currentPr.changeId },
+          ],
+          payload: {
+            prId: prep.currentPr.prId,
+            changeId: prep.currentPr.changeId,
+            headSha: prep.currentPr.headSha,
+            kind: prep.currentPr.kind,
+            mergeNow: Boolean(input.mergeNow),
+            shadowComparisonMode: prep.trace.shadowComparisonMode,
+            eligibleApprovalCount: prep.currentPr.eligibleApprovalCount,
+            requiredApprovals: prep.currentPr.requiredApprovals,
+          },
+        })
       }
 
       // Perform all external GitHub/adapter I/O strictly outside SQLite transactions.
@@ -1325,6 +1510,38 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           merged,
           noOp: false,
         }
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: nextPr.projectId,
+            idempotencyKey: buildIdempotencyKey('delivery', 'merge_outcome', input.idempotencyKey ?? receipt.receiptId),
+            timestamp: nowIso,
+            actor: { actorId: 'merge_service', actorKind: 'system' },
+            correlationId: trace.changeId,
+            source: 'delivery',
+            action: result.shadowOnly
+              ? 'delivery.shadow_verdict'
+              : merged
+                ? 'delivery.merged'
+                : 'delivery.merge_queued',
+            eventType: 'release',
+            summary: receipt.summary,
+            result: merged ? 'succeeded' : 'recorded',
+            highRisk: false,
+            evidenceRefs: [
+              { kind: 'pr', id: nextPr.prId },
+              { kind: 'delivery_receipt', id: receipt.receiptId },
+            ],
+            payload: {
+              prId: nextPr.prId,
+              changeId: trace.changeId,
+              receiptId: receipt.receiptId,
+              receiptKind: receipt.kind,
+              merged,
+              shadowOnly: result.shadowOnly,
+              candidateSha: receipt.candidateSha,
+            },
+          })
+        }
         if (input.idempotencyKey) {
           store.saveIdempotency(input.idempotencyKey, 'queue_merge', payloadHash, result)
         }
@@ -1394,6 +1611,28 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
         return prep.early
       }
 
+      if (ledger) {
+        // High-risk fail-closed guard before archive commit.
+        ledger.recordLedgerEvent({
+          projectId: prep.trace.projectId,
+          idempotencyKey: buildIdempotencyKey('delivery', 'archive_requested', input.idempotencyKey ?? changeId),
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: changeId,
+          source: 'delivery',
+          action: 'delivery.archive_requested',
+          eventType: 'release',
+          summary: `Archive requested for delivery trace ${changeId}.`,
+          result: 'recorded',
+          highRisk: true,
+          evidenceRefs: [{ kind: 'delivery_trace', id: changeId }],
+          payload: {
+            changeId,
+            specDigest: prep.specDigest,
+            mergedShaCount: prep.mergedShas.length,
+          },
+        })
+      }
+
       // External GitHub/adapter I/O strictly outside SQLite transactions.
       const archiveRes = await prep.projectAdapter.archiveCommit({
         changeId,
@@ -1444,6 +1683,30 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           receipt,
           noOp: false,
         }
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: updatedTrace.projectId,
+            idempotencyKey: buildIdempotencyKey('delivery', 'trace_archived', input.idempotencyKey ?? receipt.receiptId),
+            timestamp: nowIso,
+            actor: { actorId: input.actor === 'owner' ? ownerId : 'merge_service', actorKind: input.actor === 'owner' ? 'owner' : 'system' },
+            correlationId: changeId,
+            source: 'delivery',
+            action: 'delivery.trace_archived',
+            eventType: 'release',
+            summary: receipt.summary,
+            result: 'succeeded',
+            highRisk: false,
+            evidenceRefs: [
+              { kind: 'delivery_trace', id: changeId },
+              { kind: 'delivery_receipt', id: receipt.receiptId },
+            ],
+            payload: {
+              changeId,
+              receiptId: receipt.receiptId,
+              archiveCommitSha: archiveRes.archiveCommitSha,
+            },
+          })
+        }
         if (input.idempotencyKey) {
           store.saveIdempotency(input.idempotencyKey, 'archive_trace', payloadHash, result)
         }
@@ -1478,6 +1741,29 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
 
       if ('early' in prep && prep.early) {
         return prep.early
+      }
+
+      if (ledger) {
+        // High-risk fail-closed guard before rollback commit.
+        ledger.recordLedgerEvent({
+          projectId: prep.trace.projectId,
+          idempotencyKey: buildIdempotencyKey('delivery', 'rollback_requested', input.idempotencyKey ?? `${changeId}:${prep.candidateSha}`),
+          actor: { actorId: ownerId, actorKind: 'owner' },
+          correlationId: changeId,
+          source: 'delivery',
+          action: 'delivery.rollback_requested',
+          eventType: 'release',
+          summary: `Rollback requested for delivery trace ${changeId}.`,
+          statedRationale: prep.reason,
+          result: 'recorded',
+          highRisk: true,
+          evidenceRefs: [{ kind: 'delivery_trace', id: changeId }],
+          payload: {
+            changeId,
+            candidateSha: prep.candidateSha,
+            specDigest: prep.specDigest,
+          },
+        })
       }
 
       // External GitHub/adapter I/O strictly outside SQLite transactions.
@@ -1515,6 +1801,31 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           trace: updatedTrace,
           receipt,
           noOp: false,
+        }
+        if (ledger) {
+          ledger.recordLedgerEvent({
+            projectId: updatedTrace.projectId,
+            idempotencyKey: buildIdempotencyKey('delivery', 'trace_rolled_back', input.idempotencyKey ?? receipt.receiptId),
+            timestamp: nowIso,
+            actor: { actorId: input.actor === 'owner' ? ownerId : 'merge_service', actorKind: input.actor === 'owner' ? 'owner' : 'system' },
+            correlationId: changeId,
+            source: 'delivery',
+            action: 'delivery.trace_rolled_back',
+            eventType: 'release',
+            summary: receipt.summary,
+            statedRationale: prep.reason,
+            result: 'succeeded',
+            highRisk: false,
+            evidenceRefs: [
+              { kind: 'delivery_trace', id: changeId },
+              { kind: 'delivery_receipt', id: receipt.receiptId },
+            ],
+            payload: {
+              changeId,
+              receiptId: receipt.receiptId,
+              rollbackCommitSha: rollbackRes.rollbackCommitSha,
+            },
+          })
         }
         if (input.idempotencyKey) {
           store.saveIdempotency(input.idempotencyKey, 'rollback_trace', payloadHash, result)

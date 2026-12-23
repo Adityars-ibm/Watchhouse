@@ -1,5 +1,5 @@
 import { ReviewHistory } from '../onboarding/Report.tsx'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   BookOpen,
   Clock3,
@@ -18,15 +18,21 @@ import {
 } from '../../contracts/memory-fixtures.ts'
 import type {
   DriftConflict,
+  MemoryKind,
   MemoryRecord,
   MemorySnapshot,
   MemorySourceRef,
+  MemoryTrustStatus,
   OnboardingReport,
   RecallBundle,
 } from '../../contracts/memory-v1.ts'
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
+import {
+  sanitizeNoteHtmlToMarkdown,
+  summarizeStructuredJson,
+} from '../ui/format.ts'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { Panel } from './Panel'
@@ -63,6 +69,59 @@ function formatAgentLabel(bindingId: string, agentInfo: Map<string, AgentInfo>):
   if (!info) return bindingId
   return info.role ? `${info.name} (${info.role})` : info.name
 }
+
+function isExternalEvidenceRecord(record: MemoryRecord): boolean {
+  return (
+    record.kind === 'research_evidence' ||
+    record.sources.some((s) => s.kind === 'research')
+  )
+}
+
+function prepareMemoryBody(raw: string): {
+  markdown: string
+  prettyJson: string | null
+  rawJson: string | null
+} {
+  const parsed = summarizeStructuredJson(raw, 400)
+  if (parsed.isJson) {
+    return {
+      markdown: sanitizeNoteHtmlToMarkdown(parsed.summary),
+      prettyJson: parsed.pretty,
+      rawJson: parsed.pretty ? null : raw,
+    }
+  }
+  return {
+    markdown: sanitizeNoteHtmlToMarkdown(raw),
+    prettyJson: null,
+    rawJson: null,
+  }
+}
+
+const kindLabels: Record<MemoryKind, string> = {
+  handoff: 'Handoff',
+  decision: 'Decision',
+  failed_approach: 'Dead end',
+  open_question: 'Open question',
+  lesson: 'Lesson',
+  note: 'Note',
+  research_evidence: 'Research evidence',
+}
+
+const trustLabels: Record<Exclude<MemoryTrustStatus, 'expired'>, string> = {
+  reviewed: 'Reviewed',
+  untrusted_evidence: 'Unreviewed / external',
+  superseded: 'Superseded',
+}
+
+const layerHints: Record<string, string> = {
+  all: 'Showing all active memory layers allowed in this mode.',
+  private_note: 'Private notes belong to one agent, expire after 30 days, and stay out of replacement recall.',
+  assignment_handoff: 'Assignment handoffs carry verified progress, dead ends, and next checks between agents.',
+  project_decision: 'Project decisions record approved choices and failed experiments for this project.',
+  org_lesson: 'Organization lessons are reviewed takeaways safe to reuse across projects.',
+}
+
+const CUSTOM_BINDING_OPTION = '__custom__'
 
 const memoryLayersHelp = (
   <div>
@@ -156,17 +215,36 @@ function Drift({
         )}
       </div>
       <h2>{d.title}</h2>
-      <MarkdownBlock content={d.summary} />
+      <MarkdownBlock content={prepareMemoryBody(d.summary).markdown} />
       <div className="mem-comparison">
         <div>
-          <b>Observed code</b>
+          <b>
+            Observed code{' '}
+            <HelpTip
+              label="Observed code reference"
+              content="Code path or commit where behavior diverges from the approved spec."
+            />
+          </b>
           <Citation source={d.observedCodeRef} />
         </div>
         <div>
-          <b>Approved spec</b>
+          <b>
+            Approved spec{' '}
+            <HelpTip
+              label="Approved spec reference"
+              content="Baseline OpenSpec requirement or decision that the observed code should match."
+            />
+          </b>
           <Citation source={d.approvedSpecRef} />
         </div>
       </div>
+      {!resolved && (
+        <small className="field-hint">
+          {live
+            ? 'Marking resolved records that code and spec are aligned again. It does not edit git files or specs.'
+            : 'Preview resolve simulates clearing this conflict offline.'}
+        </small>
+      )}
       {error && (
         <p role="alert" className="mem-caution" style={{ marginTop: 10 }}>
           {error}
@@ -202,6 +280,10 @@ function Onboarding({ report: r }: { report: OnboardingReport }) {
       <div className="mem-line">
         <BookOpen aria-hidden="true" />
         <h2>Onboarding report</h2>
+        <HelpTip
+          label="About onboarding reports"
+          content="Read-only repository scan capturing architecture, dependencies, test entry points, and risks. Items under Unverified inferences still need human confirmation."
+        />
       </div>
       <small>
         Read-only · Scanned <Timestamp value={r.scannedAt} />
@@ -247,6 +329,8 @@ function RecordCard({
   const resolvedAgent = r.bindingId
     ? formatAgentLabel(r.bindingId, agentInfo)
     : null
+  const isExternal = isExternalEvidenceRecord(r)
+  const body = prepareMemoryBody(r.summary)
   return (
     <article
       id={'memory-' + r.id}
@@ -270,9 +354,18 @@ function RecordCard({
           <span className="mem-tag">Open question</span>
         )}
         {r.trustStatus === 'untrusted_evidence' ? (
-          <span className="mem-tag mem-warning">
+          <span
+            className={isExternal ? 'mem-tag mem-warning' : 'mem-tag'}
+            title={
+              isExternal
+                ? 'External research evidence cannot automatically update policy.'
+                : 'Automatically captured agent run note. Policy writes are disabled until reviewed.'
+            }
+          >
             <ShieldAlert aria-hidden="true" />
-            Untrusted external evidence · Read-only
+            {isExternal
+              ? 'External evidence · Read-only'
+              : 'Unreviewed agent note · Read-only'}
           </span>
         ) : (
           <span
@@ -284,10 +377,39 @@ function RecordCard({
             {r.trustStatus === 'reviewed' ? 'Reviewed' : 'Superseded'}
           </span>
         )}
+        <HelpTip
+          label="About trust status"
+          content={
+            r.trustStatus === 'untrusted_evidence'
+              ? isExternal
+                ? 'External research evidence is read-only and cannot automatically update policy or rules.'
+                : 'Automatically captured agent run notes are quarantined as read-only until reviewed.'
+              : r.trustStatus === 'reviewed'
+                ? 'Reviewed and safe to include in handoffs and replacement recall.'
+                : 'Replaced by a newer decision or record; kept for audit history.'
+          }
+        />
         <Timestamp value={r.createdAt} />
       </div>
       <h2>{r.title}</h2>
-      <MarkdownBlock content={r.summary} />
+      <MarkdownBlock content={body.markdown} />
+      {(body.prettyJson || body.rawJson) && (
+        <div style={{ marginTop: 8 }}>
+          <TechDetails label={body.prettyJson ? 'Formatted JSON note' : 'Raw note payload'}>
+            <pre
+              style={{
+                margin: 0,
+                overflowX: 'auto',
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+                fontSize: 12,
+              }}
+            >
+              {body.prettyJson ?? body.rawJson}
+            </pre>
+          </TechDetails>
+        </div>
+      )}
       {r.layer === 'private_note' && (
         <div className="mem-line mem-expiry">
           <Clock3 aria-hidden="true" />
@@ -361,6 +483,8 @@ function Results({
   result,
   scope,
   layer,
+  kindFilter,
+  trustFilter,
   live,
   agentInfo,
   resolvingDriftId,
@@ -370,6 +494,8 @@ function Results({
   result: Result
   scope: Scope
   layer: string
+  kindFilter: string
+  trustFilter: string
   live: boolean
   agentInfo: Map<string, AgentInfo>
   resolvingDriftId: string | null
@@ -395,7 +521,11 @@ function Results({
       : data
   const all = 'records' in scoped ? scoped.records : recallRecords(scoped)
   const rows = all.filter(
-    (r) => (layer === 'all' || r.layer === layer) && expiresAtMs(r) > nowMs,
+    (r) =>
+      (layer === 'all' || r.layer === layer) &&
+      (kindFilter === 'all' || r.kind === kindFilter) &&
+      (trustFilter === 'all' || r.trustStatus === trustFilter) &&
+      expiresAtMs(r) > nowMs,
   )
   const records = new Map(rows.map((r) => [r.id, r]))
   // In live mode, onboarding reports live inside the single collapsible ReviewHistory section.
@@ -429,7 +559,8 @@ function Results({
         {scope.recall && (
           <span className="mem-line">
             <LockKeyhole aria-hidden="true" />
-            Private notes excluded
+            Private notes excluded — incoming agents receive only verified
+            handoffs, project decisions, and organization lessons.
           </span>
         )}
       </div>
@@ -446,7 +577,12 @@ function Results({
       {resolvedConflicts.length > 0 && (
         <details className="mem-card" style={{ marginBottom: 16 }}>
           <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-            Resolved drift ({resolvedConflicts.length})
+            Resolved drift ({resolvedConflicts.length}){' '}
+            <HelpTip
+              label="Resolved drift history"
+              align="left"
+              content="Previously flagged code vs. spec mismatches that were marked resolved. Kept here for audit history."
+            />
           </summary>
           <div className="mem-stack" style={{ marginTop: 12 }}>
             {resolvedConflicts.map((d) => (
@@ -495,15 +631,39 @@ function PrivateNoteForm({
   agentInfo: Map<string, AgentInfo>
   onSaved: (bindingId: string) => void
 }) {
-  const listId = useId()
   const abortRef = useRef<AbortController | null>(null)
-  const [bindingId, setBindingId] = useState(defaultBindingId)
+  const initialChoice =
+    bindings.length === 0
+      ? CUSTOM_BINDING_OPTION
+      : defaultBindingId && bindings.includes(defaultBindingId)
+        ? defaultBindingId
+        : defaultBindingId
+          ? CUSTOM_BINDING_OPTION
+          : bindings[0]
+  const [bindingChoice, setBindingChoice] = useState(initialChoice)
+  const [bindingChoiceTouched, setBindingChoiceTouched] = useState(false)
+  const [customBindingId, setCustomBindingId] = useState(
+    initialChoice === CUSTOM_BINDING_OPTION ? defaultBindingId : '',
+  )
+  useEffect(() => {
+    if (bindingChoiceTouched || bindings.length === 0) return
+    const preferred =
+      defaultBindingId && bindings.includes(defaultBindingId)
+        ? defaultBindingId
+        : defaultBindingId
+          ? CUSTOM_BINDING_OPTION
+          : bindings[0]
+    if (bindingChoice !== preferred) setBindingChoice(preferred)
+  }, [bindings, defaultBindingId, bindingChoice, bindingChoiceTouched])
   const [title, setTitle] = useState('')
   const [summary, setSummary] = useState('')
   const [saving, setSaving] = useState(false)
   const [status, setStatus] = useState('')
   const [noteError, setNoteError] = useState('')
   useEffect(() => () => abortRef.current?.abort(), [])
+  const useCustomBinding =
+    bindings.length === 0 || bindingChoice === CUSTOM_BINDING_OPTION
+  const bindingId = useCustomBinding ? customBindingId : bindingChoice
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const trimmedBinding = bindingId.trim()
@@ -554,7 +714,12 @@ function PrivateNoteForm({
   return (
     <details className="mem-card" style={{ marginBottom: 16 }}>
       <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-        Add agent private note
+        Add agent private note{' '}
+        <HelpTip
+          label="About adding private notes"
+          align="left"
+          content="Saves a scratch note scoped to one agent in this project. Automatically expires after 30 days and is excluded from replacement handoffs."
+        />
       </summary>
       <form
         className="mem-stack"
@@ -574,29 +739,38 @@ function PrivateNoteForm({
         </p>
         <label className="mem-stack" style={{ gap: 4 }}>
           <span>Agent</span>
-          <input
-            type="text"
-            list={listId}
-            value={bindingId}
-            onChange={(e) => setBindingId(e.target.value)}
-            placeholder="Select or enter an agent"
-            required
-          />
-          {selectedName && (
-            <small className="muted">
-              Selected: {selectedName.name}
-              {selectedName.role ? ` (${selectedName.role})` : ''}
-            </small>
+          {bindings.length > 0 && (
+            <select
+              value={bindingChoice}
+              onChange={(e) => {
+                setBindingChoiceTouched(true)
+                setBindingChoice(e.target.value)
+              }}
+            >
+              {bindings.map((id) => (
+                <option key={id} value={id}>
+                  {formatAgentLabel(id, agentInfo)}
+                </option>
+              ))}
+              <option value={CUSTOM_BINDING_OPTION}>
+                Other agent binding ID…
+              </option>
+            </select>
           )}
-          <datalist id={listId}>
-            {bindings.map((id) => (
-              <option
-                key={id}
-                value={id}
-                label={formatAgentLabel(id, agentInfo)}
-              />
-            ))}
-          </datalist>
+          {useCustomBinding && (
+            <input
+              type="text"
+              value={customBindingId}
+              onChange={(e) => setCustomBindingId(e.target.value)}
+              placeholder="Enter agent binding ID"
+              required
+            />
+          )}
+          <small className="field-hint">
+            {selectedName
+              ? `Scoped strictly to ${selectedName.name}${selectedName.role ? ` (${selectedName.role})` : ''} in this project.`
+              : 'Select the agent binding that owns this private working note.'}
+          </small>
         </label>
         <label className="mem-stack" style={{ gap: 4 }}>
           <span>Title</span>
@@ -607,6 +781,9 @@ function PrivateNoteForm({
             placeholder="Short note title"
             required
           />
+          <small className="field-hint">
+            Concise headline shown in the memory list (avoid secrets or tokens).
+          </small>
         </label>
         <label className="mem-stack" style={{ gap: 4 }}>
           <span>Summary</span>
@@ -617,6 +794,9 @@ function PrivateNoteForm({
             placeholder="Working note scoped strictly to this agent and project"
             required
           />
+          <small className="field-hint">
+            Markdown supported. Automatically purged after 30 days.
+          </small>
         </label>
         <div className="mem-line">
           <button type="submit" className="btn" disabled={saving}>
@@ -661,6 +841,8 @@ function Browser({
   )
   const [draft, setDraft] = useState('')
   const [layer, setLayer] = useState('all')
+  const [kindFilter, setKindFilter] = useState('all')
+  const [trustFilter, setTrustFilter] = useState('all')
   const [error, setError] = useState('')
   const [authRequired, setAuthRequired] = useState(false)
   const [result, setResult] = useState<Result | null>(null)
@@ -905,6 +1087,8 @@ function Browser({
                   aria-pressed={recall === scope.recall}
                   onClick={() => {
                     setLayer('all')
+                    setKindFilter('all')
+                    setTrustFilter('all')
                     change({ ...scope, recall, query: '', bindingId: '' })
                   }}
                 >
@@ -920,14 +1104,16 @@ function Browser({
             <select
               aria-label="Memory project"
               value={scope.projectId}
-              onChange={(e) =>
+              onChange={(e) => {
+                setKindFilter('all')
+                setTrustFilter('all')
                 change({
                   ...scope,
                   projectId: e.target.value,
                   query: '',
                   bindingId: '',
                 })
-              }
+              }}
             >
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -956,6 +1142,30 @@ function Browser({
                 content={memoryLayersHelp}
               />
             </span>
+            <select
+              aria-label="Memory kind"
+              value={kindFilter}
+              onChange={(e) => setKindFilter(e.target.value)}
+            >
+              <option value="all">All kinds</option>
+              {Object.entries(kindLabels).map(([id, name]) => (
+                <option key={id} value={id}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Memory trust status"
+              value={trustFilter}
+              onChange={(e) => setTrustFilter(e.target.value)}
+            >
+              <option value="all">All trust levels</option>
+              {Object.entries(trustLabels).map(([id, name]) => (
+                <option key={id} value={id}>
+                  {name}
+                </option>
+              ))}
+            </select>
             {!scope.recall && (
               <select
                 aria-label="Memory agent"
@@ -1011,6 +1221,14 @@ function Browser({
           </button>
         )}
       </div>
+      {projects.length > 0 && (
+        <small className="field-hint" style={{ display: 'block', marginBottom: 12 }}>
+          {scope.recall
+            ? 'Replacement recall mode: private notes are always excluded so incoming agents receive only verified context. '
+            : ''}
+          {layerHints[layer] ?? layerHints.all}
+        </small>
+      )}
       {live && !scope.recall && scope.projectId && projects.length > 0 && !error && (
         <PrivateNoteForm
           key={'private-note-' + scope.projectId}
@@ -1059,6 +1277,8 @@ function Browser({
           result={result}
           scope={scope}
           layer={layer}
+          kindFilter={kindFilter}
+          trustFilter={trustFilter}
           live={live}
           agentInfo={agentInfo}
           resolvingDriftId={resolvingDriftId}

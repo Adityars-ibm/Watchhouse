@@ -17,12 +17,23 @@ import { Dashboard } from './Dashboard.tsx'
 import { RunDetailDrawer } from './RunDetail.tsx'
 import { Controls, type BindingOption } from './Controls.tsx'
 
+const UUID_LIKE_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function safeProjectLabel(name: string | undefined, fallback: string): string {
+  const trimmed = name?.trim() ?? ''
+  if (!trimmed || UUID_LIKE_RE.test(trimmed)) return fallback
+  return trimmed
+}
+
 type Scenario = keyof typeof scenarios
 export function Runs({
+  projectId: controlledProjectId,
   back,
   live: controlledLive,
   onLiveChange,
 }: {
+  projectId?: string
   back: () => void
   live?: boolean
   onLiveChange?: (live: boolean) => void
@@ -35,8 +46,12 @@ export function Runs({
     else setLocalLive(next)
   }
   const [scenario, choose] = useState<Scenario>('Run control')
-  const activeProjectId = insideShell
-    ? parseNavState(window.location.search).projectId
+  const activeProjectId = live
+    ? controlledProjectId !== undefined
+      ? controlledProjectId
+      : insideShell
+        ? parseNavState(window.location.search).projectId
+        : ''
     : ''
   const showLegacyHeader = !insideShell || !live
   return (
@@ -85,10 +100,10 @@ export function Runs({
       )}
       <main>
         <Workspace
-          key={live ? 'live' : scenario}
+          key={live ? `live-${activeProjectId}` : scenario}
           scenario={scenario}
           live={live}
-          activeProjectId={activeProjectId}
+          projectId={activeProjectId}
         />
       </main>
     </div>
@@ -104,11 +119,11 @@ function fixture(name: Scenario) {
 function Workspace({
   live,
   scenario,
-  activeProjectId,
+  projectId,
 }: {
   live: boolean
   scenario: Scenario
-  activeProjectId: string
+  projectId: string
 }) {
   const [data, set] = useState<RunControlSnapshot | null>(() =>
     live ? null : fixture(scenario),
@@ -117,6 +132,9 @@ function Workspace({
   const [error, fail] = useState<RunsError | null>(null)
   const [busy, working] = useState(false)
   const [bindingOptions, setBindingOptions] = useState<BindingOption[]>([])
+  const [projectProfileIds, setProjectProfileIds] = useState<
+    Record<string, string[]> | undefined
+  >(undefined)
   const [api] = useState(() => runsClient())
   const current = useRef<AbortController | null>(null)
   const denied = useRef(false)
@@ -195,12 +213,19 @@ function Workspace({
               }
             }
             const opts: BindingOption[] = []
+            const byProject: Record<string, Set<string>> = {}
             for (const b of Array.isArray(reg.bindings) ? reg.bindings : []) {
               if (
                 b.status === 'active' &&
                 typeof b.bindingId === 'string' &&
                 typeof b.projectId === 'string'
               ) {
+                if (typeof b.profileId === 'string') {
+                  if (!byProject[b.projectId]) {
+                    byProject[b.projectId] = new Set()
+                  }
+                  byProject[b.projectId].add(b.profileId)
+                }
                 const profileName =
                   (typeof b.profileId === 'string' &&
                     profileNameById.get(b.profileId)) ||
@@ -213,7 +238,14 @@ function Workspace({
                 })
               }
             }
-            if (!signal.aborted) setBindingOptions(opts)
+            const profileMap: Record<string, string[]> = {}
+            for (const [pid, setIds] of Object.entries(byProject)) {
+              profileMap[pid] = Array.from(setIds)
+            }
+            if (!signal.aborted) {
+              setBindingOptions(opts)
+              setProjectProfileIds(profileMap)
+            }
           }
         } catch {
           // Best-effort enrichment only; never fail Runs if registry is unavailable.
@@ -375,16 +407,42 @@ function Workspace({
   }, [updateDetail])
 
   // Derive run capabilities from the live snapshot (snapshot is authoritative).
-  const detailRunInSnapshot = detailRunId ? data?.runs.find((r) => r.runId === detailRunId) ?? null : null
+  const detailRunInSnapshot = detailRunId
+    ? data?.runs.find(
+        (r) =>
+          r.runId === detailRunId &&
+          (!projectId || r.projectId === projectId),
+      ) ?? null
+    : null
   const detailProject = detailRunInSnapshot ? data?.projects.find((p) => p.projectId === detailRunInSnapshot.projectId) ?? null : null
   const canDetailCancel = !!(detailRunInSnapshot && detailProject && data && canRunControl(detailProject, data.capabilities, detailRunInSnapshot, 'cancel'))
   const canDetailReconcile = !!(detailRunInSnapshot && detailProject && data && canRunControl(detailProject, data.capabilities, detailRunInSnapshot, 'reconcile'))
+  const scopedProjectName = projectId
+    ? safeProjectLabel(
+        data?.projects.find((p) => p.projectId === projectId)?.projectName,
+        'Selected project',
+      )
+    : ''
 
   return (
     <>
       <div className="rc-title rc-line">
         <div>
-          <h1>Run control</h1>
+          <div className="row" style={{ gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <h1>Run control</h1>
+            {live && (
+              <span
+                className={projectId ? 'wh-scope-pill active' : 'wh-scope-pill'}
+                aria-label={
+                  projectId
+                    ? `Scoped to project ${scopedProjectName}`
+                    : 'Showing all projects'
+                }
+              >
+                {projectId ? `Project: ${scopedProjectName}` : 'All projects'}
+              </span>
+            )}
+          </div>
           <p>
             {live
               ? 'Live control · Refreshes every 10 seconds'
@@ -452,7 +510,9 @@ function Workspace({
             send={send}
             busy={busy}
             bindingOptions={bindingOptions}
-            activeProjectId={activeProjectId}
+            projectId={projectId}
+            projectProfileIds={projectProfileIds}
+            activeProjectId={projectId}
             onOpenRunDetail={openRunDetail}
             onOpenControl={setIntent}
           />

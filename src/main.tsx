@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Observer, type Mode } from './office/Observer.tsx'
 import { Registry } from './registry/Registry.tsx'
@@ -7,6 +7,7 @@ import { Memory } from './memory/Memory.tsx'
 import { Inbox } from './inbox/Inbox.tsx'
 import { Rooms } from './rooms/Rooms.tsx'
 import { Delivery } from './delivery/Delivery.tsx'
+import { Governance } from './governance/Governance.tsx'
 import { Research } from './research/Research.tsx'
 import { AppHeader, ShellContext } from './ui/AppHeader.tsx'
 import {
@@ -24,6 +25,30 @@ import {
 import '@fontsource-variable/inter/index.css'
 import './style.css'
 
+function computeInboxCounts(
+  requests:
+    | readonly { projectId?: unknown; status: string }[]
+    | null
+    | undefined,
+): { total: number; byProject: Record<string, number> } {
+  const total = countPendingInboxRequests(requests)
+  const byProject: Record<string, number> = {}
+  if (!Array.isArray(requests)) return { total, byProject }
+  for (const req of requests) {
+    if (
+      req &&
+      typeof req.projectId === 'string' &&
+      req.projectId.trim() &&
+      typeof req.status === 'string' &&
+      countPendingInboxRequests([req]) > 0
+    ) {
+      const pid = req.projectId.trim()
+      byProject[pid] = (byProject[pid] ?? 0) + 1
+    }
+  }
+  return { total, byProject }
+}
+
 function App() {
   const initialNav = parseNavState(window.location.search)
   const [activeTab, setActiveTab] = useState<AppTab>(initialNav.tab)
@@ -35,6 +60,11 @@ function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus>('checking')
   const [probeDone, setProbeDone] = useState(false)
   const [inboxPendingCount, setInboxPendingCount] = useState(0)
+  const [inboxCountsByProject, setInboxCountsByProject] = useState<
+    Record<string, number>
+  >({})
+  const [inboxRefreshEpoch, setInboxRefreshEpoch] = useState(0)
+  const lastReportedInboxCountRef = useRef<number | null>(null)
 
   const live = allowFixtures ? mode === 'live' : true
   const onLiveChange = useCallback(
@@ -75,6 +105,7 @@ function App() {
   useEffect(() => {
     if (!live || authStatus !== 'signed_in') {
       setInboxPendingCount(0)
+      setInboxCountsByProject({})
       return
     }
     const controller = new AbortController()
@@ -86,6 +117,7 @@ function App() {
         if (controller.signal.aborted) return
         if (res.status === 401 || res.status === 403) {
           setInboxPendingCount(0)
+          setInboxCountsByProject({})
           setAuthStatus('signed_out')
           return
         }
@@ -93,14 +125,31 @@ function App() {
         const payload: unknown = await res.json().catch(() => null)
         if (controller.signal.aborted || !payload || typeof payload !== 'object')
           return
-        const requests = (payload as { requests?: { status: string }[] }).requests
-        setInboxPendingCount(countPendingInboxRequests(requests))
+        const requests = (
+          payload as { requests?: { projectId?: unknown; status: string }[] }
+        ).requests
+        const { total, byProject } = computeInboxCounts(requests)
+        setInboxPendingCount(total)
+        setInboxCountsByProject(byProject)
       })
       .catch(() => {
         // Non-fatal badge fetch.
       })
     return () => controller.abort()
-  }, [live, authStatus, sessionEpoch, activeTab])
+  }, [live, authStatus, sessionEpoch, activeTab, inboxRefreshEpoch])
+
+  const handleInboxPendingCountChange = useCallback(
+    (count: number) => {
+      if (!projectId) {
+        setInboxPendingCount(count)
+      }
+      if (lastReportedInboxCountRef.current !== count) {
+        lastReportedInboxCountRef.current = count
+        setInboxRefreshEpoch((n) => n + 1)
+      }
+    },
+    [projectId],
+  )
 
   const selectTab = useCallback(
     (nextTab: AppTab) => {
@@ -129,6 +178,8 @@ function App() {
       setProbeDone(true)
       if (next === 'signed_out') {
         setInboxPendingCount(0)
+        setInboxCountsByProject({})
+        lastReportedInboxCountRef.current = null
       }
     })
   }, [])
@@ -143,6 +194,8 @@ function App() {
     setAuthStatus('signed_out')
     setProbeDone(true)
     setInboxPendingCount(0)
+    setInboxCountsByProject({})
+    lastReportedInboxCountRef.current = null
     setSessionEpoch((n) => n + 1)
   }, [])
 
@@ -155,12 +208,20 @@ function App() {
     setProbeDone(true)
   }, [])
 
+  const scopedProjectId = live ? projectId : undefined
+  const displayedInboxPendingCount = !live
+    ? 0
+    : projectId
+      ? (inboxCountsByProject[projectId] ?? 0)
+      : inboxPendingCount
+
   let view
   switch (activeTab) {
     case 'registry':
       view = (
         <Registry
-          key={`registry-${sessionEpoch}`}
+          key={`registry-${projectId}-${sessionEpoch}`}
+          projectId={scopedProjectId}
           back={goOffice}
           live={live}
           onLiveChange={onLiveChange}
@@ -170,7 +231,8 @@ function App() {
     case 'runs':
       view = (
         <Runs
-          key={`runs-${sessionEpoch}`}
+          key={`runs-${projectId}-${sessionEpoch}`}
+          projectId={scopedProjectId}
           back={goOffice}
           live={live}
           onLiveChange={onLiveChange}
@@ -181,7 +243,7 @@ function App() {
       view = (
         <Memory
           key={`memory-${projectId}-${sessionEpoch}`}
-          initialProject={live ? projectId : undefined}
+          initialProject={scopedProjectId}
           back={goOffice}
           live={live}
           onLiveChange={onLiveChange}
@@ -191,18 +253,21 @@ function App() {
     case 'inbox':
       view = (
         <Inbox
-          key={`inbox-${sessionEpoch}`}
+          key={`inbox-${projectId}-${sessionEpoch}`}
+          projectId={scopedProjectId}
           back={goOffice}
           live={live}
           onLiveChange={onLiveChange}
+          onPendingCountChange={handleInboxPendingCountChange}
         />
       )
       break
     case 'rooms':
       view = (
         <Rooms
-          key={`rooms-${roomId}-${sessionEpoch}`}
+          key={`rooms-${projectId}-${roomId}-${sessionEpoch}`}
           initialRoom={live ? roomId : undefined}
+          projectId={scopedProjectId}
           back={goOffice}
           live={live}
           onLiveChange={onLiveChange}
@@ -212,7 +277,8 @@ function App() {
     case 'delivery':
       view = (
         <Delivery
-          key={`delivery-${sessionEpoch}`}
+          key={`delivery-${projectId}-${sessionEpoch}`}
+          projectId={scopedProjectId}
           back={goOffice}
           live={live}
           onLiveChange={onLiveChange}
@@ -222,7 +288,8 @@ function App() {
     case 'research':
       view = (
         <Research
-          key={`research-${sessionEpoch}`}
+          key={`research-${projectId}-${sessionEpoch}`}
+          projectId={scopedProjectId}
           openRoom={(id) => {
             setRoomId(id)
             setActiveTab('rooms')
@@ -234,12 +301,24 @@ function App() {
         />
       )
       break
+    case 'governance':
+      view = (
+        <Governance
+          key={`governance-${projectId}-${sessionEpoch}`}
+          initialProject={live ? projectId : undefined}
+          back={goOffice}
+          live={live}
+          onLiveChange={onLiveChange}
+          onSignedIn={handleSignedIn}
+        />
+      )
+      break
     case 'office':
     default:
       view = (
         <Observer
           key={`${mode}-${sessionEpoch}`}
-          project={live ? projectId : undefined}
+          project={scopedProjectId}
           onProject={handleProjectChange}
           visit={(panel, id) => {
             setRoomId(id ?? '')
@@ -284,7 +363,8 @@ function App() {
         live={live}
         onLiveChange={onLiveChange}
         showFixtureSwitcher={allowFixtures}
-        inboxPendingCount={live ? inboxPendingCount : 0}
+        inboxPendingCount={displayedInboxPendingCount}
+        inboxCountsByProject={live ? inboxCountsByProject : undefined}
         authStatus={authStatus}
         sessionEpoch={sessionEpoch}
         onAuthStatusChange={handleAuthStatusChange}

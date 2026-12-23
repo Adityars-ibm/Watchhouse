@@ -13,6 +13,16 @@ export function clean(value: unknown, max = 500, label = 'Text') {
   check(!sanitized.includes('[redacted]'), `${label} contains sensitive text.`)
   return sanitized
 }
+export function shortenTitle(value: string, max = 120): string {
+  const normalized = value.replace(/\s+/g, ' ').trim()
+  if (normalized.length <= max) return normalized
+  const limit = Math.max(1, max - 1)
+  const slice = normalized.slice(0, limit)
+  const lastSpace = slice.lastIndexOf(' ')
+  const cut = lastSpace > 0 ? slice.slice(0, lastSpace) : slice
+  const trimmed = cut.replace(/[\s,.;:!?·—–/-]+$/, '')
+  return (trimmed || cut.trimEnd()) + '…'
+}
 export function unattended(p: Policy) {
   return p.mode === 'Scheduled' || p.mode === 'Continuous'
 }

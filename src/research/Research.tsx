@@ -11,6 +11,7 @@ import {
   GitBranch,
   Link2,
   LockKeyhole,
+  Plus,
   Radio,
   RefreshCw,
   ShieldAlert,
@@ -25,8 +26,10 @@ import type {
   ReviewerScorecard,
 } from '../../contracts/research-v1.ts'
 import { Panel } from '../memory/Panel.tsx'
+import { Dialog } from '../office/presentation.tsx'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
+import { parseNavState } from '../ui/navigation.ts'
 import { OwnerAuthPrompt } from '../ui/OwnerAuth.tsx'
 import { Timestamp } from '../ui/Timestamp.tsx'
 import { createResearchClient, ResearchApiError } from './client.ts'
@@ -57,11 +60,36 @@ const riceFormulaHelp = (
 
 const planningRoomHelp = (
   <span>
-    External research signals are untrusted evidence, so shortlisted pitches
-    always go through a Planning Room for team review before any code work
-    starts.
+    Research signals and owner pitches are treated as unverified evidence until
+    reviewed in a Planning Room, so shortlisted pitches always go through team
+    review before any code work starts.
   </span>
 )
+
+function isManualOwnerPitch(pitch: ResearchPitch): boolean {
+  return pitch.corroboratingSources.some((src) =>
+    /\b(manual|owner|brief|pitch)\b/i.test(src),
+  )
+}
+
+const SUMMARY_PREFIX_RE = /^summary\s*:\s*/i
+
+function splitPitchSummaryAndAssumptions(pitch: ResearchPitch): {
+  summary: string[]
+  assumptions: string[]
+} {
+  const summary: string[] = []
+  const assumptions: string[] = []
+  for (const item of pitch.assumptions) {
+    if (SUMMARY_PREFIX_RE.test(item)) {
+      const text = item.replace(SUMMARY_PREFIX_RE, '').trim()
+      if (text) summary.push(text)
+    } else {
+      assumptions.push(item)
+    }
+  }
+  return { summary, assumptions }
+}
 
 function MeterBar({
   label,
@@ -242,7 +270,13 @@ function BudgetCard({
               }}
             >
               <label>
-                Open cap
+                <span>
+                  Open cap{' '}
+                  <HelpTip
+                    label="About open pitch cap"
+                    content="Maximum active unclosed pitches allowed for this project before new pitches go to backlog overflow."
+                  />
+                </span>
                 <input
                   type="number"
                   min={1}
@@ -254,7 +288,13 @@ function BudgetCard({
                 />
               </label>
               <label>
-                Weekly cap
+                <span>
+                  Weekly cap{' '}
+                  <HelpTip
+                    label="About weekly pitch cap"
+                    content="Maximum new pitches accepted into the shortlist during this weekly window."
+                  />
+                </span>
                 <input
                   type="number"
                   min={1}
@@ -384,6 +424,7 @@ function PitchCard({
   const isOverflow = pitch.status === 'backlog_overflow'
   const isReconsideration =
     pitch.status === 'reconsideration' || pitch.linkedDecisionId !== null
+  const { summary, assumptions } = splitPitchSummaryAndAssumptions(pitch)
 
   return (
     <article
@@ -421,10 +462,17 @@ function PitchCard({
       <h3>{pitch.title}</h3>
 
       <div className="research-line research-flags">
-        <span className="research-badge research-badge-warn">
-          <ShieldAlert aria-hidden="true" />
-          Untrusted external evidence
-        </span>
+        {isManualOwnerPitch(pitch) ? (
+          <span className="research-badge research-badge-neutral">
+            <ClipboardList aria-hidden="true" />
+            Owner pitch
+          </span>
+        ) : (
+          <span className="research-badge research-badge-warn">
+            <ShieldAlert aria-hidden="true" />
+            External evidence
+          </span>
+        )}
         <span className="research-badge research-badge-lock">
           <LockKeyhole aria-hidden="true" />
           Needs Planning Room review
@@ -539,14 +587,40 @@ function PitchCard({
         </div>
       </dl>
 
+      {summary.length > 0 && (
+        <div className="research-list-box research-summary">
+          <h4>Summary</h4>
+          {summary.map((text, idx) => (
+            <p
+              key={idx}
+              style={{
+                margin: idx === 0 ? 0 : '6px 0 0',
+                color: '#d6dbe6',
+                fontSize: 12.5,
+                lineHeight: 1.5,
+                whiteSpace: 'pre-wrap',
+              }}
+            >
+              {text}
+            </p>
+          ))}
+        </div>
+      )}
+
       <div className="research-columns">
         <div className="research-list-box">
           <h4>Assumptions</h4>
-          <ul>
-            {pitch.assumptions.map((item, idx) => (
-              <li key={idx}>{item}</li>
-            ))}
-          </ul>
+          {assumptions.length > 0 ? (
+            <ul>
+              {assumptions.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+          ) : (
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+              None listed.
+            </p>
+          )}
         </div>
         <div className="research-list-box research-counter">
           <h4>Counterevidence</h4>
@@ -561,11 +635,7 @@ function PitchCard({
       <div className="research-line spread research-pitch-foot">
         <div className="research-line">
           <span className="muted">Corroborating sources:</span>
-          {pitch.corroboratingSources.map((src) => (
-            <code key={src} className="research-source-chip research-mono">
-              {src}
-            </code>
-          ))}
+          <span>{pitch.corroboratingSources.join(' · ')}</span>
         </div>
         <small className="muted">
           <Timestamp value={pitch.createdAt} />
@@ -652,10 +722,12 @@ function ScorecardCard({
 
 function ResearchWorkspace({
   openRoom,
+  projectId,
   live,
   fixtureName,
 }: {
   live: boolean
+  projectId?: string
   openRoom?: (id: string) => void
   fixtureName: ResearchFixtureName
 }) {
@@ -665,14 +737,49 @@ function ResearchWorkspace({
   )
   const [error, setError] = useState<ResearchApiError | null>(null)
   const [busy, setBusy] = useState(false)
-  const [projectFilter, setProjectFilter] = useState('')
+  const [projectFilter, setProjectFilter] = useState(() => {
+    if (!live) return ''
+    return projectId !== undefined
+      ? projectId
+      : parseNavState(window.location.search).projectId
+  })
   const [overflowNotice, setOverflowNotice] = useState<string | null>(null)
+  const [draftOpen, setDraftOpen] = useState(false)
   const previousPitchIds = useRef<Set<string> | null>(null)
   const current = useRef<AbortController | null>(null)
+  const prevPropProjectId = useRef<string | undefined>(projectId)
+
+  const strictlyScoped = live && Boolean(projectId)
+  const activeProjectId = strictlyScoped ? projectId! : projectFilter
+
+  useEffect(() => {
+    if (!live || projectId === undefined) return
+    if (prevPropProjectId.current === projectId) return
+    prevPropProjectId.current = projectId
+    setProjectFilter(projectId)
+    setOverflowNotice(null)
+    setDraftOpen(false)
+    previousPitchIds.current = null
+    void load(undefined, projectId)
+  }, [live, projectId])
+
+  useEffect(() => {
+    if (!live || projectId !== undefined) return
+    const handlePop = () => {
+      const next = parseNavState(window.location.search).projectId
+      setProjectFilter(next)
+      setOverflowNotice(null)
+      setDraftOpen(false)
+      previousPitchIds.current = null
+      void load(undefined, next)
+    }
+    window.addEventListener('popstate', handlePop)
+    return () => window.removeEventListener('popstate', handlePop)
+  }, [live, projectId])
 
   async function load(
     operation?: (signal: AbortSignal) => Promise<void>,
-    nextProjectId = projectFilter,
+    nextProjectId = activeProjectId,
     detectNewOverflow = false,
   ) {
     if (!live) {
@@ -734,7 +841,15 @@ function ResearchWorkspace({
   const projectNames = new Map(
     (data?.projects ?? []).map((p) => [p.id, p.name]),
   )
-  const view = data ? filterResearchSnapshot(data, projectFilter) : null
+  const view = data ? filterResearchSnapshot(data, activeProjectId) : null
+  const matchedDraftProjects =
+    strictlyScoped && data
+      ? data.projects.filter((p) => p.id === activeProjectId)
+      : []
+  const draftProjects =
+    strictlyScoped && matchedDraftProjects.length > 0
+      ? matchedDraftProjects
+      : (data?.projects ?? [])
   const quietCount = view ? view.feeds.filter((f) => f.quietNoChange).length : 0
   const overflowCount = view
     ? view.pitches.filter((p) => p.status === 'backlog_overflow').length
@@ -785,13 +900,15 @@ function ResearchWorkspace({
           ) : null}
         </div>
         <div className="research-line research-controls">
-          {data && data.projects.length > 0 && (
+          {!strictlyScoped && data && data.projects.length > 0 && (
             <select
               aria-label="Filter research by project"
               value={projectFilter}
               onChange={(e) => {
                 const next = e.target.value
                 setProjectFilter(next)
+                setOverflowNotice(null)
+                previousPitchIds.current = null
                 if (live) void load(undefined, next)
               }}
             >
@@ -807,8 +924,29 @@ function ResearchWorkspace({
             <RefreshCw aria-hidden="true" />
             {live ? 'Refresh' : 'Reset preview'}
           </button>
+          {live && draftProjects.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-cta"
+              onClick={() => setDraftOpen(true)}
+            >
+              <Plus aria-hidden="true" />
+              New Research draft
+            </button>
+          )}
         </div>
       </div>
+
+      {draftOpen && live && draftProjects.length > 0 && (
+        <Dialog title="New Research draft" close={() => setDraftOpen(false)}>
+          <NewPitch
+            projects={draftProjects}
+            selected={activeProjectId}
+            refresh={() => void load(undefined, activeProjectId, true)}
+            onCreated={() => setDraftOpen(false)}
+          />
+        </Dialog>
+      )}
 
       {error && error.status !== 401 && (
         <div role="alert" className="research-banner research-banner-danger">
@@ -832,26 +970,17 @@ function ResearchWorkspace({
 
       {view && (
         <>
-          {live && data && data.projects.length > 0 && (
-            <>
-              <NewPitch
-                projects={data.projects}
-                selected={projectFilter}
-                refresh={() => void load(undefined, projectFilter, true)}
-              />
-              {overflowNotice && (
-                <div
-                  className="research-banner research-banner-warn"
-                  role="status"
-                >
-                  <AlertTriangle aria-hidden="true" />
-                  <div>
-                    <strong>Pitch saved to backlog overflow</strong>
-                    <p>{overflowNotice}</p>
-                  </div>
-                </div>
-              )}
-            </>
+          {live && overflowNotice && (
+            <div
+              className="research-banner research-banner-warn"
+              role="status"
+            >
+              <AlertTriangle aria-hidden="true" />
+              <div>
+                <strong>Pitch saved to backlog overflow</strong>
+                <p>{overflowNotice}</p>
+              </div>
+            </div>
           )}
           <section
             className="research-section"
@@ -887,7 +1016,7 @@ function ResearchWorkspace({
                         next,
                         AbortSignal.timeout(10_000),
                       )
-                      await load(undefined, projectFilter)
+                      await load(undefined, activeProjectId)
                     }}
                   />
                 ))}
@@ -904,7 +1033,7 @@ function ResearchWorkspace({
                 <Radio aria-hidden="true" />
                 Feed precheck status
                 <HelpTip
-                  label="About quiet-source prechecks"
+                  label="About feed prechecks"
                   content="Before running research, Watchhouse checks whether a source changed since the last check. Unchanged sources are marked quiet and submit 0 new runs to save budget."
                 />
               </h2>
@@ -938,9 +1067,14 @@ function ResearchWorkspace({
                 <FlaskConical aria-hidden="true" />
                 RICE-scored shortlist &amp; backlog
                 <HelpTip
-                  label="About RICE scoring and Planning Rooms"
+                  label="About Shortlist, RICE scoring, and Planning Rooms"
                   content={
                     <div>
+                      <p style={{ margin: '0 0 6px' }}>
+                        <strong>Shortlist:</strong> Pitches within your open and
+                        weekly project caps appear here sorted by RICE score.
+                        Extra pitches wait in backlog overflow.
+                      </p>
                       <p style={{ margin: '0 0 6px' }}>{riceFormulaHelp}</p>
                       <p style={{ margin: 0 }}>{planningRoomHelp}</p>
                     </div>
@@ -969,7 +1103,7 @@ function ResearchWorkspace({
                           AbortSignal.timeout(10_000),
                         )
                         setOverflowNotice(null)
-                        await load(undefined, projectFilter)
+                        await load(undefined, activeProjectId)
                       }}
                     />
                     {live &&
@@ -991,6 +1125,10 @@ function ResearchWorkspace({
               <h2>
                 <Award aria-hidden="true" />
                 Advisory-only reviewer scorecards
+                <HelpTip
+                  label="About reviewer scorecards"
+                  content="Scorecards track evaluation quality (useful findings, missed defects, false positives, and cost per finding) for owner coaching only. They never auto-promote reviewer authority or skip review gates."
+                />
               </h2>
               <span className="muted">
                 Human review required for any authority change
@@ -1020,11 +1158,13 @@ function ResearchWorkspace({
 
 export function Research({
   openRoom,
+  projectId,
   back,
   live: controlledLive,
   onLiveChange,
 }: {
   openRoom?: (id: string) => void
+  projectId?: string
   back: () => void
   live?: boolean
   onLiveChange?: (live: boolean) => void
@@ -1056,6 +1196,7 @@ export function Research({
     >
       <ResearchWorkspace
         openRoom={openRoom}
+        projectId={projectId}
         key={live ? 'live' : scenario}
         live={live}
         fixtureName={scenario}
