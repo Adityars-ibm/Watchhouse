@@ -24,6 +24,7 @@ import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
 import { Findings } from './Report.tsx'
 import { Team } from './Team.tsx'
+import { MeetingPreview } from './MeetingPreview.tsx'
 import './setup.css'
 
 export type Entry = 'choose' | 'idea' | 'github' | 'team' | 'meeting'
@@ -579,46 +580,11 @@ export function Setup({
                 </>
               )}
               {step === 'meeting' && home && (
-                <>
-                  <p>
-                    {home.meeting.participants.join(' / ') ||
-                      'No planning participants yet.'}
-                  </p>
-                  {blocked ? (
-                    <>
-                      <h3>Before you start</h3>
-                      <ul>
-                        {home.meeting.blockers.map((b) => (
-                          <li key={b}>{b}</li>
-                        ))}
-                      </ul>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => visit('registry')}
-                      >
-                        Review team and limits
-                      </button>
-                    </>
-                  ) : (
-                    <p>
-                      {home.meeting.spend
-                        ? '$' + home.meeting.spend + ' reserved'
-                        : 'No spend cap'}{' '}
-                      ·{' '}
-                      {home.meeting.tokens
-                        ? home.meeting.tokens.toLocaleString('en-US') +
-                          ' tokens reserved'
-                        : 'No token cap'}{' '}
-                      per participant. Starting queues two agent runs for a
-                      blind first round.{' '}
-                      <HelpTip
-                        label="Per-run reservations"
-                        content="Each participant reserves up to this amount from the project budget while running. Leaving a cap at 0 means no cap is enforced for that limit."
-                      />
-                    </p>
-                  )}
-                </>
+                <MeetingPreview
+                  meeting={home.meeting}
+                  onReviewLimits={() => visit('registry')}
+                  suffixText=" Starting queues two agent runs for a blind first round."
+                />
               )}
               {error && <p role="alert">{error}</p>}
               <div className="intake-actions">

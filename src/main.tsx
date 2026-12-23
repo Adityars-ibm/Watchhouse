@@ -9,7 +9,12 @@ import { Rooms } from './rooms/Rooms.tsx'
 import { Delivery } from './delivery/Delivery.tsx'
 import { Research } from './research/Research.tsx'
 import { AppHeader, ShellContext } from './ui/AppHeader.tsx'
-import { type AuthStatus } from './ui/OwnerAuth.tsx'
+import {
+  OwnerAuthPrompt,
+  fixturesEnabled,
+  subscribeAuthStatus,
+  type AuthStatus,
+} from './ui/OwnerAuth.tsx'
 import {
   countPendingInboxRequests,
   parseNavState,
@@ -24,15 +29,20 @@ function App() {
   const [activeTab, setActiveTab] = useState<AppTab>(initialNav.tab)
   const [projectId, setProjectId] = useState<string>(initialNav.projectId)
   const [roomId, setRoomId] = useState('')
+  const [allowFixtures] = useState(() => fixturesEnabled())
   const [mode, setMode] = useState<Mode>('live')
   const [sessionEpoch, setSessionEpoch] = useState(0)
   const [authStatus, setAuthStatus] = useState<AuthStatus>('checking')
+  const [probeDone, setProbeDone] = useState(false)
   const [inboxPendingCount, setInboxPendingCount] = useState(0)
 
-  const live = mode === 'live'
+  const live = allowFixtures ? mode === 'live' : true
   const onLiveChange = useCallback(
-    (next: boolean) => setMode(next ? 'live' : 'fixture'),
-    [],
+    (next: boolean) => {
+      if (!allowFixtures) return
+      setMode(next ? 'live' : 'fixture')
+    },
+    [allowFixtures],
   )
 
   const syncUrl = useCallback(
@@ -113,19 +123,36 @@ function App() {
     selectTab('office')
   }, [selectTab])
 
+  useEffect(() => {
+    return subscribeAuthStatus((next) => {
+      setAuthStatus(next)
+      setProbeDone(true)
+      if (next === 'signed_out') {
+        setInboxPendingCount(0)
+      }
+    })
+  }, [])
+
   const handleSignedIn = useCallback(() => {
     setAuthStatus('signed_in')
+    setProbeDone(true)
     setSessionEpoch((n) => n + 1)
   }, [])
 
   const handleSignedOut = useCallback(() => {
     setAuthStatus('signed_out')
+    setProbeDone(true)
     setInboxPendingCount(0)
     setSessionEpoch((n) => n + 1)
   }, [])
 
   const handleAuthStatusChange = useCallback((next: AuthStatus) => {
     setAuthStatus(next)
+    setProbeDone(true)
+  }, [])
+
+  const handleAuthProbeDone = useCallback(() => {
+    setProbeDone(true)
   }, [])
 
   let view
@@ -226,6 +253,27 @@ function App() {
       break
   }
 
+  const content =
+    live && !probeDone ? (
+      <main className="observer">
+        <p role="status" className="notice row">
+          Checking session…
+        </p>
+      </main>
+    ) : live && authStatus === 'signed_out' ? (
+      <main className="observer">
+        <div className="stack">
+          <OwnerAuthPrompt
+            title="Sign in to Watchhouse"
+            description="Enter your local owner secret to view live workspace data and take actions."
+            onSignedIn={handleSignedIn}
+          />
+        </div>
+      </main>
+    ) : (
+      view
+    )
+
   return (
     <ShellContext.Provider value={true}>
       <AppHeader
@@ -235,15 +283,17 @@ function App() {
         onProjectChange={handleProjectChange}
         live={live}
         onLiveChange={onLiveChange}
+        showFixtureSwitcher={allowFixtures}
         inboxPendingCount={live ? inboxPendingCount : 0}
         authStatus={authStatus}
         sessionEpoch={sessionEpoch}
         onAuthStatusChange={handleAuthStatusChange}
+        onAuthProbeDone={handleAuthProbeDone}
         onSignedIn={handleSignedIn}
         onSignedOut={handleSignedOut}
       />
       <div className="wh-shell" data-wh-shell="true">
-        {view}
+        {content}
       </div>
     </ShellContext.Provider>
   )

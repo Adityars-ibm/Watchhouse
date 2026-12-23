@@ -296,7 +296,10 @@ export function Manager({
       </summary>
       <fieldset disabled={busy}>
         <p>
-          Project usage · ${view.spend.toFixed(2)} · {view.tokens.toLocaleString()} tokens
+          Project usage · ${view.spend.toFixed(2)} ·{' '}
+          {view.spend > 0 && view.tokens === 0
+            ? 'Not reported by runtime'
+            : `${view.tokens.toLocaleString('en-US')} tokens`}
         </p>
         {active && g.provider !== view.provider && (
           <p role="status">
@@ -531,7 +534,11 @@ export function Manager({
                 <strong>{g.title}</strong>
                 <p>Delivery reference · goal-{g.id}</p>
                 {hasLinks && (
-                  <div className="intake-actions" aria-label="GitHub links">
+                  <div
+                    className="intake-actions"
+                    aria-label="GitHub links"
+                    style={{ justifyContent: 'flex-start' }}
+                  >
                     {issueUrl && (
                       <a
                         className="btn"

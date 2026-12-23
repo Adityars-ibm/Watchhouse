@@ -1,7 +1,8 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, FlaskConical, FolderKanban, Radio } from 'lucide-react'
 import { Pixel } from '../office/presentation.tsx'
 import { APP_TABS, type AppTab } from './navigation.ts'
+import { fixturesEnabled } from './auth.ts'
 import { OwnerAuthControl, type AuthStatus } from './OwnerAuth.tsx'
 
 export type ProjectOption = {
@@ -28,10 +29,13 @@ export type AppHeaderProps = {
   projects?: readonly ProjectOption[]
   live: boolean
   onLiveChange: (live: boolean) => void
+  /** Whether to show the Fixture preview mode switcher. Defaults to fixturesEnabled(). */
+  showFixtureSwitcher?: boolean
   inboxPendingCount?: number
   authStatus: AuthStatus
   sessionEpoch: number
   onAuthStatusChange?: (status: AuthStatus) => void
+  onAuthProbeDone?: () => void
   onSignedIn: () => void
   onSignedOut: () => void
 }
@@ -63,21 +67,55 @@ export function AppHeader({
   projects: suppliedProjects,
   live,
   onLiveChange,
+  showFixtureSwitcher,
   inboxPendingCount = 0,
   authStatus,
   sessionEpoch,
   onAuthStatusChange,
+  onAuthProbeDone,
   onSignedIn,
   onSignedOut,
 }: AppHeaderProps) {
   const [liveProjects, setLiveProjects] = useState<ProjectOption[]>([])
+  const loadedEpochRef = useRef<number | null>(null)
+  const fixturesAllowed = showFixtureSwitcher ?? fixturesEnabled()
 
   useEffect(() => {
-    if (!live) {
+    if (!live || authStatus === 'signed_out') {
       setLiveProjects([])
+      loadedEpochRef.current = null
+      return
+    }
+    if (authStatus === 'signed_in' && loadedEpochRef.current === sessionEpoch) {
       return
     }
     const controller = new AbortController()
+    const probeOfficeFallback = async () => {
+      try {
+        const officeRes = await fetch('/api/v1/office', {
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        if (controller.signal.aborted) return
+        if (officeRes.status === 401 || officeRes.status === 403) {
+          loadedEpochRef.current = null
+          setLiveProjects([])
+          onAuthStatusChange?.('signed_out')
+          return
+        }
+        if (officeRes.ok) {
+          loadedEpochRef.current = sessionEpoch
+          onAuthStatusChange?.('signed_in')
+        }
+      } catch {
+        // Non-fatal fallback probe error.
+      } finally {
+        if (!controller.signal.aborted) {
+          onAuthProbeDone?.()
+        }
+      }
+    }
+
     fetch('/api/v1/onboarding/portfolio', {
       signal: controller.signal,
       cache: 'no-store',
@@ -85,22 +123,36 @@ export function AppHeader({
       .then(async (res) => {
         if (controller.signal.aborted) return
         if (res.status === 401 || res.status === 403) {
+          loadedEpochRef.current = null
           setLiveProjects([])
           onAuthStatusChange?.('signed_out')
+          onAuthProbeDone?.()
           return
         }
-        if (!res.ok) return
+        if (res.status === 404 || res.status === 503) {
+          await probeOfficeFallback()
+          return
+        }
+        if (!res.ok) {
+          onAuthProbeDone?.()
+          return
+        }
         const payload: unknown = await res.json().catch(() => null)
         if (controller.signal.aborted) return
+        loadedEpochRef.current = sessionEpoch
         setLiveProjects(parsePortfolioProjects(payload))
         onAuthStatusChange?.('signed_in')
+        onAuthProbeDone?.()
       })
       .catch(() => {
         // Non-fatal: views remain usable even if portfolio isn't reachable.
+        if (!controller.signal.aborted) {
+          onAuthProbeDone?.()
+        }
       })
 
     return () => controller.abort()
-  }, [live, sessionEpoch, onAuthStatusChange])
+  }, [live, authStatus, sessionEpoch, onAuthStatusChange, onAuthProbeDone])
 
   const mergedProjects = useMemo(() => {
     const map = new Map<string, ProjectOption>()
@@ -178,23 +230,25 @@ export function AppHeader({
       </nav>
 
       <div className="wh-app-controls">
-        <div className={live ? 'wh-app-mode live' : 'wh-app-mode'}>
-          {live ? (
-            <Radio aria-hidden="true" />
-          ) : (
-            <FlaskConical aria-hidden="true" />
-          )}
-          <span>{live ? 'Live' : 'Fixture preview'}</span>
-          <ChevronDown aria-hidden="true" />
-          <select
-            aria-label="Data source"
-            value={live ? 'live' : 'fixture'}
-            onChange={(event) => onLiveChange(event.target.value === 'live')}
-          >
-            <option value="live">Live</option>
-            <option value="fixture">Fixture preview</option>
-          </select>
-        </div>
+        {fixturesAllowed && (
+          <div className={live ? 'wh-app-mode live' : 'wh-app-mode'}>
+            {live ? (
+              <Radio aria-hidden="true" />
+            ) : (
+              <FlaskConical aria-hidden="true" />
+            )}
+            <span>{live ? 'Live' : 'Fixture preview'}</span>
+            <ChevronDown aria-hidden="true" />
+            <select
+              aria-label="Data source"
+              value={live ? 'live' : 'fixture'}
+              onChange={(event) => onLiveChange(event.target.value === 'live')}
+            >
+              <option value="live">Live</option>
+              <option value="fixture">Fixture preview</option>
+            </select>
+          </div>
+        )}
 
         <OwnerAuthControl
           status={authStatus}

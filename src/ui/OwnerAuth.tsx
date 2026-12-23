@@ -3,13 +3,19 @@ import { KeyRound, LogOut, X } from 'lucide-react'
 import {
   formatAuthError,
   formatSignOutNotice,
+  notifyAuthStatus,
   type AuthStatus,
 } from './auth.ts'
 
 export {
+  DEV_FIXTURES_STORAGE_KEY,
+  fixturesEnabled,
   formatAuthError,
   formatSignOutNotice,
+  notifyAuthStatus,
+  subscribeAuthStatus,
   type AuthStatus,
+  type FixturesEnv,
 } from './auth.ts'
 
 async function submitOwnerSecret(secret: string): Promise<number | null> {
@@ -80,6 +86,7 @@ export function OwnerAuthPrompt({
     const status = await submitOwnerSecret(secret)
     setBusy(false)
     if (status === 200 || status === 204) {
+      notifyAuthStatus('signed_in')
       onSignedIn()
       return
     }
@@ -183,6 +190,7 @@ export function OwnerAuthControl({
     const httpStatus = await requestSignOut()
     setSigningOut(false)
     setNotice(formatSignOutNotice(httpStatus))
+    notifyAuthStatus('signed_out')
     onSignedOut()
   }
 
