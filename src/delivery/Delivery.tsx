@@ -661,9 +661,11 @@ function NewTraceForm({
 }
 
 function DeliveryWorkspace({
+  projectId,
   live,
   fixtureName,
 }: {
+  projectId?: string
   live: boolean
   fixtureName: DeliveryFixtureName
 }) {
@@ -695,22 +697,47 @@ function DeliveryWorkspace({
     Record<string, RegistryReviewerOption[]>
   >({})
   const [agentNames, setAgentNames] = useState<Record<string, string>>({})
-  const [projectFilter, setProjectFilter] = useState(() =>
-    live ? parseNavState(window.location.search).projectId : '',
-  )
+  const [projectFilter, setProjectFilter] = useState(() => {
+    if (!live) return ''
+    return projectId !== undefined
+      ? projectId
+      : parseNavState(window.location.search).projectId
+  })
   const [stageFilter, setStageFilter] = useState<StageFilter>('all')
   const [selectedId, setSelectedId] = useState('')
+  const prevPropProjectId = useRef<string | undefined>(projectId)
+
+  const strictlyScoped = live && Boolean(projectId)
+  const activeProjectId = strictlyScoped ? projectId! : projectFilter
 
   useEffect(() => {
-    if (!live) return
+    if (!live || projectId === undefined) return
+    if (prevPropProjectId.current === projectId) return
+    prevPropProjectId.current = projectId
+    setProjectFilter(projectId)
+    setStageFilter('all')
+    setSelectedId('')
+    setActionError(null)
+    setActionNotice(null)
+    setCandidateFeedback({})
+    void load(undefined, projectId)
+  }, [live, projectId])
+
+  useEffect(() => {
+    if (!live || projectId !== undefined) return
     const handlePop = () => {
       const next = parseNavState(window.location.search).projectId
       setProjectFilter(next)
       setStageFilter('all')
+      setSelectedId('')
+      setActionError(null)
+      setActionNotice(null)
+      setCandidateFeedback({})
+      void load(undefined, next)
     }
     window.addEventListener('popstate', handlePop)
     return () => window.removeEventListener('popstate', handlePop)
-  }, [live])
+  }, [live, projectId])
 
   function handleCandidateFeedback(
     prId: string,
@@ -898,7 +925,7 @@ function DeliveryWorkspace({
         ),
       })
       if (result.changed) {
-        await load(undefined, projectFilter)
+        await load(undefined, activeProjectId)
       }
     } catch (err) {
       if (signal.aborted) return
@@ -921,7 +948,7 @@ function DeliveryWorkspace({
 
   async function load(
     operation?: (signal: AbortSignal) => Promise<void>,
-    nextProjectId = projectFilter,
+    nextProjectId = activeProjectId,
   ) {
     if (!live) {
       setData(loadDeliveryFixture(fixtureName))
@@ -967,11 +994,13 @@ function DeliveryWorkspace({
     try {
       await operation(signal)
       if (signal.aborted) return false
-      const targetProject =
-        options?.nextProjectId !== undefined
+      const targetProject = strictlyScoped
+        ? activeProjectId
+        : options?.nextProjectId !== undefined
           ? options.nextProjectId
-          : projectFilter
+          : activeProjectId
       if (
+        !strictlyScoped &&
         options?.nextProjectId !== undefined &&
         options.nextProjectId !== projectFilter
       ) {
@@ -1022,30 +1051,46 @@ function DeliveryWorkspace({
 
   const anyBusy = busy || actionBusy || syncingPrId !== null
 
-  const projectTraces = data ? filterDeliveryTraces(data, projectFilter) : []
+  const projectTraces = data ? filterDeliveryTraces(data, activeProjectId) : []
+  const allowedChangeIds = new Set(projectTraces.map((t) => t.changeId))
+  const projectCandidates = data
+    ? data.candidates.filter(
+        (c) =>
+          (!activeProjectId || c.projectId === activeProjectId) &&
+          allowedChangeIds.has(c.changeId),
+      )
+    : []
+  const projectReceipts = data
+    ? data.receipts.filter((r) => allowedChangeIds.has(r.changeId))
+    : []
   const traces = filterTracesByStage(projectTraces, stageFilter)
   const activeTrace =
     traces.find((t) => t.changeId === selectedId) ?? traces[0] ?? null
-  const activeCandidates =
-    data && activeTrace
-      ? data.candidates.filter((c) => c.changeId === activeTrace.changeId)
-      : []
-  const activeReceipts =
-    data && activeTrace
-      ? data.receipts.filter((r) => r.changeId === activeTrace.changeId)
-      : []
+  const activeCandidates = activeTrace
+    ? projectCandidates.filter((c) => c.changeId === activeTrace.changeId)
+    : []
+  const activeReceipts = activeTrace
+    ? projectReceipts.filter((r) => r.changeId === activeTrace.changeId)
+    : []
 
-  const blockedCount = data
-    ? data.candidates.filter(
-        (c) =>
-          c.mergeQueueStatus === 'blocked' ||
-          c.staleReason !== null ||
-          c.hasSecurityVeto,
-      ).length
-    : 0
-  const shadowCount = data
-    ? data.traces.filter((t) => t.shadowComparisonMode).length
-    : 0
+  const blockedCount = projectCandidates.filter(
+    (c) =>
+      c.mergeQueueStatus === 'blocked' ||
+      c.staleReason !== null ||
+      c.hasSecurityVeto,
+  ).length
+  const shadowCount = projectTraces.filter(
+    (t) => t.shadowComparisonMode,
+  ).length
+
+  const matchedFormProjects =
+    strictlyScoped && data
+      ? data.projects.filter((p) => p.id === activeProjectId)
+      : []
+  const formProjects =
+    strictlyScoped && matchedFormProjects.length > 0
+      ? matchedFormProjects
+      : (data?.projects ?? [])
 
   return (
     <div className="delivery-workspace">
@@ -1057,13 +1102,13 @@ function DeliveryWorkspace({
             <>
               <span className="delivery-stat-pill">
                 <GitPullRequest aria-hidden="true" />
-                {data.traces.length}{' '}
-                {data.traces.length === 1 ? 'trace' : 'traces'}
+                {projectTraces.length}{' '}
+                {projectTraces.length === 1 ? 'trace' : 'traces'}
               </span>
               <span className="delivery-stat-pill">
                 <GitMerge aria-hidden="true" />
-                {data.candidates.length}{' '}
-                {data.candidates.length === 1 ? 'candidate' : 'candidates'}
+                {projectCandidates.length}{' '}
+                {projectCandidates.length === 1 ? 'candidate' : 'candidates'}
               </span>
               {blockedCount > 0 && (
                 <span className="delivery-stat-pill delivery-stat-danger">
@@ -1092,7 +1137,7 @@ function DeliveryWorkspace({
           ) : null}
         </div>
         <div className="delivery-line delivery-controls">
-          {data && data.projects.length > 0 && (
+          {!strictlyScoped && data && data.projects.length > 0 && (
             <select
               aria-label="Filter delivery by project"
               value={projectFilter}
@@ -1204,9 +1249,9 @@ function DeliveryWorkspace({
             </p>
             <NewTraceForm
               client={client}
-              projects={data?.projects ?? []}
+              projects={formProjects}
               projectLevels={projectLevels}
-              defaultProjectId={projectFilter}
+              defaultProjectId={activeProjectId}
               busy={anyBusy}
               runMutation={runMutation}
               onCreated={() => {
@@ -1240,11 +1285,11 @@ function DeliveryWorkspace({
 
       {data && projectTraces.length === 0 && (() => {
         const roomsHref = `${window.location.pathname}${serializeNavSearch(
-          { tab: 'rooms', projectId: projectFilter },
+          { tab: 'rooms', projectId: activeProjectId },
           window.location.search,
         )}`
         const officeHref = `${window.location.pathname}${serializeNavSearch(
-          { tab: 'office', projectId: projectFilter },
+          { tab: 'office', projectId: activeProjectId },
           window.location.search,
         )}`
         const go = (e: MouseEvent<HTMLAnchorElement>, href: string) => {
@@ -1284,7 +1329,7 @@ function DeliveryWorkspace({
           <TraceList
             traces={traces}
             totalCount={projectTraces.length}
-            candidates={data.candidates}
+            candidates={projectCandidates}
             stageFilter={stageFilter}
             onStageFilterChange={(next) => {
               setStageFilter(next)
@@ -1350,10 +1395,12 @@ function DeliveryWorkspace({
 
 export function Delivery({
   back,
+  projectId,
   live: controlledLive,
   onLiveChange,
 }: {
   back: () => void
+  projectId?: string
   live?: boolean
   onLiveChange?: (live: boolean) => void
 }) {
@@ -1384,6 +1431,7 @@ export function Delivery({
     >
       <DeliveryWorkspace
         key={live ? 'live' : scenario}
+        projectId={projectId}
         live={live}
         fixtureName={scenario}
       />

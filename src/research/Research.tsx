@@ -676,10 +676,12 @@ function ScorecardCard({
 
 function ResearchWorkspace({
   openRoom,
+  projectId,
   live,
   fixtureName,
 }: {
   live: boolean
+  projectId?: string
   openRoom?: (id: string) => void
   fixtureName: ResearchFixtureName
 }) {
@@ -689,28 +691,49 @@ function ResearchWorkspace({
   )
   const [error, setError] = useState<ResearchApiError | null>(null)
   const [busy, setBusy] = useState(false)
-  const [projectFilter, setProjectFilter] = useState(() =>
-    live ? parseNavState(window.location.search).projectId : '',
-  )
+  const [projectFilter, setProjectFilter] = useState(() => {
+    if (!live) return ''
+    return projectId !== undefined
+      ? projectId
+      : parseNavState(window.location.search).projectId
+  })
   const [overflowNotice, setOverflowNotice] = useState<string | null>(null)
   const [draftOpen, setDraftOpen] = useState(false)
   const previousPitchIds = useRef<Set<string> | null>(null)
   const current = useRef<AbortController | null>(null)
+  const prevPropProjectId = useRef<string | undefined>(projectId)
+
+  const strictlyScoped = live && Boolean(projectId)
+  const activeProjectId = strictlyScoped ? projectId! : projectFilter
 
   useEffect(() => {
-    if (!live) return
+    if (!live || projectId === undefined) return
+    if (prevPropProjectId.current === projectId) return
+    prevPropProjectId.current = projectId
+    setProjectFilter(projectId)
+    setOverflowNotice(null)
+    setDraftOpen(false)
+    previousPitchIds.current = null
+    void load(undefined, projectId)
+  }, [live, projectId])
+
+  useEffect(() => {
+    if (!live || projectId !== undefined) return
     const handlePop = () => {
       const next = parseNavState(window.location.search).projectId
       setProjectFilter(next)
+      setOverflowNotice(null)
+      setDraftOpen(false)
+      previousPitchIds.current = null
       void load(undefined, next)
     }
     window.addEventListener('popstate', handlePop)
     return () => window.removeEventListener('popstate', handlePop)
-  }, [live])
+  }, [live, projectId])
 
   async function load(
     operation?: (signal: AbortSignal) => Promise<void>,
-    nextProjectId = projectFilter,
+    nextProjectId = activeProjectId,
     detectNewOverflow = false,
   ) {
     if (!live) {
@@ -772,7 +795,15 @@ function ResearchWorkspace({
   const projectNames = new Map(
     (data?.projects ?? []).map((p) => [p.id, p.name]),
   )
-  const view = data ? filterResearchSnapshot(data, projectFilter) : null
+  const view = data ? filterResearchSnapshot(data, activeProjectId) : null
+  const matchedDraftProjects =
+    strictlyScoped && data
+      ? data.projects.filter((p) => p.id === activeProjectId)
+      : []
+  const draftProjects =
+    strictlyScoped && matchedDraftProjects.length > 0
+      ? matchedDraftProjects
+      : (data?.projects ?? [])
   const quietCount = view ? view.feeds.filter((f) => f.quietNoChange).length : 0
   const overflowCount = view
     ? view.pitches.filter((p) => p.status === 'backlog_overflow').length
@@ -823,13 +854,15 @@ function ResearchWorkspace({
           ) : null}
         </div>
         <div className="research-line research-controls">
-          {data && data.projects.length > 0 && (
+          {!strictlyScoped && data && data.projects.length > 0 && (
             <select
               aria-label="Filter research by project"
               value={projectFilter}
               onChange={(e) => {
                 const next = e.target.value
                 setProjectFilter(next)
+                setOverflowNotice(null)
+                previousPitchIds.current = null
                 if (live) void load(undefined, next)
               }}
             >
@@ -845,7 +878,7 @@ function ResearchWorkspace({
             <RefreshCw aria-hidden="true" />
             {live ? 'Refresh' : 'Reset preview'}
           </button>
-          {live && data && data.projects.length > 0 && (
+          {live && draftProjects.length > 0 && (
             <button
               type="button"
               className="btn btn-cta"
@@ -858,12 +891,12 @@ function ResearchWorkspace({
         </div>
       </div>
 
-      {draftOpen && live && data && data.projects.length > 0 && (
+      {draftOpen && live && draftProjects.length > 0 && (
         <Dialog title="New Research draft" close={() => setDraftOpen(false)}>
           <NewPitch
-            projects={data.projects}
-            selected={projectFilter}
-            refresh={() => void load(undefined, projectFilter, true)}
+            projects={draftProjects}
+            selected={activeProjectId}
+            refresh={() => void load(undefined, activeProjectId, true)}
             onCreated={() => setDraftOpen(false)}
           />
         </Dialog>
@@ -937,7 +970,7 @@ function ResearchWorkspace({
                         next,
                         AbortSignal.timeout(10_000),
                       )
-                      await load(undefined, projectFilter)
+                      await load(undefined, activeProjectId)
                     }}
                   />
                 ))}
@@ -1024,7 +1057,7 @@ function ResearchWorkspace({
                           AbortSignal.timeout(10_000),
                         )
                         setOverflowNotice(null)
-                        await load(undefined, projectFilter)
+                        await load(undefined, activeProjectId)
                       }}
                     />
                     {live &&
@@ -1079,11 +1112,13 @@ function ResearchWorkspace({
 
 export function Research({
   openRoom,
+  projectId,
   back,
   live: controlledLive,
   onLiveChange,
 }: {
   openRoom?: (id: string) => void
+  projectId?: string
   back: () => void
   live?: boolean
   onLiveChange?: (live: boolean) => void
@@ -1115,6 +1150,7 @@ export function Research({
     >
       <ResearchWorkspace
         openRoom={openRoom}
+        projectId={projectId}
         key={live ? 'live' : scenario}
         live={live}
         fixtureName={scenario}

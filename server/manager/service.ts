@@ -64,6 +64,28 @@ function parseRefNumber(ref: string | undefined): number | undefined {
   const num = Number(match[1])
   return Number.isSafeInteger(num) && num >= 1 ? num : undefined
 }
+export function defaultPolicyForProject(project?: {
+  autonomyLevel: number
+  limits: { maxSpendUsd: number; maxTokens: number }
+}): Policy {
+  const base = structuredClone(defaults)
+  if (!project) return base
+  if (project.autonomyLevel === 4) {
+    const hasFiniteCaps =
+      Number.isFinite(project.limits.maxSpendUsd) &&
+      project.limits.maxSpendUsd > 0 &&
+      Number.isFinite(project.limits.maxTokens) &&
+      project.limits.maxTokens > 0
+    if (hasFiniteCaps) {
+      return { ...base, mode: 'Continuous', maxCycles: 3, cooldownMinutes: 15 }
+    }
+    return { ...base, mode: 'Goal-driven' }
+  }
+  if (project.autonomyLevel === 2 || project.autonomyLevel === 3) {
+    return { ...base, mode: 'Goal-driven' }
+  }
+  return base
+}
 export function createManager(o: Options) {
   const { store, registry, planning, memory, delivery, research, ownerId, clock = Date.now } = o
   const runtime = () => o.runtime?.() ?? 'dam'
@@ -91,8 +113,11 @@ export function createManager(o: Options) {
       if (unattended(state.policy)) state.scheduleProvider ??= 'dam'
       return state
     }
+    const regProject = registry.getSnapshot().projects.find((p) => p.id === project)
+    const policy = defaultPolicyForProject(regProject)
     return {
-      policy: structuredClone(defaults),
+      policy,
+      scheduleProvider: unattended(policy) ? runtime() : undefined,
       revision: 0,
       cycles: 0,
       used: [],

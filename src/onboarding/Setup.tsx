@@ -3,9 +3,12 @@ import { useEffect, useState } from 'react'
 import {
   ArrowRight,
   BookOpen,
+  CheckCircle2,
+  ExternalLink,
   GitBranch,
   Lightbulb,
   LockKeyhole,
+  Plus,
   Server,
   Terminal,
   Users,
@@ -274,7 +277,19 @@ export function Setup({
   const [step, setStep] = useState<Entry | 'review' | 'confirm'>(entry)
   const [controller] = useState(() => new AbortController())
   const api = onboardingClient(controller.signal)
+  const [repositories, setRepositories] = useState(data.repositories)
   const [repo, select] = useState(data.repositories[0]?.id ?? '')
+  const [repoMode, setRepoMode] = useState<'none' | 'add' | 'create'>('none')
+  const [addRepoInput, setAddRepoInput] = useState('')
+  const [createName, setCreateName] = useState('')
+  const [createDescription, setCreateDescription] = useState('')
+  const [createPrivate, setCreatePrivate] = useState(true)
+  const [repoBusy, setRepoBusy] = useState(false)
+  const [repoError, setRepoError] = useState('')
+  const [repoNotice, setRepoNotice] = useState<{
+    text: string
+    url?: string
+  } | null>(null)
   const [scan, setScan] = useState<Scan | null>(null)
   const [name, setName] = useState(home?.name ?? '')
   const [goal, setGoal] = useState(home?.goal ?? '')
@@ -289,6 +304,126 @@ export function Setup({
   const [meetingKey, key] = useState(() => crypto.randomUUID())
   const [revision, setRevision] = useState(data.revision)
   useEffect(() => () => controller.abort(), [controller])
+  useEffect(() => {
+    setRepositories((prev) => {
+      if (!data.repositories.length) return prev
+      const byId = new Map(data.repositories.map((r) => [r.id, r]))
+      for (const r of prev) {
+        if (!byId.has(r.id)) byId.set(r.id, r)
+      }
+      return Array.from(byId.values())
+    })
+    if (!repo && data.repositories[0]?.id) {
+      select(data.repositories[0].id)
+    }
+  }, [data.repositories])
+  async function syncAddedRepo(
+    repoFullName: string,
+    verb: 'Added' | 'Created',
+    url?: string,
+  ) {
+    refresh()
+    let selected = false
+    try {
+      const updated = await api.portfolio()
+      setRepositories(updated.repositories)
+      setRevision(updated.revision)
+      const match = updated.repositories.find(
+        (r) => r.name.toLowerCase() === repoFullName.toLowerCase(),
+      )
+      if (match) {
+        discard(scan?.draftId)
+        setScan(null)
+        if (!home) setName('')
+        select(match.id)
+        selected = true
+      }
+    } catch {
+      // Keep confirmation notice even if immediate reload races.
+    }
+    setRepoMode('none')
+    setAddRepoInput('')
+    setCreateName('')
+    setCreateDescription('')
+    setCreatePrivate(true)
+    setRepoError('')
+    setRepoNotice({
+      text: selected
+        ? `${verb} ${repoFullName} and selected it for scanning.`
+        : `${verb} ${repoFullName}. Refresh the repository list if it is not shown yet.`,
+      url: url && /^https:\/\//i.test(url) ? url : undefined,
+    })
+  }
+  async function handleAddRepo() {
+    const trimmed = addRepoInput.trim()
+    const parts = trimmed.split('/')
+    if (
+      parts.length !== 2 ||
+      !/^[A-Za-z0-9._-]+$/.test(parts[0]) ||
+      !/^[A-Za-z0-9._-]+$/.test(parts[1]) ||
+      parts.some((p) => p === '.' || p === '..')
+    ) {
+      setRepoError('Enter a valid GitHub repository in owner/repo format.')
+      return
+    }
+    setRepoBusy(true)
+    setRepoError('')
+    setRepoNotice(null)
+    try {
+      const result = await api.addGithubRepo(trimmed)
+      await syncAddedRepo(result.repo, 'Added', result.url)
+    } catch (e) {
+      if (controller.signal.aborted) return
+      if (e instanceof SetupError && (e.status === 401 || e.status === 403)) {
+        denied()
+        return
+      }
+      setRepoError(
+        e instanceof SetupError
+          ? e.message
+          : 'Could not add repository. Please try again.',
+      )
+    } finally {
+      setRepoBusy(false)
+    }
+  }
+  async function handleCreateRepo() {
+    const trimmedName = createName.trim()
+    if (
+      !/^[A-Za-z0-9._-]{1,100}$/.test(trimmedName) ||
+      trimmedName === '.' ||
+      trimmedName === '..'
+    ) {
+      setRepoError(
+        'Enter a valid repository name (letters, numbers, ".", "_", or "-").',
+      )
+      return
+    }
+    setRepoBusy(true)
+    setRepoError('')
+    setRepoNotice(null)
+    try {
+      const result = await api.createGithubRepo({
+        name: trimmedName,
+        description: createDescription.trim() || undefined,
+        private: createPrivate,
+      })
+      await syncAddedRepo(result.repo, 'Created', result.url)
+    } catch (e) {
+      if (controller.signal.aborted) return
+      if (e instanceof SetupError && (e.status === 401 || e.status === 403)) {
+        denied()
+        return
+      }
+      setRepoError(
+        e instanceof SetupError
+          ? e.message
+          : 'Could not create repository. Please try again.',
+      )
+    } finally {
+      setRepoBusy(false)
+    }
+  }
   function discard(id?: string) {
     if (id) void api.discard(id).catch(() => {})
   }
@@ -435,62 +570,274 @@ export function Setup({
             }}
           >
             <fieldset disabled={busy}>
-              {step === 'github' &&
-                (repo ? (
-                  <>
-                    <label>
-                      Authorized repository
-                      <select
-                        value={repo}
-                        onChange={(e) => {
-                          select(e.target.value)
-                          discard(scan?.draftId)
-                          setScan(null)
-                          if (!home) setName('')
+              {step === 'github' && (
+                <>
+                  {repo ? (
+                    <>
+                      <label>
+                        Authorized repository
+                        <select
+                          value={repo}
+                          onChange={(e) => {
+                            select(e.target.value)
+                            discard(scan?.draftId)
+                            setScan(null)
+                            if (!home) setName('')
+                          }}
+                        >
+                          {repositories.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <p>
+                        Scan the default branch, package metadata, OpenSpec
+                        files and open issue counts. No code will run.
+                      </p>
+                      <div className="intake-kicker">
+                        <LockKeyhole />
+                        Read-only access to this repository
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <h3>Connect GitHub on the server</h3>
+                      <p>
+                        Read-only GitHub repository import is not configured on
+                        this server yet. Add or create a repository below, or
+                        keep credentials out of project descriptions.
+                      </p>
+                      <TechDetails label="Server configuration">
+                        <p>
+                          Set <code>WATCHHOUSE_IMPORT_REPOS</code> and{' '}
+                          <code>WATCHHOUSE_IMPORT_TOKEN</code> on the API server
+                          for read-only access, then restart the API.
+                        </p>
+                      </TechDetails>
+                      {!home && (
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={() => setStep('idea')}
+                        >
+                          Start from an idea
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {repoNotice && (
+                    <div
+                      role="status"
+                      className="team-alert ok"
+                      aria-live="polite"
+                    >
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          flexWrap: 'wrap',
                         }}
                       >
-                        {data.repositories.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            {r.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <p>
-                      Scan the default branch, package metadata, OpenSpec files
-                      and open issue counts. No code will run.
-                    </p>
-                    <div className="intake-kicker">
-                      <LockKeyhole />
-                      Read-only access to this repository
+                        <CheckCircle2 size={14} aria-hidden="true" />
+                        <span>{repoNotice.text}</span>
+                        {repoNotice.url && (
+                          <a
+                            href={repoNotice.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                            }}
+                          >
+                            View on GitHub
+                            <ExternalLink size={12} aria-hidden="true" />
+                          </a>
+                        )}
+                      </span>
                     </div>
-                  </>
-                ) : (
-                  <>
-                    <h3>Connect GitHub on the server</h3>
-                    <p>
-                      Read-only GitHub repository import is not configured on
-                      this server yet. Keep credentials out of project
-                      descriptions.
-                    </p>
-                    <TechDetails label="Server configuration">
-                      <p>
-                        Set <code>WATCHHOUSE_IMPORT_REPOS</code> and{' '}
-                        <code>WATCHHOUSE_IMPORT_TOKEN</code> on the API server
-                        for read-only access, then restart the API.
-                      </p>
-                    </TechDetails>
-                    {!home && (
-                      <button
-                        type="button"
-                        className="btn primary"
-                        onClick={() => setStep('idea')}
+                  )}
+                  <div
+                    className="intake-actions"
+                    role="group"
+                    aria-label="Manage GitHub repositories"
+                    style={{ justifyContent: 'flex-start', gap: 10 }}
+                  >
+                    <button
+                      type="button"
+                      className={'btn' + (repoMode === 'add' ? ' primary' : '')}
+                      aria-expanded={repoMode === 'add'}
+                      disabled={repoBusy || busy}
+                      onClick={() => {
+                        setRepoError('')
+                        setRepoNotice(null)
+                        setRepoMode((m) => (m === 'add' ? 'none' : 'add'))
+                      }}
+                    >
+                      <Plus size={14} aria-hidden="true" /> Add existing repo
+                    </button>
+                    <button
+                      type="button"
+                      className={
+                        'btn' + (repoMode === 'create' ? ' primary' : '')
+                      }
+                      aria-expanded={repoMode === 'create'}
+                      disabled={repoBusy || busy}
+                      onClick={() => {
+                        setRepoError('')
+                        setRepoNotice(null)
+                        setRepoMode((m) => (m === 'create' ? 'none' : 'create'))
+                      }}
+                    >
+                      <Plus size={14} aria-hidden="true" /> Create new repo
+                    </button>
+                  </div>
+                  {repoMode === 'add' && (
+                    <div
+                      className="intake-fact"
+                      role="region"
+                      aria-label="Add existing GitHub repository"
+                      style={{ gap: 10 }}
+                    >
+                      <label>
+                        Repository (owner/repo)
+                        <input
+                          value={addRepoInput}
+                          maxLength={140}
+                          disabled={repoBusy}
+                          placeholder="owner/repository"
+                          onChange={(e) => setAddRepoInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              if (!repoBusy) void handleAddRepo()
+                            }
+                          }}
+                        />
+                        <small className="field-hint">
+                          Enter an existing GitHub repository as owner/repo (for
+                          example, acme/watchhouse-app).
+                        </small>
+                      </label>
+                      {repoError && <p role="alert">{repoError}</p>}
+                      <div
+                        className="intake-actions"
+                        style={{ justifyContent: 'flex-start', gap: 10 }}
                       >
-                        Start from an idea
-                      </button>
-                    )}
-                  </>
-                ))}
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={repoBusy || !addRepoInput.trim()}
+                          onClick={() => void handleAddRepo()}
+                        >
+                          {repoBusy ? 'Adding…' : 'Add repository'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={repoBusy}
+                          onClick={() => {
+                            setRepoMode('none')
+                            setRepoError('')
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {repoMode === 'create' && (
+                    <div
+                      className="intake-fact"
+                      role="region"
+                      aria-label="Create new GitHub repository"
+                      style={{ gap: 10 }}
+                    >
+                      <label>
+                        Repository name
+                        <input
+                          value={createName}
+                          maxLength={100}
+                          disabled={repoBusy}
+                          placeholder="my-new-service"
+                          onChange={(e) => setCreateName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              if (!repoBusy) void handleCreateRepo()
+                            }
+                          }}
+                        />
+                        <small className="field-hint">
+                          Creates a new repository under the server&apos;s
+                          configured GitHub account with an initial README.
+                        </small>
+                      </label>
+                      <label>
+                        Description (optional)
+                        <input
+                          value={createDescription}
+                          maxLength={350}
+                          disabled={repoBusy}
+                          placeholder="Short summary of what this repository contains"
+                          onChange={(e) => setCreateDescription(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              if (!repoBusy) void handleCreateRepo()
+                            }
+                          }}
+                        />
+                      </label>
+                      <label>
+                        Visibility
+                        <select
+                          value={createPrivate ? 'private' : 'public'}
+                          disabled={repoBusy}
+                          onChange={(e) =>
+                            setCreatePrivate(e.target.value === 'private')
+                          }
+                        >
+                          <option value="private">Private</option>
+                          <option value="public">Public</option>
+                        </select>
+                      </label>
+                      {repoError && <p role="alert">{repoError}</p>}
+                      <div
+                        className="intake-actions"
+                        style={{ justifyContent: 'flex-start', gap: 10 }}
+                      >
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={repoBusy || !createName.trim()}
+                          onClick={() => void handleCreateRepo()}
+                        >
+                          {repoBusy ? 'Creating…' : 'Create repository'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={repoBusy}
+                          onClick={() => {
+                            setRepoMode('none')
+                            setRepoError('')
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
               {(step === 'idea' || step === 'review' || step === 'meeting') && (
                 <>
                   {step === 'idea' && entry !== 'choose' && (
