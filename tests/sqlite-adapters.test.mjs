@@ -492,8 +492,28 @@ test('SQLite viewer grants, control store failed projection, and export store su
     OWNER_ACTOR,
   )
 
-  // Route-level authorization on revokeGrant when projectId is omitted must reject BEFORE mutating
-  // and return 404 (no cross-project grant-ID existence leak).
+  // Both service-level AND route-level authorization on revokeGrant when projectId is omitted
+  // must reject BEFORE mutating and return 404 (no cross-project grant-ID existence leak).
+  const crossProjectServiceAuthGov = createGovernanceService({
+    ledgerStore: s1.governanceStore,
+    grantStore: s1.viewerGrantStore,
+    controlStore: s1.governanceControlStore,
+    exportStore: s1.governanceExportStore,
+    clock: () => BASE_TIME + 2000,
+    isOwnerAuthorizedForProject: (_o, p) => p !== 'atlas',
+  })
+  const ledgerCountBeforeDeniedRevoke = s1.governanceStore.listEvents({ projectId: 'atlas' }).length
+  assert.throws(
+    () =>
+      crossProjectServiceAuthGov.revokeGrant(
+        null,
+        issued.grant.id,
+        { reason: 'Should be blocked by service auth', idempotencyKey: 'rev-blocked-svc' },
+        OWNER_ACTOR,
+        () => true,
+      ),
+    GovernanceNotFoundError,
+  )
   const noServiceAuthGov = createGovernanceService({
     ledgerStore: s1.governanceStore,
     grantStore: s1.viewerGrantStore,
@@ -501,13 +521,12 @@ test('SQLite viewer grants, control store failed projection, and export store su
     exportStore: s1.governanceExportStore,
     clock: () => BASE_TIME + 2000,
   })
-  const ledgerCountBeforeDeniedRevoke = s1.governanceStore.listEvents({ projectId: 'atlas' }).length
   assert.throws(
     () =>
       noServiceAuthGov.revokeGrant(
         null,
         issued.grant.id,
-        { reason: 'Should be blocked', idempotencyKey: 'rev-blocked-1' },
+        { reason: 'Should be blocked by route auth', idempotencyKey: 'rev-blocked-1' },
         OWNER_ACTOR,
         () => false,
       ),
@@ -738,4 +757,7 @@ test('saveEvaluation redacts AKIA, JWT, and PEM patterns in original_snapshot_js
   assert.equal(cachedOriginal.calibrationNote?.includes(awsKey), false)
   assert.equal(cachedOriginal.calibrationNote?.includes(jwt), false)
   assert.equal(cachedOriginal.excludedDimensions[0].reason.includes('BEGIN PRIVATE KEY'), false)
+  assert.equal(res.evaluation.calibrationNote?.includes(awsKey), false)
+  assert.equal(res.evaluation.calibrationNote?.includes(jwt), false)
+  assert.equal(res.evaluation.excludedDimensions[0].reason.includes('BEGIN PRIVATE KEY'), false)
 })

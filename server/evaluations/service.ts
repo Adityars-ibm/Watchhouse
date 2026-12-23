@@ -1116,8 +1116,9 @@ export function createEvaluationsService(options: EvaluationsServiceOptions = {}
     }
 
     repository.saveEvaluation(record, replayKey, evidenceHash)
+    const persisted = repository.getEvaluation(cleanProjectId, record.id) ?? record
     return {
-      evaluation: hydrateEvaluation(cleanProjectId, record),
+      evaluation: hydrateEvaluation(cleanProjectId, persisted),
       deduplicated: false,
       evidenceHash,
       replayKey,

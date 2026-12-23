@@ -1736,9 +1736,18 @@ export function createGovernanceService(options: GovernanceServiceOptions) {
         throw new GovernanceNotFoundError('Grant not found')
       }
       if (actor.actorKind === 'owner') {
-        assertOwnerAuthorized(actor.actorId, existing.projectId)
-        if (authorizeOwnerForProject && !authorizeOwnerForProject(actor.actorId, existing.projectId)) {
-          throw new GovernanceNotFoundError('Grant not found')
+        if (projectIdRaw === null) {
+          if (
+            (isOwnerAuthorizedForProject && !isOwnerAuthorizedForProject(actor.actorId, existing.projectId)) ||
+            (authorizeOwnerForProject && !authorizeOwnerForProject(actor.actorId, existing.projectId))
+          ) {
+            throw new GovernanceNotFoundError('Grant not found')
+          }
+        } else {
+          assertOwnerAuthorized(actor.actorId, existing.projectId)
+          if (authorizeOwnerForProject && !authorizeOwnerForProject(actor.actorId, existing.projectId)) {
+            throw new GovernanceNotFoundError('Grant not found')
+          }
         }
       }
 
