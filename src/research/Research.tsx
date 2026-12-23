@@ -11,6 +11,7 @@ import {
   GitBranch,
   Link2,
   LockKeyhole,
+  Plus,
   Radio,
   RefreshCw,
   ShieldAlert,
@@ -25,6 +26,7 @@ import type {
   ReviewerScorecard,
 } from '../../contracts/research-v1.ts'
 import { Panel } from '../memory/Panel.tsx'
+import { Dialog } from '../office/presentation.tsx'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { TechDetails } from '../ui/MarkdownBlock.tsx'
 import { parseNavState } from '../ui/navigation.ts'
@@ -249,7 +251,13 @@ function BudgetCard({
               }}
             >
               <label>
-                Open cap
+                <span>
+                  Open cap{' '}
+                  <HelpTip
+                    label="About open pitch cap"
+                    content="Maximum active unclosed pitches allowed for this project before new pitches go to backlog overflow."
+                  />
+                </span>
                 <input
                   type="number"
                   min={1}
@@ -261,7 +269,13 @@ function BudgetCard({
                 />
               </label>
               <label>
-                Weekly cap
+                <span>
+                  Weekly cap{' '}
+                  <HelpTip
+                    label="About weekly pitch cap"
+                    content="Maximum new pitches accepted into the shortlist during this weekly window."
+                  />
+                </span>
                 <input
                   type="number"
                   min={1}
@@ -679,6 +693,7 @@ function ResearchWorkspace({
     live ? parseNavState(window.location.search).projectId : '',
   )
   const [overflowNotice, setOverflowNotice] = useState<string | null>(null)
+  const [draftOpen, setDraftOpen] = useState(false)
   const previousPitchIds = useRef<Set<string> | null>(null)
   const current = useRef<AbortController | null>(null)
 
@@ -830,8 +845,29 @@ function ResearchWorkspace({
             <RefreshCw aria-hidden="true" />
             {live ? 'Refresh' : 'Reset preview'}
           </button>
+          {live && data && data.projects.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-cta"
+              onClick={() => setDraftOpen(true)}
+            >
+              <Plus aria-hidden="true" />
+              New Research draft
+            </button>
+          )}
         </div>
       </div>
+
+      {draftOpen && live && data && data.projects.length > 0 && (
+        <Dialog title="New Research draft" close={() => setDraftOpen(false)}>
+          <NewPitch
+            projects={data.projects}
+            selected={projectFilter}
+            refresh={() => void load(undefined, projectFilter, true)}
+            onCreated={() => setDraftOpen(false)}
+          />
+        </Dialog>
+      )}
 
       {error && error.status !== 401 && (
         <div role="alert" className="research-banner research-banner-danger">
@@ -855,34 +891,17 @@ function ResearchWorkspace({
 
       {view && (
         <>
-          {live && data && data.projects.length > 0 && (
-            <>
-              <NewPitch
-                projects={data.projects}
-                selected={projectFilter}
-                refresh={() => void load(undefined, projectFilter, true)}
-              />
-              <p
-                className="muted"
-                style={{ margin: '-6px 2px 4px', fontSize: 12 }}
-              >
-                RICE ranges: Reach (0+, affected users or workflows) · Impact
-                (0–3 scale) · Confidence (0–100%, stored as 0–1) · Effort
-                (&gt;0 person-weeks).
-              </p>
-              {overflowNotice && (
-                <div
-                  className="research-banner research-banner-warn"
-                  role="status"
-                >
-                  <AlertTriangle aria-hidden="true" />
-                  <div>
-                    <strong>Pitch saved to backlog overflow</strong>
-                    <p>{overflowNotice}</p>
-                  </div>
-                </div>
-              )}
-            </>
+          {live && overflowNotice && (
+            <div
+              className="research-banner research-banner-warn"
+              role="status"
+            >
+              <AlertTriangle aria-hidden="true" />
+              <div>
+                <strong>Pitch saved to backlog overflow</strong>
+                <p>{overflowNotice}</p>
+              </div>
+            </div>
           )}
           <section
             className="research-section"
@@ -935,7 +954,7 @@ function ResearchWorkspace({
                 <Radio aria-hidden="true" />
                 Feed precheck status
                 <HelpTip
-                  label="About quiet-source prechecks"
+                  label="About feed prechecks"
                   content="Before running research, Watchhouse checks whether a source changed since the last check. Unchanged sources are marked quiet and submit 0 new runs to save budget."
                 />
               </h2>
@@ -969,9 +988,14 @@ function ResearchWorkspace({
                 <FlaskConical aria-hidden="true" />
                 RICE-scored shortlist &amp; backlog
                 <HelpTip
-                  label="About RICE scoring and Planning Rooms"
+                  label="About Shortlist, RICE scoring, and Planning Rooms"
                   content={
                     <div>
+                      <p style={{ margin: '0 0 6px' }}>
+                        <strong>Shortlist:</strong> Pitches within your open and
+                        weekly project caps appear here sorted by RICE score.
+                        Extra pitches wait in backlog overflow.
+                      </p>
                       <p style={{ margin: '0 0 6px' }}>{riceFormulaHelp}</p>
                       <p style={{ margin: 0 }}>{planningRoomHelp}</p>
                     </div>
@@ -1022,6 +1046,10 @@ function ResearchWorkspace({
               <h2>
                 <Award aria-hidden="true" />
                 Advisory-only reviewer scorecards
+                <HelpTip
+                  label="About reviewer scorecards"
+                  content="Scorecards track evaluation quality (useful findings, missed defects, false positives, and cost per finding) for owner coaching only. They never auto-promote reviewer authority or skip review gates."
+                />
               </h2>
               <span className="muted">
                 Human review required for any authority change
