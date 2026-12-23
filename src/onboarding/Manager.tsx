@@ -11,6 +11,7 @@ import type { Home } from '../../contracts/onboarding-v1.ts'
 import { registryClient } from '../registry/client.ts'
 import { HelpTip } from '../ui/HelpTip.tsx'
 import { MarkdownBlock, TechDetails } from '../ui/MarkdownBlock.tsx'
+import { formatUsd } from '../ui/format.ts'
 import { Timestamp } from '../ui/Timestamp.tsx'
 
 const publishGuidance =
@@ -30,6 +31,30 @@ const fieldTips: Record<'spend' | 'tokens' | 'maxCycles' | 'cooldownMinutes', st
   maxCycles: 'Maximum consecutive planning/execution cycles the manager may run before pausing.',
   cooldownMinutes: 'Minimum wait time between automatic cycles in Scheduled or Continuous mode.',
 }
+
+const modeHints: Record<(typeof modes)[number], string> = {
+  Manual: 'You start goals and approve actions manually.',
+  'Goal-driven': 'Manager advances an active goal step-by-step within Registry grants.',
+  Scheduled: 'Starts a new cycle automatically at the daily time configured below.',
+  Continuous: 'Starts a new cycle after cooldown until the cycle limit is reached.',
+}
+
+const COMMON_TIMEZONES = [
+  'UTC',
+  'America/Los_Angeles',
+  'America/Denver',
+  'America/Chicago',
+  'America/New_York',
+  'Europe/London',
+  'Europe/Paris',
+  'Europe/Berlin',
+  'Asia/Kolkata',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Australia/Sydney',
+] as const
+
+const CUSTOM_TIMEZONE_OPTION = '__custom__'
 
 function safeExternalUrl(url: string | undefined): string | null {
   if (!url) return null
@@ -144,6 +169,7 @@ export function Manager({
     [title, rename] = useState(home.goal)
   const [scope, choose] = useState({ binding: '', task: '' })
   const [agentNames, setAgentNames] = useState<Record<string, string>>({})
+  const [customTzMode, setCustomTzMode] = useState(false)
   const [retryingStep, setRetryingStep] = useState('')
   const [tickNow, setTickNow] = useState(Date.now)
   const stepTimerRef = useRef<{ key: string; startedAt: number } | null>(null)
@@ -328,7 +354,7 @@ export function Manager({
       </summary>
       <fieldset disabled={busy}>
         <p>
-          Project usage · ${view.spend.toFixed(2)} ·{' '}
+          {`Project usage · ${formatUsd(view.spend)} · `}
           {view.spend > 0 && view.tokens === 0
             ? 'Not reported by runtime'
             : `${view.tokens.toLocaleString('en-US')} tokens`}
@@ -359,7 +385,7 @@ export function Manager({
           <>
             <label>
               <span>
-                Initiative{' '}
+                Initiative mode{' '}
                 <HelpTip
                   label="Initiative modes"
                   content="Manual: you start goals and approve actions. Goal-driven: manager advances an active goal within grants. Scheduled: starts cycles at the configured daily time. Continuous: starts a new cycle after cooldown up to the cycle limit."
@@ -370,15 +396,18 @@ export function Manager({
                 onChange={(e) => change({ mode: e.target.value as Policy['mode'] })}
               >
                 {modes.map((m) => (
-                  <option key={m}>{m}</option>
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
                 ))}
               </select>
+              <small className="field-hint">{modeHints[p.mode]}</small>
             </label>
             <div className="goal-grid">
               {(['spend', 'tokens', 'maxCycles', 'cooldownMinutes'] as const).map((k, i) => (
                 <label key={k}>
                   <span>
-                    {['USD per run', 'Tokens per run', 'Cycle limit', 'Cooldown (minutes)'][i]}{' '}
+                    {['USD per run', 'Tokens per run', 'Cycle limit (max cycles)', 'Cooldown (minutes)'][i]}{' '}
                     <HelpTip
                       label={['USD per run', 'Tokens per run', 'Cycle limit', 'Cooldown'][i]}
                       content={fieldTips[k]}
@@ -391,28 +420,62 @@ export function Manager({
                     value={p[k]}
                     onChange={(e) => change({ [k]: Number(e.target.value) })}
                   />
+                  <small className="field-hint">{fieldTips[k]}</small>
                 </label>
               ))}
             </div>
-            {p.mode === 'Scheduled' && (
-              <div className="goal-grid">
-                <label>
-                  Daily at
-                  <input
-                    type="time"
-                    value={p.dailyAt}
-                    onChange={(e) => change({ dailyAt: e.target.value })}
-                  />
-                </label>
-                <label>
-                  Time zone
-                  <input
-                    value={p.timezone}
-                    onChange={(e) => change({ timezone: e.target.value })}
-                  />
-                </label>
-              </div>
-            )}
+            {p.mode === 'Scheduled' && (() => {
+              const isPresetTz = (COMMON_TIMEZONES as readonly string[]).includes(p.timezone)
+              const showCustomTz = customTzMode || (Boolean(p.timezone) && !isPresetTz)
+              return (
+                <div className="goal-grid">
+                  <label>
+                    Daily time
+                    <input
+                      type="time"
+                      value={p.dailyAt}
+                      onChange={(e) => change({ dailyAt: e.target.value })}
+                    />
+                    <small className="field-hint">
+                      24-hour clock time when scheduled cycles start.
+                    </small>
+                  </label>
+                  <label>
+                    Timezone
+                    <select
+                      value={showCustomTz ? CUSTOM_TIMEZONE_OPTION : p.timezone}
+                      onChange={(e) => {
+                        if (e.target.value === CUSTOM_TIMEZONE_OPTION) {
+                          setCustomTzMode(true)
+                        } else {
+                          setCustomTzMode(false)
+                          change({ timezone: e.target.value })
+                        }
+                      }}
+                    >
+                      {COMMON_TIMEZONES.map((tz) => (
+                        <option key={tz} value={tz}>
+                          {tz}
+                        </option>
+                      ))}
+                      <option value={CUSTOM_TIMEZONE_OPTION}>
+                        Other IANA timezone…
+                      </option>
+                    </select>
+                    {showCustomTz && (
+                      <input
+                        value={p.timezone}
+                        placeholder="e.g. Europe/Dublin"
+                        onChange={(e) => change({ timezone: e.target.value })}
+                      />
+                    )}
+                    <small className="field-hint">
+                      IANA timezone used to interpret Daily time (e.g. UTC, America/New_York).
+                    </small>
+                  </label>
+                </div>
+              )
+            })()}
             <div className="intake-note">
               Restrictions · Blank agent and task apply project-wide.{' '}
               <HelpTip
@@ -429,12 +492,17 @@ export function Manager({
                     onChange={(e) => rule(i, { action: e.target.value as Restriction['action'] })}
                   >
                     {actions.map((a) => (
-                      <option key={a}>{a}</option>
+                      <option key={a} value={a}>
+                        {formatActionName(a)}
+                      </option>
                     ))}
                   </select>
+                  <small className="field-hint">
+                    Action narrowed by this rule (cannot widen Registry grants).
+                  </small>
                 </label>
                 <label>
-                  Permission
+                  Rule
                   <select
                     value={r.rule}
                     onChange={(e) => rule(i, { rule: e.target.value as Restriction['rule'] })}
@@ -443,9 +511,12 @@ export function Manager({
                     <option value="approval">Require approval</option>
                     <option value="disabled">Disabled</option>
                   </select>
+                  <small className="field-hint">
+                    Automatic runs within grants; Require approval pauses in Needs You.
+                  </small>
                 </label>
                 <label>
-                  Agent
+                  Agent binding
                   <select
                     value={r.binding ?? ''}
                     onChange={(e) => rule(i, { binding: e.target.value || undefined })}
@@ -457,13 +528,20 @@ export function Manager({
                       </option>
                     ))}
                   </select>
+                  <small className="field-hint">
+                    Leave on All agents to apply this rule project-wide.
+                  </small>
                 </label>
                 <label>
                   Task ID
                   <input
                     value={r.task ?? ''}
+                    placeholder="Optional exact task ID"
                     onChange={(e) => rule(i, { task: e.target.value || undefined })}
                   />
+                  <small className="field-hint">
+                    Optional. Restrict to one task ID; leave blank for all tasks.
+                  </small>
                 </label>
                 <label>
                   Until (local)
@@ -480,6 +558,9 @@ export function Manager({
                       rule(i, { until: e.target.value ? Date.parse(e.target.value) : undefined })
                     }
                   />
+                  <small className="field-hint">
+                    Optional expiry in local time. Blank means no expiration.
+                  </small>
                 </label>
                 <button
                   className="btn"
@@ -514,16 +595,23 @@ export function Manager({
                     </option>
                   ))}
                 </select>
+                <small className="field-hint">
+                  Pick Project or a specific agent to preview effective permissions.
+                </small>
               </label>
               <label>
                 Preview task
                 <input
                   value={scope.task}
+                  placeholder="Optional task ID"
                   onChange={(e) => {
                     choose({ ...scope, task: e.target.value })
                     show(undefined)
                   }}
                 />
+                <small className="field-hint">
+                  Optional task ID used to evaluate task-scoped rules.
+                </small>
               </label>
             </div>
             {preview && (
@@ -735,6 +823,9 @@ export function Manager({
               <label>
                 Goal
                 <textarea maxLength={500} value={title} onChange={(e) => rename(e.target.value)} />
+                <small className="field-hint">
+                  Short objective (max 500 chars) the Manager plans and delegates for this project.
+                </small>
                 {button('Start goal', 'start')}
               </label>
             )}
@@ -765,6 +856,7 @@ export function Manager({
                 className="btn"
                 onClick={() => {
                   base.current = view.revision
+                  setCustomTzMode(false)
                   edit(view.policy)
                 }}
               >

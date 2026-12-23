@@ -565,7 +565,11 @@ export function RunDetailDrawer({
             {/* Timing & Budget */}
             <section className="rd-section">
               <h3>
-                <Clock /> Timing &amp; Budget
+                <Clock /> Timing &amp; Budget{' '}
+                <HelpTip
+                  label="Timing and budget"
+                  content="Duration ticks live while a run is active and locks to the terminal confirmation time once completed, failed, or cancelled. Spend shows reported USD usage; when a runtime reports spend without token counts, Tokens displays Not reported by runtime."
+                />
               </h3>
               <div className="rd-grid2">
                 <div>
@@ -596,11 +600,14 @@ export function RunDetailDrawer({
                   <small>Tokens</small>
                   <p>
                     {run.usage.tokensUsed === 0 && run.usage.spendUsd > 0
-                      ? 'Tokens: Not reported by runtime'
+                      ? 'Not reported by runtime'
                       : tokens.format(run.usage.tokensUsed)}
                   </p>
                 </div>
               </div>
+              <small className="field-hint">
+                Live duration runs until terminal confirmation; token counts depend on runtime reporting.
+              </small>
             </section>
 
             {/* Blocker / note */}
@@ -621,7 +628,13 @@ export function RunDetailDrawer({
               return (
                 <section className="rd-section">
                   <div className="rc-line">
-                    <h3><FileText /> Output</h3>
+                    <h3>
+                      <FileText /> Output{' '}
+                      <HelpTip
+                        label="Run output"
+                        content="Final text returned by the runtime for this run (capped at 100 KB). Structured JSON outputs are summarized automatically with expandable formatted JSON below. Use Copy to grab the full raw output."
+                      />
+                    </h3>
                     <div className="row">
                       {detail.outputTruncated && (
                         <small className="rd-trunc">Truncated at 100 KB</small>
@@ -629,6 +642,11 @@ export function RunDetailDrawer({
                       <CopyButton text={detail.finalText} copyLabel="output" />
                     </div>
                   </div>
+                  <small className="field-hint">
+                    {parsedOutput.isJson
+                      ? 'Structured JSON is summarized above; expand below for formatted JSON.'
+                      : 'Final text captured from the runtime (up to 100 KB).'}
+                  </small>
                   {parsedOutput.isJson ? (
                     <>
                       <p style={{ marginBottom: 8 }}>{parsedOutput.summary}</p>
@@ -648,7 +666,16 @@ export function RunDetailDrawer({
             {/* MCP Handoffs */}
             {detail.handoffs.length > 0 && (
               <section className="rd-section">
-                <h3><Zap /> MCP Handoffs ({detail.handoffs.length})</h3>
+                <h3>
+                  <Zap /> MCP Handoffs ({detail.handoffs.length}){' '}
+                  <HelpTip
+                    label="MCP handoffs"
+                    content="Structured progress, blocker, and completion reports emitted by the agent via MCP tools during the run. Each handoff is deduplicated by its idempotency key and may carry pinned context or artifacts."
+                  />
+                </h3>
+                <small className="field-hint">
+                  Structured progress and completion notes reported by the agent via MCP.
+                </small>
                 {detail.handoffs.map((h) => (
                   <HandoffItem key={h.idempotencyKey} h={h} />
                 ))}
@@ -658,7 +685,13 @@ export function RunDetailDrawer({
             {/* Input summary */}
             {Object.keys(detail.inputSummary).length > 0 && (
               <section className="rd-section">
-                <h3><Database /> Input Summary</h3>
+                <h3>
+                  <Database /> Input Summary{' '}
+                  <HelpTip
+                    label="Input summary"
+                    content="Sanitized dispatch metadata recorded at run start (such as prompt size or pinned context). Raw secrets are never stored here."
+                  />
+                </h3>
                 <TechDetails label="Technical details">
                   <pre className="rd-pre">{JSON.stringify(detail.inputSummary, null, 2)}</pre>
                 </TechDetails>
@@ -668,7 +701,13 @@ export function RunDetailDrawer({
             {/* Per-run activity */}
             {detail.activityEvents.length > 0 && (
               <section className="rd-section">
-                <h3>Activity Timeline</h3>
+                <h3>
+                  Activity Timeline{' '}
+                  <HelpTip
+                    label="Run activity timeline"
+                    content="Chronological lifecycle events recorded strictly for this run."
+                  />
+                </h3>
                 {detail.activityEvents.map((e) => {
                   const parsed = summarizeStructuredJson(e.summary)
                   return (

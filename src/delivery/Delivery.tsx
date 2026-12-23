@@ -54,6 +54,9 @@ import { filterDeliveryTraces } from './validation.ts'
 
 const CUSTOM_PROJECT_OPTION = '__custom__'
 
+const ARCHIVE_GATE_HELP =
+  'Archive receipt: after every required implementation PR is merged and verified, the change is archived once and the linked parent issue is closed with a verifiable receipt.'
+
 function mapRegistryRoleToReviewRole(role: RegistryRole): ReviewVerdict['role'] {
   return role === 'research_lead' ? 'research' : role
 }
@@ -360,7 +363,11 @@ function NewTraceForm({
     >
       <h4 className="delivery-manual-subheading">
         <Plus aria-hidden="true" />
-        New delivery trace
+        <span>New delivery trace</span>
+        <HelpTip
+          label="New delivery trace help"
+          content="Creates a governed delivery trace linking an owner decision, parent issue, spec approval digest, and expected implementation PR count. Normally created automatically when a planning room accepts a plan and the Manager publishes to GitHub."
+        />
       </h4>
       {formError && (
         <div className="delivery-banner delivery-banner-danger" role="alert">
@@ -374,7 +381,13 @@ function NewTraceForm({
       <div className="delivery-form-grid">
         {projects.length > 0 && (
           <label className="delivery-field">
-            <span>Project</span>
+            <span className="delivery-field-label">
+              <span>Project</span>
+              <HelpTip
+                label="Project help"
+                content="Choose a registered project to inherit its default autonomy level, or select Other project ID for manual testing."
+              />
+            </span>
             <select
               value={projectChoice}
               disabled={busy}
@@ -390,11 +403,16 @@ function NewTraceForm({
               ))}
               <option value={CUSTOM_PROJECT_OPTION}>Other project ID…</option>
             </select>
+            <small className="field-hint">
+              Pre-fills the project&apos;s current autonomy level until you change it.
+            </small>
           </label>
         )}
         {useCustomProject && (
           <label className="delivery-field">
-            <span>Project ID *</span>
+            <span className="delivery-field-label">
+              <span>Project ID *</span>
+            </span>
             <input
               type="text"
               required
@@ -404,10 +422,15 @@ function NewTraceForm({
               onChange={(e) => setCustomProjectId(e.target.value)}
               placeholder="e.g. atlas"
             />
+            <small className="field-hint">
+              Short unique slug for the project (1–120 characters).
+            </small>
           </label>
         )}
         <label className="delivery-field">
-          <span>Project name (optional)</span>
+          <span className="delivery-field-label">
+            <span>Project name (optional)</span>
+          </span>
           <input
             type="text"
             maxLength={120}
@@ -416,9 +439,18 @@ function NewTraceForm({
             onChange={(e) => setProjectName(e.target.value)}
             placeholder={selectedProject?.name ?? 'Defaults to registry name'}
           />
+          <small className="field-hint">
+            Optional display name override shown in trace headers.
+          </small>
         </label>
         <label className="delivery-field">
-          <span>Change ID *</span>
+          <span className="delivery-field-label">
+            <span>Change ID *</span>
+            <HelpTip
+              label="Change ID help"
+              content="Unique slug identifying this OpenSpec change across spec PRs, implementation PRs, and the final archive receipt."
+            />
+          </span>
           <input
             type="text"
             required
@@ -428,9 +460,14 @@ function NewTraceForm({
             onChange={(e) => setChangeId(e.target.value)}
             placeholder="e.g. add-audit-export"
           />
+          <small className="field-hint">
+            Unique kebab-case identifier matching the OpenSpec change folder.
+          </small>
         </label>
         <label className="delivery-field delivery-field-wide">
-          <span>Title *</span>
+          <span className="delivery-field-label">
+            <span>Title *</span>
+          </span>
           <input
             type="text"
             required
@@ -440,9 +477,18 @@ function NewTraceForm({
             onChange={(e) => setTitle(e.target.value)}
             placeholder="Describe the governed change"
           />
+          <small className="field-hint">
+            Short human-readable summary shown in the trace list and detail header.
+          </small>
         </label>
         <label className="delivery-field">
-          <span>Decision ID *</span>
+          <span className="delivery-field-label">
+            <span>Decision ID *</span>
+            <HelpTip
+              label="Decision ID help"
+              content="Reference to the planning room or owner decision authorizing this change."
+            />
+          </span>
           <input
             type="text"
             required
@@ -452,9 +498,18 @@ function NewTraceForm({
             onChange={(e) => setDecisionId(e.target.value)}
             placeholder="e.g. dec-1042"
           />
+          <small className="field-hint">
+            Planning decision or approval reference authorizing this trace.
+          </small>
         </label>
         <label className="delivery-field">
-          <span>Parent issue ID *</span>
+          <span className="delivery-field-label">
+            <span>Parent issue ID *</span>
+            <HelpTip
+              label="Parent issue ID help"
+              content="Tracking issue kept open across all implementation PRs and closed only after the final archive receipt is verified."
+            />
+          </span>
           <input
             type="text"
             required
@@ -464,9 +519,18 @@ function NewTraceForm({
             onChange={(e) => setParentIssueId(e.target.value)}
             placeholder="e.g. ISS-42"
           />
+          <small className="field-hint">
+            GitHub issue number (e.g. #42) or external tracker ID.
+          </small>
         </label>
         <label className="delivery-field">
-          <span>Risk tier</span>
+          <span className="delivery-field-label">
+            <span>Risk tier</span>
+            <HelpTip
+              label="Risk tier help"
+              content="Low risk allows single-approval fast-path for non-functional changes. Medium requires 2 independent approvals. High always requires explicit owner approval."
+            />
+          </span>
           <select
             value={riskTier}
             disabled={busy}
@@ -474,13 +538,22 @@ function NewTraceForm({
               setRiskTier(e.target.value as 'low' | 'medium' | 'high')
             }
           >
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
+            <option value="low">Low — Fast-path eligible (non-functional)</option>
+            <option value="medium">Medium — 2 independent approvals</option>
+            <option value="high">High — Owner approval required</option>
           </select>
+          <small className="field-hint">
+            Sets approval and merge queue policy for PRs on this trace.
+          </small>
         </label>
         <label className="delivery-field">
-          <span>Autonomy level</span>
+          <span className="delivery-field-label">
+            <span>Autonomy level</span>
+            <HelpTip
+              label="Autonomy level help"
+              content="L0 observe only, L1 planning and specs, L2 draft implementation and reviews, L3 merge queue for low risk, L4 full autonomy within Registry grants."
+            />
+          </span>
           <select
             value={autonomyLevel}
             disabled={busy}
@@ -489,15 +562,24 @@ function NewTraceForm({
               setAutonomyLevel(Number(e.target.value) as 0 | 1 | 2 | 3 | 4)
             }}
           >
-            <option value={0}>L0</option>
-            <option value={1}>L1</option>
-            <option value={2}>L2</option>
-            <option value={3}>L3</option>
-            <option value={4}>L4</option>
+            <option value={0}>L0 — Observe only</option>
+            <option value={1}>L1 — Plan &amp; draft specs</option>
+            <option value={2}>L2 — Draft impl &amp; reviews</option>
+            <option value={3}>L3 — Merge queue (low risk)</option>
+            <option value={4}>L4 — Full autonomy in grants</option>
           </select>
+          <small className="field-hint">
+            Defaults to the selected project&apos;s autonomy ceiling.
+          </small>
         </label>
         <label className="delivery-field">
-          <span>Implementation PRs total</span>
+          <span className="delivery-field-label">
+            <span>Implementation PRs total</span>
+            <HelpTip
+              label="Implementation PRs total help"
+              content="Number of implementation PRs expected to complete this change. The trace cannot be archived and the parent issue stays open until all expected PRs merge."
+            />
+          </span>
           <input
             type="number"
             min={0}
@@ -508,10 +590,19 @@ function NewTraceForm({
             value={implementationPrsTotal}
             onChange={(e) => setImplementationPrsTotal(e.target.value)}
           />
+          <small className="field-hint">
+            Integer 0–100. Parent issue stays open until every PR merges.
+          </small>
         </label>
         <label className="delivery-field">
-          <span>
-            Approved spec digest{specApproved ? ' *' : ' (if approved)'}
+          <span className="delivery-field-label">
+            <span>
+              Approved spec digest{specApproved ? ' *' : ' (if approved)'}
+            </span>
+            <HelpTip
+              label="Approved spec digest help"
+              content="Cryptographic digest or version tag of the merged spec PR. Every implementation PR and review verdict pins to this exact digest."
+            />
           </span>
           <input
             type="text"
@@ -522,6 +613,9 @@ function NewTraceForm({
             onChange={(e) => setApprovedSpecDigest(e.target.value)}
             placeholder="sha256:spec-v1"
           />
+          <small className="field-hint">
+            Required only when &ldquo;Spec already approved&rdquo; is checked below.
+          </small>
         </label>
       </div>
       <div className="delivery-check-row">
@@ -537,16 +631,25 @@ function NewTraceForm({
           </label>
           <HelpTip label="Spec PR gate help" content={GATE_HELP.spec} />
         </span>
-        <label className="delivery-check">
-          <input
-            type="checkbox"
-            checked={shadowComparisonMode}
-            disabled={busy}
-            onChange={(e) => setShadowComparisonMode(e.target.checked)}
+        <span className="delivery-check-wrap">
+          <label className="delivery-check">
+            <input
+              type="checkbox"
+              checked={shadowComparisonMode}
+              disabled={busy}
+              onChange={(e) => setShadowComparisonMode(e.target.checked)}
+            />
+            <span>Shadow comparison mode</span>
+          </label>
+          <HelpTip
+            label="Shadow comparison mode help"
+            content="Runs review agents in observation mode for calibration. Shadow votes are recorded for comparison but never count toward approval gates."
           />
-          <span>Shadow comparison mode</span>
-        </label>
+        </span>
       </div>
+      <small className="field-hint">
+        Leave &ldquo;Spec already approved&rdquo; unchecked to enforce the spec-first gate before implementation PRs.
+      </small>
       <div className="delivery-form-actions">
         <button type="submit" className="btn primary" disabled={busy}>
           <Plus aria-hidden="true" />
@@ -966,12 +1069,20 @@ function DeliveryWorkspace({
                 <span className="delivery-stat-pill delivery-stat-danger">
                   <ShieldAlert aria-hidden="true" />
                   {blockedCount} blocked
+                  <HelpTip
+                    label="Blocked candidates help"
+                    content="Candidates blocked by failing CI, missing or stale approvals, security veto, or an unapproved spec PR."
+                  />
                 </span>
               )}
               {shadowCount > 0 && (
                 <span className="delivery-stat-pill delivery-stat-shadow">
                   <Eye aria-hidden="true" />
                   {shadowCount} shadow mode
+                  <HelpTip
+                    label="Shadow mode help"
+                    content="Traces running shadow reviewers for calibration. Shadow votes never count toward approval gates."
+                  />
                 </span>
               )}
               <span className="muted">
@@ -1020,6 +1131,32 @@ function DeliveryWorkspace({
         </div>
       </div>
 
+      <div
+        className="delivery-line"
+        style={{ flexWrap: 'wrap', gap: 14, marginBottom: 12, fontSize: 12.5 }}
+      >
+        <span className="muted">Gates:</span>
+        <span className="delivery-check-wrap">
+          <span>Spec-first gate</span>
+          <HelpTip label="Spec-first gate help" content={GATE_HELP.spec} />
+        </span>
+        <span className="delivery-check-wrap">
+          <span>Peer review</span>
+          <HelpTip label="Peer review gate help" content={GATE_HELP.peerReview} />
+        </span>
+        <span className="delivery-check-wrap">
+          <span>Merge queue</span>
+          <HelpTip label="Merge queue gate help" content={GATE_HELP.merge} />
+        </span>
+        <span className="delivery-check-wrap">
+          <span>Archive receipt</span>
+          <HelpTip label="Archive receipt help" content={ARCHIVE_GATE_HELP} />
+        </span>
+        <span className="field-hint" style={{ marginLeft: 'auto' }}>
+          Select a trace below to inspect verdicts, CI sync, and receipts.
+        </span>
+      </div>
+
       {error && (
         <div role="alert" className="delivery-banner delivery-banner-danger">
           <AlertOctagon aria-hidden="true" />
@@ -1050,6 +1187,10 @@ function DeliveryWorkspace({
           <summary>
             <Wrench aria-hidden="true" />
             <span>Manual / developer registration</span>
+            <HelpTip
+              label="Manual registration help"
+              content="Use only for testing or registering external changes. Normal traces arrive automatically after a planning room accepts a plan and the Manager publishes to GitHub."
+            />
             <ChevronRight
               className="delivery-summary-chevron"
               aria-hidden="true"

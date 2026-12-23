@@ -57,8 +57,9 @@ export function StarterTeam({
   if (project.autonomyLevel !== 0) {
     return (
       <p className="intake-note">
-        Quick team setup is only available while the project is in Observe mode
-        (autonomy level 0). Use the controls below to add or edit team members.
+        Bulk remote agent mapping is only used in Observe mode (L0). Use the
+        sections below to add existing profiles or create new agents at L
+        {project.autonomyLevel}.
       </p>
     )
   }

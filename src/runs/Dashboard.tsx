@@ -124,7 +124,7 @@ function Meter({
   return (
     <div className={'rc-meter' + (!unreported && !unlimited && ratio >= 1 ? ' limit' : '')}>
       <div>
-        <span>{unreported ? `${name}:` : name}</span>
+        <span>{name}</span>
         {unreported ? (
           <b>
             <span>Not reported by runtime</span>
@@ -194,7 +194,7 @@ function Budget({
           {usage.spendCapUsd <= 0 || usage.tokenCap <= 0 ? '0 = no cap ' : null}
           <HelpTip
             label="Budget bars"
-            content="Project bars scale against project caps. Per-run spend bars scale against the run's own reservation/cap, with share of project cap shown below when applicable. When spend is non-zero and tokens are 0, token usage is marked Tokens: Not reported by runtime."
+            content="Project bars scale against project caps. Per-run spend bars scale against the run's own reservation/cap, with share of project cap shown below when applicable. When spend is non-zero and tokens are 0, token usage is marked Not reported by runtime."
           />
         </small>
       )}
@@ -251,8 +251,14 @@ function Project({
         <h3>{p.projectName}</h3>
         <Badge state={dispatchState} />
       </div>
-      <small>
-        Autonomy {p.autonomyLevel} · Sequence {p.sequence}
+      <small className="rc-line" style={{ gap: 4 }}>
+        <span>
+          Autonomy {p.autonomyLevel} · Sequence {p.sequence}
+        </span>
+        <HelpTip
+          label="Project limits and sequence"
+          content="Autonomy L0–L4 limits which actions can run on this project (L0 is read-only). Sequence increments monotonically with each confirmed project event."
+        />
       </small>
       <div className="rc-counts">
         <span>
@@ -266,6 +272,11 @@ function Project({
         </span>
       </div>
       <Budget usage={p.budget} showHelp />
+      <small className="field-hint">
+        {p.autonomyLevel === 0
+          ? 'Read-only observer level; dispatch and write controls are disabled.'
+          : `Autonomy L${p.autonomyLevel} governs allowed controls. A cap of 0 means no limit.`}
+      </small>
       {dispatchState === 'paused' && (
         <p>Dispatch paused. Active runs continue.</p>
       )}
@@ -275,31 +286,36 @@ function Project({
       {caps.runControl && p.autonomyLevel === 0 ? (
         <ReadOnly />
       ) : (
-        <div className="rc-actions">
-          {canProjectControl(p, caps, 'dispatch') && (
-            <button
-              className="btn primary"
-              onClick={() =>
-                open({ kind: 'dispatch', projectId, command: 'dispatch' })
-              }
-            >
-              Dispatch
-            </button>
-          )}
-          {commands.map((command) => (
-            <button
-              key={command}
-              className={'btn ' + command}
-              onClick={() => open({ kind: 'project', projectId, command })}
-            >
-              {label(command)}
-            </button>
-          ))}
-          <HelpTip
-            label="Freeze vs Cancel vs Reconcile"
-            content="Pause stops new dispatches while active runs continue. Freeze stops dispatches and writes across the project (requires confirmation). Cancel stops one run. Reconcile checks an unconfirmed run without re-submitting it."
-          />
-        </div>
+        <>
+          <div className="rc-actions">
+            {canProjectControl(p, caps, 'dispatch') && (
+              <button
+                className="btn primary"
+                onClick={() =>
+                  open({ kind: 'dispatch', projectId, command: 'dispatch' })
+                }
+              >
+                Dispatch
+              </button>
+            )}
+            {commands.map((command) => (
+              <button
+                key={command}
+                className={'btn ' + command}
+                onClick={() => open({ kind: 'project', projectId, command })}
+              >
+                {label(command)}
+              </button>
+            ))}
+            <HelpTip
+              label="Dispatch, Pause, Freeze, Cancel, and Reconcile"
+              content="Dispatch queues or starts a bounded task. Pause stops new dispatches while active runs continue. Freeze stops dispatches and writes across the project (requires confirmation). Cancel stops one run. Reconcile checks an unconfirmed run without re-submitting it."
+            />
+          </div>
+          <small className="field-hint">
+            Dispatch starts a run immediately or queues it when the assigned agent is at capacity.
+          </small>
+        </>
       )}
     </article>
   )
@@ -603,6 +619,9 @@ function RetryDispatchDialog({
               </option>
             ))}
           </select>
+          <small className="field-hint">
+            If this agent is at capacity, the new attempt is queued automatically.
+          </small>
         </label>
         <label>
           Task label
@@ -613,6 +632,9 @@ function RetryDispatchDialog({
             maxLength={140}
             placeholder="Short label without prompts or secrets"
           />
+          <small className="field-hint">
+            Short human-readable summary shown in Runs and Live activity (max 140 chars).
+          </small>
         </label>
         <div className="rc-pair">
           <label>
@@ -625,6 +647,9 @@ function RetryDispatchDialog({
               onChange={(e) => setSpend(e.target.value)}
               placeholder="0"
             />
+            <small className="field-hint">
+              Budget reservation in USD. Leave blank for default.
+            </small>
           </label>
           <label>
             Estimated tokens (optional)
@@ -636,6 +661,9 @@ function RetryDispatchDialog({
               onChange={(e) => setTokensInput(e.target.value)}
               placeholder="0"
             />
+            <small className="field-hint">
+              Whole-number token estimate reserved against project caps.
+            </small>
           </label>
         </div>
         <label>
@@ -648,15 +676,27 @@ function RetryDispatchDialog({
               </option>
             ))}
           </select>
+          <small className="field-hint">
+            Office room where this agent appears while running the task.
+          </small>
         </label>
-        <label className="rc-check">
-          <input
-            type="checkbox"
-            checked={isReviewTask}
-            onChange={(e) => setIsReviewTask(e.target.checked)}
-          />{' '}
-          Review task
-        </label>
+        <div>
+          <label className="rc-check">
+            <input
+              type="checkbox"
+              checked={isReviewTask}
+              onChange={(e) => setIsReviewTask(e.target.checked)}
+            />{' '}
+            <span>Review task</span>
+            <HelpTip
+              label="Review task reservation"
+              content="Marks this attempt as review work so it can use a profile's reserved review capacity."
+            />
+          </label>
+          <small className="field-hint">
+            Check for peer-review runs to use reserved review slots.
+          </small>
+        </div>
         {error && <p role="alert">{error}</p>}
         <div className="row spread">
           <button type="button" className="btn" onClick={close}>
@@ -676,9 +716,16 @@ function Capacity({ data }: { data: RunControlSnapshot }) {
     <section className="rc-panel">
       <h2>
         <Users />
-        Profile capacity
+        Profile capacity{' '}
+        <HelpTip
+          label="Profile capacity"
+          content="Concurrency limits apply to each agent profile across all projects. Eligible means new runs can start immediately. At capacity means the profile reached its concurrent run limit or budget exhaustion and new dispatches queue. The review percentage reserves headroom so peer reviews are not starved."
+        />
       </h2>
       <p className="rc-sub">Across all projects</p>
+      <small className="field-hint">
+        Eligible profiles start immediately; At capacity queues new dispatches.
+      </small>
       {data.profiles.map((p, index) => {
         const full = p.exhausted || p.activeRuns >= p.maxConcurrentRuns
         return (
@@ -715,11 +762,18 @@ function Feed({ data }: { data: RunControlSnapshot }) {
     <section className="rc-panel">
       <h2>
         <Activity />
-        Live activity
+        Live activity{' '}
+        <HelpTip
+          label="Live activity feed"
+          content="Shows recent run and project events ordered by each project's sequence number (newest first), with UTC timestamps. Click a linked run ID to highlight and scroll to that run card."
+        />
       </h2>
       <p className="rc-sub">
         {data.source === 'fixture' ? 'Fixture events' : 'Latest events'} · UTC
       </p>
+      <small className="field-hint">
+        Ordered by project sequence. Click a run ID to jump to it.
+      </small>
       {orderedActivity(data.activity).map((e) => {
         const project = data.projects.find((p) => p.projectId === e.projectId)
         const linked = data.runs.find(
@@ -829,7 +883,11 @@ export function Dashboard({
         <div className="rc-main">
           <h2>
             <Layers3 />
-            Projects <small>{data.projects.length}</small>
+            Projects <small>{data.projects.length}</small>{' '}
+            <HelpTip
+              label="Project limits and controls"
+              content="Each project tracks its own autonomy level, dispatch state (Active, Paused, Frozen), active/queued/reconciling counts, and hybrid spend/token budget caps. Budget exhausted pauses new dispatches until caps are raised."
+            />
           </h2>
           <div className="rc-projects">
             {data.projects.map((p) => (
@@ -850,7 +908,11 @@ export function Dashboard({
                   {hasFilters
                     ? `${filteredRuns.length} of ${data.runs.length}`
                     : data.runs.length}
-                </small>
+                </small>{' '}
+                <HelpTip
+                  label="Supervised runs"
+                  content="Click any run card to open the detail drawer with Timing & Budget, pinned Agent context, Output, MCP handoffs, and Activity Timeline."
+                />
               </h2>
               {hasFilters && (
                 <button

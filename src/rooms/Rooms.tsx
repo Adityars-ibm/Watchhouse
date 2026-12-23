@@ -1,5 +1,5 @@
-import { TeamWork } from '../onboarding/Workflow.tsx'
-import { useEffect, useRef, useState } from 'react'
+import { TeamWork, type TeamWorkAction } from '../onboarding/Workflow.tsx'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   AlertOctagon,
   AlertTriangle,
@@ -15,6 +15,7 @@ import {
   LockKeyhole,
   MessageSquareText,
   PauseCircle,
+  Plus,
   RefreshCw,
   Scale,
   ShieldAlert,
@@ -267,6 +268,20 @@ function DemoFeedbackCard({
 }
 
 function IssueIntentCard({ intent }: { intent: IssueIntentRecord }) {
+  const rawTitle = intent.title.replace(/\s+/g, ' ').trim()
+  const rawSummary = intent.summary.replace(/\s+/g, ' ').trim()
+  const looksMidWordCut =
+    rawSummary.length > rawTitle.length &&
+    rawSummary.startsWith(rawTitle) &&
+    /[A-Za-z0-9]/.test(rawTitle[rawTitle.length - 1] ?? '') &&
+    /[A-Za-z0-9]/.test(rawSummary[rawTitle.length] ?? '')
+  const headingSource = looksMidWordCut ? rawSummary : rawTitle || rawSummary
+  const headingInfo = truncateWordBoundary(headingSource, 96)
+  const showSummary =
+    Boolean(rawSummary) &&
+    (headingInfo.truncated ||
+      rawSummary.toLowerCase() !== headingInfo.text.toLowerCase())
+
   return (
     <article className="rooms-intent">
       <div className="rooms-line spread">
@@ -278,8 +293,8 @@ function IssueIntentCard({ intent }: { intent: IssueIntentRecord }) {
           <Timestamp value={intent.createdAt} />
         </small>
       </div>
-      <h4>{intent.title}</h4>
-      <p>{intent.summary}</p>
+      <h4 title={rawTitle || rawSummary}>{headingInfo.text}</h4>
+      {showSummary && <p>{rawSummary}</p>}
       <TechDetails label="Technical details">
         <dl className="rooms-mini-dl">
           <dt>Intent ID</dt>
@@ -408,9 +423,11 @@ function DecisionCard({
 function RoomDetail({
   room,
   agentNames,
+  headerAction,
 }: {
   room: DesignRoomView
   agentNames: AgentNameMap
+  headerAction?: ReactNode
 }) {
   const blind = isBlindRound(room)
   const deadlocked = isDeadlocked(room)
@@ -442,9 +459,12 @@ function RoomDetail({
               <span className="rooms-mono muted">{room.workRef}</span>
             )}
           </div>
-          <span className={`rooms-phase rooms-phase-${room.phase}`}>
-            {phaseLabels[room.phase]}
-          </span>
+          <div className="rooms-line">
+            <span className={`rooms-phase rooms-phase-${room.phase}`}>
+              {phaseLabels[room.phase]}
+            </span>
+            {headerAction}
+          </div>
         </div>
         <h2 id={`room-title-${room.id}`} title={titleInfo.fullHeading}>
           {titleInfo.heading}
@@ -648,6 +668,12 @@ function RoomDetail({
           <h3>
             <MessageSquareText aria-hidden="true" />
             {blind ? 'Transcript sealed' : 'Revealed transcript'}
+            {blind && (
+              <HelpTip
+                label="Blind Round 1 transcript help"
+                content="Positions remain hidden during Blind Round 1 so agents submit independent feedback before seeing peer views."
+              />
+            )}
           </h3>
           {!blind && (
             <span className="muted">
@@ -702,6 +728,10 @@ function RoomDetail({
             <h3>
               <AlertTriangle aria-hidden="true" />
               Demo feedback &amp; defects
+              <HelpTip
+                label="Demo room help"
+                content="Demo rooms verify working output before delivery. Routine tasks and defects are tracked here; scope changes automatically reopen the spec approval gate and require a re-demo."
+              />
             </h3>
             <span className="muted">
               {room.demoFeedback.length}{' '}
@@ -846,6 +876,10 @@ function DemoFeedbackForm({
         <h3>
           <AlertTriangle aria-hidden="true" />
           Record demo feedback
+          <HelpTip
+            label="Demo room feedback help"
+            content="Choose task, defect, or follow-up to log normal findings. Choosing scope change pauses implementation, reopens the spec gate, and requires a re-demo."
+          />
         </h3>
         <form
           className="rooms-stack"
@@ -998,6 +1032,12 @@ function RoomsWorkspace({
   const [kindFilter, setKindFilter] = useState<MeetingRoomKind | 'all'>('all')
   const [selectedId, setSelectedId] = useState(initialRoom ?? '')
   const [agentNames, setAgentNames] = useState<AgentNameMap>({})
+  const [draftModal, setDraftModal] = useState<{
+    roomId: string
+    action: TeamWorkAction
+    source?: string
+    nonce: number
+  } | null>(null)
   const [nowMs, setNowMs] = useState(Date.now)
   const current = useRef<AbortController | null>(null)
 
@@ -1312,11 +1352,50 @@ function RoomsWorkspace({
           </aside>
           {activeRoom && (
             <div className="rooms-stack">
-              <RoomDetail room={activeRoom} agentNames={agentNames} />
+              <RoomDetail
+                room={activeRoom}
+                agentNames={agentNames}
+                headerAction={
+                  live &&
+                  activeRoom.kind === 'planning' &&
+                  activeRoom.decision?.outcome === 'accept' ? (
+                    <button
+                      type="button"
+                      className="btn btn-cta"
+                      onClick={() =>
+                        setDraftModal({
+                          roomId: activeRoom.id,
+                          action: 'spec',
+                          nonce: Date.now(),
+                        })
+                      }
+                    >
+                      <Plus aria-hidden="true" />
+                      Draft spec
+                    </button>
+                  ) : undefined
+                }
+              />
               {live &&
                 activeRoom.kind === 'planning' &&
                 activeRoom.decision?.outcome === 'accept' && (
-                  <TeamWork key={activeRoom.id} room={activeRoom} />
+                  <TeamWork
+                    key={activeRoom.id}
+                    room={activeRoom}
+                    agentNames={agentNames}
+                    modalRequest={
+                      draftModal?.roomId === activeRoom.id ? draftModal : null
+                    }
+                    onOpenModal={(action, source) =>
+                      setDraftModal({
+                        roomId: activeRoom.id,
+                        action,
+                        source,
+                        nonce: Date.now(),
+                      })
+                    }
+                    onCloseModal={() => setDraftModal(null)}
+                  />
                 )}
               {live &&
                 !activeRoom.decision &&
@@ -1331,23 +1410,29 @@ function RoomsWorkspace({
                       const canForceReveal = hasMissing && pastDeadline
                       return (
                         <div className="rooms-stack">
-                          <button
-                            className="btn"
-                            disabled={busy || (hasMissing && !canForceReveal)}
-                            onClick={() =>
-                              void load(async (signal) => {
-                                await client.reveal(
-                                  activeRoom.id,
-                                  signal,
-                                  canForceReveal,
-                                )
-                              })
-                            }
-                          >
-                            {canForceReveal
-                              ? 'Force reveal (past deadline)'
-                              : 'Reveal responses'}
-                          </button>
+                          <div className="rooms-line">
+                            <button
+                              className="btn"
+                              disabled={busy || (hasMissing && !canForceReveal)}
+                              onClick={() =>
+                                void load(async (signal) => {
+                                  await client.reveal(
+                                    activeRoom.id,
+                                    signal,
+                                    canForceReveal,
+                                  )
+                                })
+                              }
+                            >
+                              {canForceReveal
+                                ? 'Force reveal (past deadline)'
+                                : 'Reveal responses'}
+                            </button>
+                            <HelpTip
+                              label="Reveal responses help"
+                              content="Unlocks all submitted Blind Round 1 positions together once every required role responds. After the deadline passes, you can force reveal; missing roles are recorded as absent."
+                            />
+                          </div>
                           {hasMissing && !canForceReveal && (
                             <p className="muted">
                               Waiting for all required roles to submit before
@@ -1457,6 +1542,10 @@ function RoomsWorkspace({
                               ? 'Defer planning'
                               : 'Defer'}
                           </button>
+                          <HelpTip
+                            label="Decision outcomes help"
+                            content="Accept queues one follow-up issue intent (planning rooms only) and unlocks Draft spec. Request more evidence asks the presenter to revise; Decline closes the pitch; Defer parks it for later. Meeting decisions never approve PRs."
+                          />
                         </div>
                       </form>
                     )}
