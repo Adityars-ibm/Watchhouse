@@ -5105,6 +5105,11 @@ input[type='checkbox'] {
   color: #d6dce8;
 }
 .inbox-evidence-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+}
 /* =========================================================================
  * Compact 9-tab single-row header adjustment (1280x800 safe)
  * ========================================================================= */
@@ -6119,6 +6124,10 @@ input[type='checkbox'] {
   background: #13161e;
   padding: 10px 13px;
 }
+.intake-home > .wh-workspace-card {
+  flex: 1 0 100%;
+  min-width: 0;
+}
 .wh-workspace-unavailable {
   display: flex;
   align-items: center;
@@ -7062,8 +7071,6 @@ header.wh-app-header > .wh-app-controls {
   background: #57dfa024;
   border-color: #57dfa088;
   color: #eafff5;
-}
-  gap: 6px;
 }
 
 .gov-policy-grid {
