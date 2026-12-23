@@ -16,7 +16,27 @@ export type PlanningContext = {
   evidence: string[]
   replyAs?: string
   managerId?: string
-  stage?: 'manage' | 'research' | 'implement' | 'spec' | 'prototype' | 'review'
+  stage?:
+    | 'manage'
+    | 'research'
+    | 'implement'
+    | 'spec'
+    | 'prototype'
+    | 'review'
+    | 'issue_revision'
+    | 'pr_review'
+  prReview?: {
+    prId: string
+    changeId: string
+    kind: string
+    headSha: string
+    baseSha: string
+    specDigest: string
+    policyVersion: string
+    title: string
+    reviewerId: string
+    reviewRole: string
+  }
 }
 export type ProviderMemoryContext = {
   projectMemory: string[]

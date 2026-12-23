@@ -3,26 +3,51 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { check, shortenTitle } from './plan.ts'
 
-// Only regular UTF-8 files. No local checkout, hooks, symlinks or execution.
-export function documents(raw: string, stage: 'spec' | 'implementation', change: string) {
-  const data = JSON.parse(raw)
+export function parseFileProposalJson(
+  raw: string,
+): { files: Array<{ path: string; content: string }> } {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*\n/i, '')
+    .replace(/\n```$/, '')
+    .trim()
+  let data: unknown
+  try {
+    data = JSON.parse(cleaned)
+  } catch {
+    check(
+      false,
+      'Output is not valid JSON (expected {"files":[{"path":"...","content":"..."}]}).',
+    )
+  }
+  const filesRaw = (data as { files?: unknown } | null)?.files
   check(
-    Array.isArray(data?.files) && data.files.length > 0 && data.files.length <= 24,
+    Array.isArray(filesRaw) && filesRaw.length > 0 && filesRaw.length <= 24,
     'Expected a bounded file proposal.',
   )
-  const seen = new Set<string>()
-  const root = 'openspec/changes/' + change + '/'
-  const files = data.files.map((f: unknown) => {
+  const files = filesRaw.map((f: unknown) => {
     check(
       f &&
         typeof f === 'object' &&
         'path' in f &&
         'content' in f &&
         typeof f.path === 'string' &&
+        f.path.trim().length > 0 &&
         typeof f.content === 'string' &&
         !f.content.includes('\0'),
       'Invalid proposed file.',
     )
+    return { path: f.path, content: f.content }
+  })
+  return { files }
+}
+
+// Only regular UTF-8 files. No local checkout, hooks, symlinks or execution.
+export function documents(raw: string, stage: 'spec' | 'implementation', change: string) {
+  const data = parseFileProposalJson(raw)
+  const seen = new Set<string>()
+  const root = 'openspec/changes/' + change + '/'
+  const files = data.files.map((f) => {
     const path = f.path
     check(
       path.length < 220 &&
@@ -56,6 +81,7 @@ export function documents(raw: string, stage: 'spec' | 'implementation', change:
 }
 export type Target = {
   revision?: number
+  implRevision?: number
   repo: string
   repositoryId: string
   change: string
@@ -63,6 +89,19 @@ export type Target = {
   title: string
   summary: string
   goal?: string
+  rationale?: string
+  revisionDetails?: string
+  ownerFeedback?: string
+  researchFindings?: Array<{ stepId: string; summary: string }>
+  roomPositions?: Array<{
+    role: string
+    stance: string
+    summary: string
+    proposedAction?: string | null
+  }>
+  actionItems?: Array<{ owner: string; summary: string; dueCondition?: string }>
+  dissent?: string[]
+  plannedSteps?: Array<{ id: string; action: string; instruction: string; check: string }>
 }
 export function formatIssueBody(t: Target): string {
   const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
@@ -72,6 +111,61 @@ export function formatIssueBody(t: Target): string {
   const normGoal = goal ? norm(goal) : ''
   if (normGoal && normGoal !== norm(t.title) && !norm(summary).includes(normGoal)) {
     sections.push('', '## Goal', '', goal!)
+  }
+  const revisionDetails = t.revisionDetails?.trim()
+  if (revisionDetails) {
+    sections.push('', '## Details', '', revisionDetails)
+  }
+  const rationale = t.rationale?.trim()
+  const normRationale = rationale ? norm(rationale) : ''
+  if (
+    normRationale &&
+    normRationale !== norm(t.title) &&
+    normRationale !== norm(summary) &&
+    normRationale !== normGoal
+  ) {
+    sections.push('', '## Manager Plan Rationale', '', rationale!)
+  }
+  if (t.researchFindings?.length) {
+    sections.push('', '## Research Findings')
+    for (const item of t.researchFindings) {
+      sections.push('', `### ${item.stepId}`, '', item.summary.trim())
+    }
+  }
+  if (t.roomPositions?.length) {
+    sections.push('', '## Planning Room Positions', '')
+    for (const pos of t.roomPositions) {
+      sections.push(`- **${pos.role}** (\`${pos.stance}\`): ${pos.summary.trim()}`)
+      if (pos.proposedAction?.trim()) {
+        sections.push(`  - Proposed action: ${pos.proposedAction.trim()}`)
+      }
+    }
+  }
+  if (t.actionItems?.length) {
+    sections.push('', '## Action Items', '')
+    for (const item of t.actionItems) {
+      const due = item.dueCondition?.trim() ? ` (${item.dueCondition.trim()})` : ''
+      sections.push(`- [ ] **${item.owner}**: ${item.summary.trim()}${due}`)
+    }
+  }
+  if (t.dissent?.length) {
+    sections.push('', '## Recorded Dissent', '')
+    for (const item of t.dissent) {
+      sections.push(`- ${item.trim()}`)
+    }
+  }
+  if (t.plannedSteps?.length) {
+    sections.push('', '## Planned Steps', '')
+    for (const step of t.plannedSteps) {
+      const checkNote = step.check?.trim() ? ` — _Check:_ ${step.check.trim()}` : ''
+      sections.push(
+        `- \`${step.id}\` (${step.action}): ${step.instruction.trim()}${checkNote}`,
+      )
+    }
+  }
+  const ownerFeedback = t.ownerFeedback?.trim()
+  if (ownerFeedback) {
+    sections.push('', '## Owner Feedback Addressed', '', ownerFeedback)
   }
   const change = t.change?.trim()
   if (change) {
@@ -153,7 +247,12 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
   db.exec(
     'CREATE TABLE IF NOT EXISTS manager_commit_authors(effect TEXT PRIMARY KEY,author TEXT NOT NULL)',
   )
-  async function api(path: string, body?: unknown, guard?: () => void): Promise<any> {
+  async function api(
+    path: string,
+    body?: unknown,
+    guard?: () => void,
+    method?: 'GET' | 'POST' | 'PATCH',
+  ): Promise<any> {
     if (body) guard!()
     const res = await transport('https://api.github.com/' + path, {
       headers: {
@@ -162,7 +261,7 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
         'Content-Type': 'application/json',
       },
       redirect: 'error',
-      method: body ? 'POST' : 'GET',
+      method: method ?? (body ? 'POST' : 'GET'),
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(12000),
     })
@@ -279,7 +378,10 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
     const branch = await identity(t)
     const head = await api(base + '/commits/' + encodeURIComponent(branch))
     check(!expectedBase || head.sha === expectedBase, 'Base changed. Review the new revision.')
-    const label = t.revision ? stage + '-r' + t.revision : stage
+    const label =
+      stage +
+      (t.revision ? '-r' + t.revision : '') +
+      (t.implRevision ? '-i' + t.implRevision : '')
     const prefix = t.repositoryId + ':' + t.change + ':' + label
     const name = 'watchhouse/' + t.change + '/' + label
     const tree = await write(
@@ -391,5 +493,158 @@ export function githubWorkspace(db: DatabaseSync, repo: string, token: string, t
     check(/^[a-f0-9]{40}$/.test(commits[0]?.sha), 'Missing archive commit.')
     return commits[0].sha as string
   }
-  return { issue, publish, merged, archive }
+  async function updateIssue(
+    t: Target,
+    issueNumber: number,
+    guard: () => void,
+    revisionKey: string,
+  ): Promise<number> {
+    await identity(t)
+    check(Number.isSafeInteger(issueNumber) && issueNumber > 0, 'Invalid issue number.')
+    const existing = await api(base + '/issues/' + issueNumber)
+    check(
+      !existing.pull_request &&
+        typeof existing.body === 'string' &&
+        existing.body.includes('<!-- watchhouse:' + t.decision + ' -->'),
+      'Issue does not match this Watchhouse decision.',
+    )
+    const issueTitle = shortenTitle(t.title, 120)
+    const originalTitle = t.title.trim()
+    const body = formatIssueBody({
+      ...t,
+      title: issueTitle,
+      goal: t.goal ?? (issueTitle !== originalTitle ? originalTitle : undefined),
+    })
+    const payload = { title: issueTitle, body }
+    const path = '/issues/' + issueNumber
+    const digest = fingerprint(path, payload)
+    const key = t.repositoryId + ':issue-update:' + t.decision + ':' + revisionKey
+    const prior = db.prepare('SELECT * FROM manager_writes WHERE effect=?').get(key)
+    if (prior) {
+      check(prior.digest === digest, 'Issue update changed. Reconcile the existing attempt.')
+      if (prior.receipt) return issueNumber
+    } else {
+      guard()
+      db.prepare('INSERT INTO manager_writes VALUES(?,?,NULL)').run(key, digest)
+    }
+    await api(base + path, payload, guard, 'PATCH')
+    db.prepare('UPDATE manager_writes SET receipt=? WHERE effect=?').run(
+      JSON.stringify({ number: issueNumber }),
+      key,
+    )
+    return issueNumber
+  }
+  async function replaceIssue(
+    t: Target,
+    oldIssueNumber: number,
+    feedback: string,
+    guard: () => void,
+    revisionKey: string,
+  ): Promise<number> {
+    await identity(t)
+    check(Number.isSafeInteger(oldIssueNumber) && oldIssueNumber > 0, 'Invalid issue number.')
+    const existing = await api(base + '/issues/' + oldIssueNumber)
+    check(
+      !existing.pull_request &&
+        typeof existing.body === 'string' &&
+        existing.body.includes('<!-- watchhouse:' + t.decision + ' -->'),
+      'Issue does not match this Watchhouse decision.',
+    )
+    const issueTitle = shortenTitle(t.title, 120)
+    const originalTitle = t.title.trim()
+    const body = formatIssueBody({
+      ...t,
+      title: issueTitle,
+      goal: t.goal ?? (issueTitle !== originalTitle ? originalTitle : undefined),
+    })
+    const createKey = t.repositoryId + ':issue-replace:' + t.decision + ':' + revisionKey
+    const receipt = await write(createKey, '/issues', { title: issueTitle, body }, guard, async () => {
+      const user = await api('user')
+      const creatorFilter =
+        typeof user.login === 'string' && user.login
+          ? '&creator=' + encodeURIComponent(user.login)
+          : ''
+      const list = await api(base + '/issues?state=all&per_page=100' + creatorFilter)
+      const found = list.filter(
+        (x: { user: { id: number }; body: string; title: string; pull_request?: unknown }) =>
+          !x.pull_request && x.user.id === user.id && x.body === body && x.title === issueTitle,
+      )
+      return found.length === 1 ? { number: found[0].number } : null
+    })
+    check(Number.isSafeInteger(receipt.number), 'Unverified replacement GitHub issue.')
+    const newNumber = receipt.number as number
+
+    const closeKey = t.repositoryId + ':issue-close:' + t.decision + ':' + revisionKey
+    const closePayload = { state: 'closed', state_reason: 'not_planned' }
+    const closeDigest = fingerprint('/issues/' + oldIssueNumber, closePayload)
+    const closePrior = db.prepare('SELECT * FROM manager_writes WHERE effect=?').get(closeKey)
+    if (!closePrior?.receipt) {
+      const commentLines = [`Superseded by #${newNumber}.`]
+      if (feedback.trim()) {
+        commentLines.push('', `Owner feedback: ${feedback.trim()}`)
+      }
+      await api(
+        base + '/issues/' + oldIssueNumber + '/comments',
+        { body: commentLines.join('\n') },
+        guard,
+        'POST',
+      )
+      if (!closePrior) {
+        guard()
+        db.prepare('INSERT INTO manager_writes VALUES(?,?,NULL)').run(closeKey, closeDigest)
+      }
+      await api(base + '/issues/' + oldIssueNumber, closePayload, guard, 'PATCH')
+      db.prepare('UPDATE manager_writes SET receipt=? WHERE effect=?').run(
+        JSON.stringify({ number: oldIssueNumber, supersededBy: newNumber }),
+        closeKey,
+      )
+    }
+    return newNumber
+  }
+  async function closePr(
+    t: Target,
+    prNumber: number,
+    reason: string,
+    guard: () => void,
+    redoKey: string,
+  ): Promise<{ closed: boolean; alreadyClosed: boolean }> {
+    await identity(t)
+    check(Number.isSafeInteger(prNumber) && prNumber > 0, 'Invalid PR number.')
+    const existing = await api(base + '/pulls/' + prNumber)
+    check(
+      typeof existing.head?.ref === 'string' &&
+        existing.head.ref.startsWith('watchhouse/' + t.change + '/'),
+      'PR does not belong to this Watchhouse goal.',
+    )
+    if (existing.state !== 'open') {
+      return { closed: false, alreadyClosed: true }
+    }
+    const closeKey = t.repositoryId + ':pr-close:' + t.change + ':' + prNumber + ':' + redoKey
+    const closePayload = { state: 'closed' }
+    const closeDigest = fingerprint('/pulls/' + prNumber, closePayload)
+    const prior = db.prepare('SELECT * FROM manager_writes WHERE effect=?').get(closeKey)
+    if (!prior?.receipt) {
+      const commentLines = ['Closing this PR to redo it.']
+      if (reason.trim()) {
+        commentLines.push('', `Owner feedback: ${reason.trim()}`)
+      }
+      await api(
+        base + '/issues/' + prNumber + '/comments',
+        { body: commentLines.join('\n') },
+        guard,
+        'POST',
+      )
+      if (!prior) {
+        guard()
+        db.prepare('INSERT INTO manager_writes VALUES(?,?,NULL)').run(closeKey, closeDigest)
+      }
+      await api(base + '/pulls/' + prNumber, closePayload, guard, 'PATCH')
+      db.prepare('UPDATE manager_writes SET receipt=? WHERE effect=?').run(
+        JSON.stringify({ number: prNumber, closed: true }),
+        closeKey,
+      )
+    }
+    return { closed: true, alreadyClosed: false }
+  }
+  return { issue, publish, merged, archive, updateIssue, replaceIssue, closePr }
 }

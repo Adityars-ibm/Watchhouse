@@ -24,6 +24,7 @@ import {
   createDisposableRepoAdapter,
   type DeliveryRepoAdapter,
   type FetchCheckStatusResult,
+  type FetchIssueStatusResult,
   type PublishCheckInput,
   type PublishPrCommentInput,
 } from './adapter.ts'
@@ -102,6 +103,13 @@ export type SyncPrCiResult = {
   trace: DeliveryTraceRecord
   sync: FetchCheckStatusResult
   changed: boolean
+}
+
+export type SyncIssueStatusResult = {
+  trace: DeliveryTraceRecord
+  sync: FetchIssueStatusResult
+  changed: boolean
+  warning?: string
 }
 
 export type PublishRoomCommentInput = {
@@ -190,6 +198,7 @@ export type DeliveryService = {
   ): Promise<SubmitVerdictResult>
   publishRoomComment(input: PublishRoomCommentInput): Promise<PublishRoomCommentResult>
   syncPrCi(prId: string, ownerId?: string): Promise<SyncPrCiResult>
+  syncIssueStatus(changeId: string, ownerId?: string): Promise<SyncIssueStatusResult>
   queueMerge(
     prId: string,
     input: QueueMergeRequest,
@@ -374,9 +383,22 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
   }
 
   function hydratePr(pr: StoredPullRequest): PullRequestCandidate {
+    const verdicts = store.listVerdictsByPr(pr.prId)
+    if (pr.staleReason !== null) {
+      return {
+        ...pr,
+        eligibleApprovalCount: 0,
+        peerReviewCheck: pr.peerReviewCheck === 'passed' ? 'failed' : pr.peerReviewCheck,
+        mergeQueueStatus:
+          pr.mergeQueueStatus === 'queued' || pr.mergeQueueStatus === 'merged'
+            ? 'blocked'
+            : pr.mergeQueueStatus,
+        verdicts,
+      }
+    }
     return {
       ...pr,
-      verdicts: store.listVerdictsByPr(pr.prId),
+      verdicts,
     }
   }
 
@@ -498,7 +520,7 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
     }
 
     let mergeQueueStatus: MergeQueueStatus = pr.mergeQueueStatus
-    if (pr.mergeQueueStatus !== 'merged') {
+    if (pr.mergeQueueStatus !== 'merged' && pr.mergeQueueStatus !== 'rejected') {
       if (
         peerReviewCheck === 'failed' ||
         specBlocked ||
@@ -515,7 +537,8 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
 
     const updatedPr: StoredPullRequest = {
       ...pr,
-      eligibleApprovalCount,
+      eligibleApprovalCount:
+        pr.mergeQueueStatus === 'rejected' || staleReason !== null ? 0 : eligibleApprovalCount,
       unresolvedBlockers: blockers,
       hasSecurityVeto,
       peerReviewCheck,
@@ -1232,6 +1255,90 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
       })
     },
 
+    async syncIssueStatus(changeId, ownerId = 'local-owner') {
+      const prep = store.transaction(() => {
+        const trace = store.getTrace(changeId)
+        if (!trace) {
+          throw new DeliveryNotFoundError(`Delivery trace ${changeId} not found`)
+        }
+        ensureProjectAccess(ownerId, trace.projectId)
+        const projectAdapter = resolveProjectAdapter(trace.projectId)
+        return { trace, projectAdapter }
+      })
+
+      if (!prep.projectAdapter.fetchIssueStatus) {
+        return {
+          trace: prep.trace,
+          sync: {
+            parentIssueId: prep.trace.parentIssueId,
+            open: prep.trace.parentIssueOpen,
+            state: 'unknown',
+            recordedAt: new Date(clock()).toISOString(),
+          },
+          changed: false,
+        }
+      }
+
+      const syncResult = await prep.projectAdapter.fetchIssueStatus(prep.trace.parentIssueId)
+
+      return store.transaction(() => {
+        const currentTrace = store.getTrace(changeId)
+        if (!currentTrace) {
+          throw new DeliveryNotFoundError(`Delivery trace ${changeId} not found`)
+        }
+        if (syncResult.state === 'closed') {
+          if (currentTrace.implementationPrsMerged < currentTrace.implementationPrsTotal) {
+            return {
+              trace: currentTrace,
+              sync: syncResult,
+              changed: false,
+              warning: `Parent issue ${currentTrace.parentIssueId} is closed on GitHub, but ${currentTrace.implementationPrsMerged}/${currentTrace.implementationPrsTotal} implementation PRs are merged.`,
+            }
+          }
+          if (currentTrace.parentIssueOpen) {
+            const updated: DeliveryTraceRecord = {
+              ...currentTrace,
+              parentIssueOpen: false,
+              updatedAt: new Date(clock()).toISOString(),
+            }
+            store.updateTrace(updated)
+            return {
+              trace: updated,
+              sync: syncResult,
+              changed: true,
+            }
+          }
+          return {
+            trace: currentTrace,
+            sync: syncResult,
+            changed: false,
+          }
+        }
+        if (
+          syncResult.state === 'open' &&
+          !currentTrace.archivedOnce &&
+          !currentTrace.parentIssueOpen
+        ) {
+          const updated: DeliveryTraceRecord = {
+            ...currentTrace,
+            parentIssueOpen: true,
+            updatedAt: new Date(clock()).toISOString(),
+          }
+          store.updateTrace(updated)
+          return {
+            trace: updated,
+            sync: syncResult,
+            changed: true,
+          }
+        }
+        return {
+          trace: currentTrace,
+          sync: syncResult,
+          changed: false,
+        }
+      })
+    },
+
     async queueMerge(prId, input, ownerId = 'local-owner') {
       const payloadHash = hashRequestPayload({ prId, ...input })
       const prep = store.transaction(() => {
@@ -1581,9 +1688,6 @@ export function createDeliveryService(options: DeliveryServiceOptions): Delivery
           return { early: result }
         }
 
-        if (changeId.startsWith('goal-')) {
-          throw new DeliveryPolicyError('Verify the GitHub archive and parent closure in Manager.')
-        }
         if (!trace.specApproved) {
           throw new DeliveryPolicyError('Cannot archive change before spec is approved.')
         }

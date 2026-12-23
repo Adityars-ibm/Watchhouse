@@ -1159,3 +1159,52 @@ test('BobRunProvider logs sanitized stderr diagnostics and classifies known CLI 
     rmSync(workspaceRoot, { recursive: true, force: true })
   }
 })
+
+test('BobRunProvider marks run failed with cost-limit hint when exiting at --max-cost with raw tool output', async (t) => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'bob-max-cost-'))
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }))
+  const procs = []
+  const provider = createBobRunProvider({
+    allowedAgentIds: DEFAULT_BOB_AGENTS,
+    workspaceRoot,
+    starter: () => {
+      const p = createMockProcess()
+      procs.push(p)
+      return p.handle
+    },
+  })
+
+  await provider.submit(
+    makeSubmitInput({
+      runId: 'r-max-cost-cutoff',
+      maxCostUsd: 0.1,
+      planning: {
+        roomId: 'goal-1',
+        role: 'architect',
+        goal: 'Draft spec',
+        evidence: [],
+        managerId: 'goal-1',
+        stage: 'spec',
+      },
+    }),
+  )
+  procs[0].emitStdout(
+    JSON.stringify({
+      type: 'result',
+      status: 'success',
+      last_message: 'Contents of file package.json:\n\n1 | {"name":"watchhouse"}',
+      stats: { session_costs: 0.11 },
+    }) + '\n',
+  )
+  procs[0].emitExit(0)
+
+  const rec = await provider.reconcile({
+    runId: 'r-max-cost-cutoff',
+    assignmentId: 'assign-1',
+    projectId: 'proj-1',
+    bindingId: 'bob-manager',
+    damSessionId: 'bob-r-max-cost-cutoff',
+  })
+  assert.equal(rec.state, 'failed')
+  assert.match(rec.summary ?? '', /per-run cost limit \(\$0\.10\)/)
+})

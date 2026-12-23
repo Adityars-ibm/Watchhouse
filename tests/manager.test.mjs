@@ -10,6 +10,13 @@ import { createMemoryService } from '../server/memory/service.ts'
 import { createRunControlStore } from '../server/store/run-control-store.ts'
 import { createRunSupervisor, fullRunControlCapabilities } from '../server/runs/supervisor.ts'
 import { createManager, defaultPolicyForProject } from '../server/manager/service.ts'
+import { buildGhEnv } from '../server/delivery/github-adapter.ts'
+import {
+  completeAgentPrReview,
+  parseAgentPrVerdict,
+  requestAgentPrReviews,
+  selectEligibleFloorReviewers,
+} from '../server/delivery/pr-review.ts'
 import { clean, parsePlan, shortenTitle, validate, occurrence } from '../server/manager/plan.ts'
 import {
   githubWorkspace,
@@ -20,6 +27,7 @@ import {
   formatPrTitle,
 } from '../server/manager/github.ts'
 import { verified } from '../server/manager/delivery.ts'
+import { validateDeliverySnapshot } from '../src/delivery/validation.ts'
 const plan = {
   rationale: 'Investigate first',
   steps: [
@@ -1334,4 +1342,1537 @@ test('autonomy-based default Manager policies apply only when no saved row exist
     h.cmd('apply', { policy: { ...defaults, mode: 'Manual' } })
     assert.equal(h.status().policy.mode, 'Manual')
   }
+})
+
+test('ManagerView.githubConfigured reflects whether a GitHub adapter is configured', (t) => {
+  const h = fixture(t, 2)
+  assert.equal(h.status().githubConfigured, false)
+
+  h.options.github = {
+    issue: async () => ({ number: 1 }),
+    publish: async () => ({ number: 2 }),
+    merged: async () => true,
+    archive: async () => {},
+  }
+  h.restart()
+  assert.equal(h.status().githubConfigured, true)
+})
+
+test('failed run surfaces blocker reason on paused goal and step details', async (t) => {
+  const h = fixture(t, 1)
+  const blockerText = 'Budget cap reached before reading repository files.'
+  h.options.answer = (planning) =>
+    planning?.stage === 'manage' ? JSON.stringify(plan) : 'ignored'
+  h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Identify gaps' })
+  h.tick()
+  await h.run() // manager step completes
+  h.tick() // queues 'sources' step
+  const before = h.status()
+  const step = before.goal.steps.find((s) => s.id === 'sources')
+  assert.ok(step)
+
+  // Execute the delegated step, then mark its run failed with a blocker reason
+  const claimed = await h.supervisor.claimAndExecuteNext('test')
+  assert.equal(claimed.claimed, true)
+  h.store.db
+    .prepare('UPDATE runs SET state=?, blocker=?, terminal_confirmed_at=? WHERE run_id=?')
+    .run('failed', blockerText, new Date(Date.UTC(2026, 4, 1, 11)).toISOString(), claimed.run.runId)
+
+  h.tick()
+  const after = h.status()
+  assert.equal(after.goal.status, 'paused')
+  assert.equal(after.goal.reason, `sources failed: ${blockerText}`)
+  const failedStep = after.goal.steps.find((s) => s.id === 'sources')
+  assert.equal(failedStep.runState, 'failed')
+  assert.equal(failedStep.error, blockerText)
+})
+
+test('formatIssueBody renders rich research, planning room, action items, dissent, and steps', () => {
+  const body = formatIssueBody({
+    repositoryId: '8',
+    repo: 'test/project',
+    change: 'goal-rich',
+    decision: 'dec-rich-1',
+    title: 'Identify gaps',
+    summary: 'Address missing test coverage and docs.',
+    rationale: 'Start with read-only inventory before proposing changes.',
+    researchFindings: [{ stepId: 'research-gaps', summary: 'CLI error paths lack unit tests.' }],
+    roomPositions: [
+      {
+        role: 'manager',
+        stance: 'accept',
+        summary: 'Proceed with scoped spec.',
+        proposedAction: 'Draft OpenSpec proposal.',
+      },
+    ],
+    actionItems: [
+      { owner: 'architect', summary: 'Write spec', dueCondition: 'before PR' },
+    ],
+    dissent: ['Reviewer asked for broader fixture coverage.'],
+    plannedSteps: [
+      {
+        id: 'spec-gap-fixes',
+        action: 'spec',
+        instruction: 'Draft OpenSpec change',
+        check: 'Valid OpenSpec package',
+      },
+    ],
+  })
+  assert.ok(body.includes('## Manager Plan Rationale\n\nStart with read-only inventory'))
+  assert.ok(body.includes('## Research Findings\n\n### research-gaps\n\nCLI error paths lack unit tests.'))
+  assert.ok(body.includes('## Planning Room Positions\n\n- **manager** (`accept`): Proceed with scoped spec.\n  - Proposed action: Draft OpenSpec proposal.'))
+  assert.ok(body.includes('## Action Items\n\n- [ ] **architect**: Write spec (before PR)'))
+  assert.ok(body.includes('## Recorded Dissent\n\n- Reviewer asked for broader fixture coverage.'))
+  assert.ok(body.includes('## Planned Steps\n\n- `spec-gap-fixes` (spec): Draft OpenSpec change — _Check:_ Valid OpenSpec package'))
+  assert.equal(body.split('\n').at(-1), '<!-- watchhouse:dec-rich-1 -->')
+})
+
+test('publish replaces generic planning meeting title with goal title and includes findings', async (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+  const sentIssues = []
+  h.options.planning.rooms = {
+    getSnapshot: () => ({
+      schemaVersion: 1,
+      source: 'live',
+      snapshotAt: new Date(Date.UTC(2026, 4, 1, 11)).toISOString(),
+      projects: [{ id: h.project.id, name: 'calc' }],
+      issueIntents: [],
+      rooms: [
+        {
+          id: 'room-generic',
+          projectId: h.project.id,
+          projectName: 'calc',
+          workRef: 'work-1',
+          kind: 'planning',
+          title: 'Follow-up planning meeting',
+          question: 'Identify calculator test gaps',
+          presenterId: 'mgr',
+          presenterEvidence: [],
+          requiredRoles: ['manager', 'research'],
+          challengerId: 'res',
+          deadlineAt: new Date(Date.UTC(2026, 4, 2, 11)).toISOString(),
+          outcomeRule: 'Review evidence',
+          phase: 'decided',
+          round: 1,
+          submissionStatuses: [],
+          revealedPositions: [
+            {
+              id: 'pos-1',
+              round: 1,
+              participantId: 'res',
+              role: 'research',
+              isChallenger: true,
+              stance: 'accept',
+              severity: 'info',
+              summary: 'Division-by-zero edge case is untested.',
+              evidence: [],
+              proposedAction: 'Add regression test.',
+              submittedAt: new Date(Date.UTC(2026, 4, 1, 10, 50)).toISOString(),
+            },
+          ],
+          demoFeedback: [],
+          decision: {
+            decisionId: 'dec-generic',
+            outcome: 'accept',
+            rationale: 'Accepted to close coverage gaps.',
+            dissent: [],
+            revisitTrigger: null,
+            decidedBy: 'local-owner',
+            decidedAt: new Date(Date.UTC(2026, 4, 1, 11)).toISOString(),
+            actionItems: [],
+            prVoteAuthority: false,
+          },
+          issueIntents: [
+            {
+              intentId: 'intent-1',
+              decisionId: 'dec-generic',
+              projectId: h.project.id,
+              roomId: 'room-generic',
+              title: 'Follow-up planning meeting',
+              summary: 'Identify calculator test gaps',
+              status: 'queued_for_08',
+              createdAt: new Date(Date.UTC(2026, 4, 1, 11)).toISOString(),
+            },
+          ],
+          escalatedInboxRequestId: null,
+          implementationPausedForSpec: false,
+          specAmendmentRequested: false,
+          requiresReDemo: false,
+          createdAt: new Date(Date.UTC(2026, 4, 1, 10)).toISOString(),
+          updatedAt: new Date(Date.UTC(2026, 4, 1, 11)).toISOString(),
+        },
+      ],
+    }),
+  }
+  const remote = {
+    issue: async (target) => {
+      sentIssues.push(target)
+      return 7
+    },
+    publish: async () => ({ number: 8, sha: 'e'.repeat(40) }),
+    merged: async () => true,
+    archive: async () => {},
+  }
+  Object.assign(h.options, { deliveryStore: ds, delivery, github: remote })
+  h.store.db
+    .prepare('UPDATE project_intake SET goal=?, room_id=?, review_json=? WHERE project_id=?')
+    .run(
+      'Identify calculator test gaps',
+      'room-generic',
+      JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }),
+      h.project.id,
+    )
+  h.options.answer = (planning) =>
+    planning?.stage === 'manage'
+      ? JSON.stringify({
+          rationale: 'Investigate calculator test suite first.',
+          steps: [
+            {
+              id: 'research-gaps',
+              action: 'research',
+              binding: h.team[1].bindingId,
+              instruction: 'Audit test script coverage',
+              check: 'List missing test paths',
+              depends: [],
+            },
+            {
+              id: 'spec-fixes',
+              action: 'spec',
+              binding: h.team[2].bindingId,
+              instruction: 'Draft OpenSpec for gap fixes',
+              check: 'Valid OpenSpec package',
+              depends: ['research-gaps'],
+            },
+          ],
+        })
+      : 'Found missing division-by-zero tests in calc/cli.test.mjs.'
+
+  const m = h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Identify calculator test gaps' })
+  h.tick()
+  await h.run() // manager step
+  h.tick()
+  await h.run() // research-gaps step
+  h.tick() // attaches room-generic
+
+  const view = h.status()
+  await m.publish(
+    'local-owner',
+    {
+      action: 'publish',
+      stage: 'issue',
+      projectId: h.project.id,
+      goal: view.goal.id,
+      provider: view.provider,
+      registry: view.registry,
+      revision: view.revision,
+      key: randomUUID(),
+    },
+    () => true,
+  )
+  assert.equal(sentIssues.length, 1)
+  assert.equal(sentIssues[0].title, 'Identify calculator test gaps')
+  assert.equal(sentIssues[0].researchFindings[0].stepId, 'research-gaps')
+  assert.match(sentIssues[0].researchFindings[0].summary, /division-by-zero/)
+  assert.equal(sentIssues[0].roomPositions[0].role, 'research')
+  assert.match(sentIssues[0].roomPositions[0].summary, /untested/)
+})
+
+test('documents throws IntakeError 422 on non-JSON output and accepts fenced JSON', () => {
+  assert.throws(
+    () => documents('path must be an absolute path (e.g. /tmp/file.ts)', 'spec', 'goal-1'),
+    (err) => err.status === 422 && /not valid JSON/i.test(err.message),
+  )
+  const fenced = [
+    '```json',
+    JSON.stringify({
+      files: [{ path: 'src/calc.ts', content: 'export const x = 1\n' }],
+    }),
+    '```',
+  ].join('\n')
+  const parsed = documents(fenced, 'implementation', 'goal-1')
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0].path, 'src/calc.ts')
+})
+
+test('advance pauses on non-JSON spec output instead of marking complete and allows retry', async (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+  Object.assign(h.options, { deliveryStore: ds, delivery })
+  h.options.planning.rooms = {
+    getSnapshot: () => ({
+      rooms: [
+        {
+          id: 'room-spec-json',
+          projectId: h.project.id,
+          kind: 'planning',
+          question: 'Fix spec parsing',
+          decision: { decisionId: 'dec-1', outcome: 'accept', rationale: 'Accepted' },
+          issueIntents: [],
+        },
+      ],
+    }),
+  }
+  h.store.db
+    .prepare('UPDATE project_intake SET goal=?, room_id=? WHERE project_id=?')
+    .run('Fix spec parsing', 'room-spec-json', h.project.id)
+  let specCalls = 0
+  h.options.answer = ({ stage }) => {
+    if (stage === 'manage') {
+      return JSON.stringify({
+        rationale: 'Draft spec first',
+        steps: [
+          {
+            id: 'spec-step',
+            action: 'spec',
+            binding: 'binding-architect',
+            instruction: 'Draft OpenSpec JSON',
+            check: 'Valid JSON proposal',
+            depends: [],
+          },
+        ],
+      })
+    }
+    specCalls++
+    return specCalls === 1
+      ? 'path must be an absolute path (not JSON)'
+      : JSON.stringify({ files: [{ path: 'openspec/changes/goal-1/proposal.md', content: '# Prop\n' }] })
+  }
+  h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Fix spec parsing' })
+  h.tick()
+  await h.run() // manager step
+  h.tick()
+  await h.run() // spec-step returns invalid non-JSON
+  h.tick()
+
+  const paused = h.status()
+  assert.equal(paused.goal.status, 'paused')
+  assert.match(paused.goal.reason, /^Invalid spec output: .*not valid JSON/i)
+  assert.equal(paused.goal.steps.find((s) => s.id === 'spec-step').output, undefined)
+
+  h.cmd('retry', { step: 'spec-step' })
+  h.tick()
+  await h.run() // spec-step retry returns valid JSON
+  h.tick()
+  const after = h.status()
+  assert.ok(after.goal.steps.find((s) => s.id === 'spec-step').output)
+})
+
+test('owner can satisfy issue, have agent revise and modify existing issue, or close and replace it', async (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+  const calls = []
+  let nextIssueNum = 10
+  const remote = githubWorkspace(h.store.db, 'test/project', 'fixture', async (url, req) => {
+    const method = req.method ?? 'GET'
+    const body = req.body ? JSON.parse(req.body) : undefined
+    calls.push({ method, url, body })
+    if (url.endsWith('/user')) return Response.json({ id: 7, login: 'owner' })
+    if (url.endsWith('/repos/test/project')) {
+      return Response.json({ id: 8, full_name: 'test/project', default_branch: 'main' })
+    }
+    if (method === 'POST' && url.endsWith('/issues')) {
+      return Response.json({ number: nextIssueNum++ })
+    }
+    if (method === 'GET' && /\/issues\/(\d+)$/.test(url)) {
+      return Response.json({
+        number: Number(url.split('/').pop()),
+        body: '## Summary\n\nInitial\n\n<!-- watchhouse:dec-rev -->',
+      })
+    }
+    if (method === 'PATCH' && /\/issues\/(\d+)$/.test(url)) {
+      return Response.json({ number: Number(url.split('/').pop()), ...body })
+    }
+    if (method === 'POST' && /\/issues\/(\d+)\/comments$/.test(url)) {
+      return Response.json({ id: 99, ...body })
+    }
+    return Response.json({})
+  })
+  h.options.planning.rooms = {
+    getSnapshot: () => ({
+      rooms: [
+        {
+          id: 'room-rev',
+          projectId: h.project.id,
+          kind: 'planning',
+          question: 'Audit calculator tests',
+          revealedPositions: [],
+          decision: { decisionId: 'dec-rev', outcome: 'accept', rationale: 'Initial rationale' },
+          issueIntents: [
+            {
+              intentId: 'intent-rev',
+              decisionId: 'dec-rev',
+              projectId: h.project.id,
+              roomId: 'room-rev',
+              title: 'Follow-up planning meeting',
+              summary: 'Initial summary',
+              status: 'queued_for_08',
+              createdAt: new Date(Date.UTC(2026, 4, 1, 11)).toISOString(),
+            },
+          ],
+        },
+      ],
+    }),
+  }
+  Object.assign(h.options, { deliveryStore: ds, delivery, github: remote })
+  h.store.db
+    .prepare('UPDATE project_intake SET goal=?, room_id=?, review_json=? WHERE project_id=?')
+    .run(
+      'Audit calculator tests',
+      'room-rev',
+      JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }),
+      h.project.id,
+    )
+  h.options.answer = ({ stage }) => {
+    if (stage === 'manage') {
+      return JSON.stringify({
+        rationale: 'Start with spec',
+        steps: [
+          {
+            id: 'spec-step',
+            action: 'spec',
+            binding: 'binding-architect',
+            instruction: 'Draft spec',
+            check: 'Valid OpenSpec',
+            depends: [],
+          },
+        ],
+      })
+    }
+    if (stage === 'issue_revision') {
+      return JSON.stringify({
+        title: 'Audit calculator CLI and engine tests',
+        summary: 'Close division-by-zero and invalid-input coverage gaps.',
+        details: '- Add CLI error-path tests\n- Document test script scope',
+      })
+    }
+    return JSON.stringify({ files: [{ path: 'openspec/changes/goal-1/proposal.md', content: '# Prop\n' }] })
+  }
+
+  const m = h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Audit calculator tests' })
+  h.tick()
+  await h.run() // manager
+  h.tick()
+
+  const pub = (stage, extra = {}) => {
+    const v = h.status()
+    return m.publish(
+      'local-owner',
+      {
+        stage,
+        projectId: h.project.id,
+        goal: v.goal.id,
+        provider: v.provider,
+        registry: v.registry,
+        revision: v.revision,
+        key: randomUUID(),
+        ...extra,
+      },
+      () => true,
+    )
+  }
+
+  // Publish initial issue #10
+  await pub('issue')
+  assert.equal(h.status().goal.links.issueNumber, 10)
+
+  // 1. Mark satisfied
+  h.cmd('issue_satisfy')
+  assert.equal(h.status().goal.issueReview.status, 'satisfied')
+  assert.equal(h.status().goal.issueReview.issueNumber, 10)
+
+  // 2. Request agent revision & apply as modify (PATCH #10)
+  h.cmd('issue_revise', { mode: 'modify', feedback: 'Include CLI error-path details' })
+  assert.equal(h.status().goal.issueRevision.status, 'drafting')
+  await h.run() // spec-step (already queued)
+  await h.run() // issue_revision run
+  h.tick()
+  const drafted = h.status()
+  assert.equal(drafted.goal.issueRevision.status, 'ready')
+  assert.equal(drafted.goal.issueRevision.draft.title, 'Audit calculator CLI and engine tests')
+
+  await pub('issue_modify', { useDraft: true })
+  const patchModify = calls.find((c) => c.method === 'PATCH' && c.url.endsWith('/issues/10'))
+  assert.ok(patchModify)
+  assert.equal(patchModify.body.title, 'Audit calculator CLI and engine tests')
+  assert.ok(patchModify.body.body.includes('## Details\n\n- Add CLI error-path tests'))
+  assert.ok(patchModify.body.body.includes('<!-- watchhouse:dec-rev -->'))
+  assert.equal(h.status().goal.issueReview.status, 'revised')
+
+  // 3. Replace issue #10 -> opens #11, comments on #10, closes #10, updates trace + links
+  await pub('issue_replace', { useDraft: false, feedback: 'Start fresh with updated scope' })
+  const createNew = calls.find((c) => c.method === 'POST' && c.url.endsWith('/issues') && calls.indexOf(c) > 3)
+  const commentOld = calls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/10/comments'))
+  const closeOld = calls.find((c) => c.method === 'PATCH' && c.url.endsWith('/issues/10') && c.body?.state === 'closed')
+  assert.ok(createNew)
+  assert.ok(commentOld)
+  assert.match(commentOld.body.body, /Superseded by #11/)
+  assert.ok(closeOld)
+  assert.equal(closeOld.body.state_reason, 'not_planned')
+  const replaced = h.status()
+  assert.equal(replaced.goal.links.issueNumber, 11)
+  assert.equal(replaced.goal.issueReview.status, 'replaced')
+  assert.equal(replaced.goal.issueReview.previousIssueNumber, 10)
+})
+
+test('new goal reusing an accepted decision adopts prior pre-PR parent issue trace and proceeds to OpenSpec PR', async (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+  const remote = githubWorkspace(h.store.db, 'test/project', 'fixture', async (url, req) => {
+    const method = req.method ?? 'GET'
+    if (url.endsWith('/user')) return Response.json({ id: 7, login: 'owner' })
+    if (url.endsWith('/repos/test/project')) {
+      return Response.json({ id: 8, full_name: 'test/project', default_branch: 'main' })
+    }
+    if (url.endsWith('/commits/main')) {
+      return Response.json({ sha: 'a'.repeat(40), commit: { tree: { sha: 'b'.repeat(40) } } })
+    }
+    if (method === 'POST' && url.endsWith('/issues')) {
+      return Response.json({ number: 15 })
+    }
+    if (method === 'POST' && url.endsWith('/git/trees')) {
+      return Response.json({ sha: 'c'.repeat(40) })
+    }
+    if (method === 'POST' && url.endsWith('/git/commits')) {
+      return Response.json({ sha: 'd'.repeat(40) })
+    }
+    if (method === 'POST' && url.endsWith('/git/refs')) {
+      return Response.json({ ref: 'refs/heads/watchhouse/spec' })
+    }
+    if (method === 'POST' && url.endsWith('/pulls')) {
+      return Response.json({ number: 16 })
+    }
+    return Response.json({})
+  })
+  h.options.planning.rooms = {
+    getSnapshot: () => ({
+      rooms: [
+        {
+          id: 'room-adopt',
+          projectId: h.project.id,
+          kind: 'planning',
+          question: 'Adopt issue trace',
+          revealedPositions: [],
+          decision: { decisionId: 'dec-adopt', outcome: 'accept', rationale: 'Accepted' },
+          issueIntents: [
+            {
+              intentId: 'intent-adopt',
+              decisionId: 'dec-adopt',
+              projectId: h.project.id,
+              roomId: 'room-adopt',
+              title: 'Adopt issue trace',
+              summary: 'Reuse issue #15 on restarted goal',
+              status: 'queued_for_08',
+              createdAt: new Date(Date.UTC(2026, 4, 1, 11)).toISOString(),
+            },
+          ],
+        },
+      ],
+    }),
+  }
+  Object.assign(h.options, { deliveryStore: ds, delivery, github: remote })
+  h.store.db
+    .prepare('UPDATE project_intake SET goal=?, room_id=?, review_json=? WHERE project_id=?')
+    .run(
+      'Adopt issue trace',
+      'room-adopt',
+      JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }),
+      h.project.id,
+    )
+  let currentChange = ''
+  h.options.answer = ({ stage, managerId }) => {
+    currentChange = 'goal-' + managerId
+    if (stage === 'manage') {
+      return JSON.stringify({
+        rationale: 'Draft OpenSpec proposal',
+        steps: [
+          {
+            id: 'spec-step',
+            action: 'spec',
+            binding: 'binding-architect',
+            instruction: 'Draft OpenSpec package',
+            check: 'Valid OpenSpec',
+            depends: [],
+          },
+        ],
+      })
+    }
+    return JSON.stringify({
+      files: [
+        {
+          path: `openspec/changes/${currentChange}/proposal.md`,
+          content: '# Proposal\n\n## Why\nTest\n\n## What Changes\n- Add test\n\n## Impact\n- Tests\n',
+        },
+        {
+          path: `openspec/changes/${currentChange}/design.md`,
+          content: '# Design\n\nMinimal.\n',
+        },
+        {
+          path: `openspec/changes/${currentChange}/tasks.md`,
+          content: '## 1. Tasks\n- [ ] 1.1 Verify\n',
+        },
+        {
+          path: `openspec/changes/${currentChange}/specs/calc/spec.md`,
+          content: '## ADDED Requirements\n\n### Requirement: Adopt\nThe system SHALL adopt traces.\n\n#### Scenario: Adopted\n- **WHEN** a new goal starts\n- **THEN** it links the existing issue\n',
+        },
+      ],
+    })
+  }
+
+  const m = h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  // Goal 1 publishes Issue #15 then gets cancelled before opening any PR
+  h.cmd('start', { title: 'Adopt issue trace' })
+  h.tick()
+  await h.run() // manager step
+  h.tick() // attaches room-adopt
+  const g1 = h.status()
+  await m.publish(
+    'local-owner',
+    {
+      stage: 'issue',
+      projectId: h.project.id,
+      goal: g1.goal.id,
+      provider: g1.provider,
+      registry: g1.registry,
+      revision: g1.revision,
+      key: randomUUID(),
+    },
+    () => true,
+  )
+  assert.equal(h.status().goal.links.issueNumber, 15)
+  h.cmd('cancel')
+  h.tick()
+  // Confirm cancellation of queued spec-step run
+  const g1Runs = h.status().goal.steps.filter((s) => s.run)
+  for (const s of g1Runs) {
+    h.store.db.prepare('UPDATE runs SET state=?, terminal_confirmed_at=? WHERE run_id=?').run(
+      'cancelled',
+      new Date(Date.UTC(2026, 4, 1, 11)).toISOString(),
+      s.run,
+    )
+  }
+  h.tick()
+  assert.equal(h.status().goal.status, 'cancelled')
+
+  // Goal 2 starts for the same project & title -> automatically adopts Issue #15
+  h.cmd('start', { title: 'Adopt issue trace' })
+  h.tick()
+  await h.run() // manager step for goal 2
+  h.tick() // attaches room-adopt and adopts prior trace
+  const g2 = h.status()
+  assert.equal(g2.goal.links.issueNumber, 15)
+  assert.equal(ds.getTrace('goal-' + g2.goal.id)?.parentIssueId, '#15')
+
+  await h.run() // spec-step for goal 2
+  h.tick()
+  const ready = h.status()
+  await m.publish(
+    'local-owner',
+    {
+      stage: 'spec',
+      projectId: h.project.id,
+      goal: ready.goal.id,
+      provider: ready.provider,
+      registry: ready.registry,
+      revision: ready.revision,
+      key: randomUUID(),
+    },
+    () => true,
+  )
+  assert.equal(h.status().goal.links.specPrNumber, 16)
+})
+
+test('defaults.spend is $1.00 and defaultPolicyForProject clamps to smaller project caps', () => {
+  assert.equal(defaults.spend, 1)
+  assert.equal(
+    defaultPolicyForProject({ autonomyLevel: 2, limits: { maxSpendUsd: 0.5, maxTokens: 0 } }).spend,
+    0.5,
+  )
+  assert.equal(
+    defaultPolicyForProject({ autonomyLevel: 2, limits: { maxSpendUsd: 5, maxTokens: 0 } }).spend,
+    1,
+  )
+  assert.equal(
+    defaultPolicyForProject({ autonomyLevel: 2, limits: { maxSpendUsd: 0, maxTokens: 0 } }).spend,
+    1,
+  )
+})
+
+test('buildGhEnv prefers Watchhouse GitHub tokens with explicit GH_HOST and preserves ambient tokens when unset', () => {
+  const managerOnly = buildGhEnv({
+    WATCHHOUSE_MANAGER_GITHUB_TOKEN: 'mgr-token',
+    WATCHHOUSE_IMPORT_TOKEN: 'imp-token',
+  })
+  assert.equal(managerOnly.GH_TOKEN, 'mgr-token')
+  assert.equal(managerOnly.GH_HOST, 'github.com')
+
+  const customHost = buildGhEnv({
+    WATCHHOUSE_MANAGER_GITHUB_TOKEN: 'mgr-token',
+    WATCHHOUSE_GITHUB_HOST: 'github.example.com',
+  })
+  assert.equal(customHost.GH_TOKEN, 'mgr-token')
+  assert.equal(customHost.GH_HOST, 'github.example.com')
+
+  const importOnly = buildGhEnv({ WATCHHOUSE_IMPORT_TOKEN: 'imp-token' })
+  assert.equal(importOnly.GH_TOKEN, 'imp-token')
+  assert.equal(importOnly.GH_HOST, 'github.com')
+
+  const overrideAmbientGh = buildGhEnv({
+    GH_TOKEN: 'stale-gh',
+    GH_HOST: 'enterprise.example.com',
+    WATCHHOUSE_MANAGER_GITHUB_TOKEN: 'mgr-token',
+  })
+  assert.equal(overrideAmbientGh.GH_TOKEN, 'mgr-token')
+  assert.equal(overrideAmbientGh.GH_HOST, 'github.com')
+
+  const overrideAmbientGithub = buildGhEnv({
+    GITHUB_TOKEN: 'stale-github',
+    WATCHHOUSE_MANAGER_GITHUB_TOKEN: 'mgr-token',
+  })
+  assert.equal(overrideAmbientGithub.GH_TOKEN, 'mgr-token')
+  assert.equal(overrideAmbientGithub.GH_HOST, 'github.com')
+
+  const ambientOnly = buildGhEnv({
+    GH_TOKEN: 'ambient-gh',
+    GITHUB_TOKEN: 'ambient-github',
+    GH_HOST: 'enterprise.example.com',
+  })
+  assert.equal(ambientOnly.GH_TOKEN, 'ambient-gh')
+  assert.equal(ambientOnly.GITHUB_TOKEN, 'ambient-github')
+  assert.equal(ambientOnly.GH_HOST, 'enterprise.example.com')
+
+  const empty = buildGhEnv({})
+  assert.equal(empty.GH_TOKEN, undefined)
+  assert.equal(empty.GH_HOST, undefined)
+})
+
+test('manager.tick deduplicates repeated identical manager_tick_error logs', (t) => {
+  const h = fixture(t, 1)
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Trigger stale registry error' })
+  // Force a stale registry revision on the active goal
+  const row = h.store.db.prepare('SELECT state FROM manager_projects WHERE project=?').get(h.project.id)
+  const state = JSON.parse(String(row.state))
+  state.goal.registry = 999
+  h.store.db
+    .prepare('UPDATE manager_projects SET state=? WHERE project=?')
+    .run(JSON.stringify(state), h.project.id)
+
+  const errors = []
+  const origError = console.error
+  console.error = (...args) => errors.push(args.join(' '))
+  try {
+    h.tick()
+    h.tick()
+    h.tick()
+    const tickErrors = errors.filter((line) => line.includes('"event":"manager_tick_error"'))
+    assert.equal(tickErrors.length, 1)
+    assert.match(tickErrors[0], /Registry changed/)
+
+    // Restore valid registry revision (clears dedup key), then break again
+    const latest1 = JSON.parse(
+      String(h.store.db.prepare('SELECT state FROM manager_projects WHERE project=?').get(h.project.id).state),
+    )
+    latest1.goal.registry = h.status().registry
+    h.store.db
+      .prepare('UPDATE manager_projects SET state=? WHERE project=?')
+      .run(JSON.stringify(latest1), h.project.id)
+    h.tick()
+
+    const latest2 = JSON.parse(
+      String(h.store.db.prepare('SELECT state FROM manager_projects WHERE project=?').get(h.project.id).state),
+    )
+    latest2.goal.registry = 998
+    h.store.db
+      .prepare('UPDATE manager_projects SET state=? WHERE project=?')
+      .run(JSON.stringify(latest2), h.project.id)
+    h.tick()
+    const afterRecovery = errors.filter((line) => line.includes('"event":"manager_tick_error"'))
+    assert.equal(afterRecovery.length, 2)
+  } finally {
+    console.error = origError
+  }
+})
+
+test('redo_spec and redo_implementation close old PRs, mark rejected, reset steps with feedback, and open fresh PRs', async (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+  const calls = []
+  let nextPrNum = 20
+  let mainSha = 'a'.repeat(40)
+  const prBranches = new Map()
+  const remote = githubWorkspace(h.store.db, 'test/project', 'fixture', async (url, req) => {
+    const method = req.method ?? 'GET'
+    const body = req.body ? JSON.parse(req.body) : undefined
+    calls.push({ method, url, body })
+    if (url.endsWith('/user')) return Response.json({ id: 7, login: 'owner' })
+    if (url.endsWith('/repos/test/project')) {
+      return Response.json({ id: 8, full_name: 'test/project', default_branch: 'main' })
+    }
+    if (url.endsWith('/commits/main')) {
+      return Response.json({ sha: mainSha, commit: { tree: { sha: 'b'.repeat(40) } } })
+    }
+    if (method === 'POST' && url.endsWith('/issues')) {
+      return Response.json({ number: 12 })
+    }
+    if (method === 'POST' && url.endsWith('/git/trees')) {
+      return Response.json({ sha: 'c'.repeat(40) })
+    }
+    if (method === 'POST' && url.endsWith('/git/commits')) {
+      return Response.json({ sha: 'd'.repeat(40) })
+    }
+    if (method === 'POST' && url.endsWith('/git/refs')) {
+      return Response.json({ ref: body.ref })
+    }
+    if (method === 'POST' && url.endsWith('/pulls')) {
+      const num = nextPrNum++
+      prBranches.set(num, body.head)
+      return Response.json({ number: num })
+    }
+    if (method === 'GET' && /\/pulls\/(\d+)$/.test(url)) {
+      const num = Number(url.split('/').pop())
+      return Response.json({
+        number: num,
+        state: 'open',
+        merged: true,
+        merged_by: { type: 'User' },
+        merge_commit_sha: 'f'.repeat(40),
+        base: { ref: 'main', sha: 'a'.repeat(40) },
+        head: { sha: 'd'.repeat(40), ref: prBranches.get(num), repo: { full_name: 'test/project' } },
+      })
+    }
+    if (method === 'POST' && /\/issues\/(\d+)\/comments$/.test(url)) {
+      return Response.json({ id: 101, ...body })
+    }
+    if (method === 'PATCH' && /\/pulls\/(\d+)$/.test(url)) {
+      return Response.json({ number: Number(url.split('/').pop()), ...body })
+    }
+    return Response.json({})
+  })
+  const rooms = [
+    {
+      id: 'room-redo',
+      projectId: h.project.id,
+      kind: 'planning',
+      question: 'Redo PR test',
+      revealedPositions: [],
+      decision: { decisionId: 'dec-redo', outcome: 'accept', rationale: 'Accepted' },
+      issueIntents: [
+        {
+          intentId: 'intent-redo',
+          decisionId: 'dec-redo',
+          projectId: h.project.id,
+          roomId: 'room-redo',
+          title: 'Redo PR test',
+          summary: 'Verify PR redo flow',
+          status: 'queued_for_08',
+          createdAt: new Date(Date.UTC(2026, 4, 1, 11)).toISOString(),
+        },
+      ],
+    },
+  ]
+  h.options.planning.rooms = { getSnapshot: () => ({ rooms }) }
+  Object.assign(h.options, { deliveryStore: ds, delivery, github: remote })
+  h.store.db
+    .prepare('UPDATE project_intake SET goal=?, room_id=?, review_json=? WHERE project_id=?')
+    .run(
+      'Redo PR test',
+      'room-redo',
+      JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }),
+      h.project.id,
+    )
+  let currentChange = ''
+  h.options.answer = ({ stage, managerId }) => {
+    currentChange = 'goal-' + managerId
+    if (stage === 'manage') {
+      return JSON.stringify({
+        rationale: 'Spec then implement',
+        steps: [
+          {
+            id: 'spec-step',
+            action: 'spec',
+            binding: 'binding-architect',
+            instruction: 'Draft OpenSpec',
+            check: 'Valid OpenSpec',
+            depends: [],
+          },
+          {
+            id: 'impl-step',
+            action: 'implement',
+            binding: 'binding-backend',
+            instruction: 'Implement spec',
+            check: 'Tests pass',
+            depends: ['spec-step'],
+          },
+        ],
+      })
+    }
+    if (stage === 'spec') {
+      return JSON.stringify({
+        files: [
+          {
+            path: `openspec/changes/${currentChange}/proposal.md`,
+            content: '# Proposal\n\n## Why\nTest\n\n## What Changes\n- Redo\n\n## Impact\n- Tests\n',
+          },
+          { path: `openspec/changes/${currentChange}/design.md`, content: '# Design\n\nMinimal.\n' },
+          { path: `openspec/changes/${currentChange}/tasks.md`, content: '## 1. Tasks\n- [ ] 1.1 Done\n' },
+          {
+            path: `openspec/changes/${currentChange}/specs/calc/spec.md`,
+            content: '## ADDED Requirements\n\n### Requirement: Redo\nThe system SHALL allow redoing PRs.\n\n#### Scenario: Redone\n- **WHEN** owner clicks redo\n- **THEN** a new PR is opened\n',
+          },
+        ],
+      })
+    }
+    return JSON.stringify({ files: [{ path: 'src/redo.ts', content: 'export const ok = true\n' }] })
+  }
+
+  const m = h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Redo PR test' })
+  const pub = (stage, extra = {}) => {
+    const v = h.status()
+    return m.publish(
+      'local-owner',
+      {
+        stage,
+        projectId: h.project.id,
+        goal: v.goal.id,
+        provider: v.provider,
+        registry: v.registry,
+        revision: v.revision,
+        key: randomUUID(),
+        ...extra,
+      },
+      () => true,
+    )
+  }
+
+  h.tick()
+  await h.run() // manager
+  h.tick()
+  await pub('issue')
+  await h.run() // spec-step v1
+  h.tick()
+  await pub('spec') // PR #20
+  assert.equal(h.status().goal.links.specPrNumber, 20)
+
+  // Add 2 eligible approvals on PR #20 so it has peerReviewCheck === 'passed' before redo
+  const pr20 = ds.getPr('pr-20')
+  await delivery.registerPr({ ...pr20, ciPassed: true, ownerDecisionSatisfied: true })
+  for (const reviewerId of ['qa', 'security']) {
+    await delivery.submitVerdict('pr-20', {
+      ...pr20,
+      reviewerId,
+      role: reviewerId,
+      isIndependent: true,
+      isShadow: false,
+      isContributorOrAlias: false,
+      authorDelegate: false,
+      verdict: 'approve',
+      scopeChecked: 'Spec v1',
+      omissions: [],
+    })
+  }
+  assert.equal(ds.getPr('pr-20').eligibleApprovalCount, 2)
+  assert.equal(ds.getPr('pr-20').peerReviewCheck, 'passed')
+
+  // 1. Redo Spec PR #20 -> closes #20, marks rejected & invalidates approvals, resets spec-step, opens PR #21 on spec-r2
+  await pub('redo_spec', { feedback: 'Tighten error handling scope' })
+  assert.ok(calls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/20/comments')))
+  assert.ok(calls.some((c) => c.method === 'PATCH' && c.url.endsWith('/pulls/20') && c.body?.state === 'closed'))
+  const pr20AfterRedo = ds.getPr('pr-20')
+  assert.equal(pr20AfterRedo.mergeQueueStatus, 'rejected')
+  assert.equal(pr20AfterRedo.eligibleApprovalCount, 0)
+  assert.equal(pr20AfterRedo.peerReviewCheck, 'failed')
+  assert.ok(pr20AfterRedo.staleReason?.includes('Tighten error handling scope'))
+  const pr20Verdicts = ds.listVerdictsByPr('pr-20')
+  assert.equal(pr20Verdicts.length, 2)
+  for (const v of pr20Verdicts) {
+    assert.equal(v.eligible, false)
+    assert.ok(v.ineligibilityReason)
+  }
+  assert.equal(
+    validateDeliverySnapshot(delivery.getSnapshot({ projectId: h.project.id }), 'live'),
+    true,
+  )
+  assert.equal(h.status().goal.amendment.revision, 2)
+  assert.equal(h.status().goal.links.specPrNumber, undefined)
+
+  h.tick()
+  await h.run() // spec-step v2
+  h.tick()
+  await pub('spec') // PR #21
+  assert.equal(h.status().goal.links.specPrNumber, 21)
+  assert.ok(prBranches.get(21).endsWith('/spec-r2'))
+
+  // Merge spec PR #21 with CI + 2 approvals
+  const pr21 = ds.getPr('pr-21')
+  await delivery.registerPr({ ...pr21, ciPassed: true, ownerDecisionSatisfied: true })
+  for (const reviewerId of ['qa', 'security']) {
+    await delivery.submitVerdict('pr-21', {
+      ...pr21,
+      reviewerId,
+      role: reviewerId,
+      isIndependent: true,
+      isShadow: false,
+      isContributorOrAlias: false,
+      authorDelegate: false,
+      verdict: 'approve',
+      scopeChecked: 'Spec',
+      omissions: [],
+    })
+  }
+  await pub('verify')
+  assert.equal(ds.getTrace(currentChange).specApproved, true)
+  mainSha = 'f'.repeat(40)
+
+  // Dispatch and publish implementation PR #22
+  h.tick()
+  await h.run() // impl-step v1
+  h.tick()
+  await pub('implementation') // PR #22
+  assert.equal(h.status().goal.links.implPrNumber, 22)
+
+  // 2. Redo Implementation PR #22 -> closes #22, keeps spec approved, opens PR #23 on implementation-r2
+  await pub('redo_implementation', { feedback: 'Add missing unit test' })
+  assert.ok(calls.some((c) => c.method === 'PATCH' && c.url.endsWith('/pulls/22') && c.body?.state === 'closed'))
+  const pr22AfterRedo = ds.getPr('pr-22')
+  assert.equal(pr22AfterRedo.mergeQueueStatus, 'rejected')
+  assert.equal(pr22AfterRedo.eligibleApprovalCount, 0)
+  assert.equal(pr22AfterRedo.peerReviewCheck, 'failed')
+  assert.equal(
+    validateDeliverySnapshot(delivery.getSnapshot({ projectId: h.project.id }), 'live'),
+    true,
+  )
+  assert.equal(ds.getTrace(currentChange).specApproved, true)
+  assert.equal(h.status().goal.implRevision, 1)
+  assert.equal(h.status().goal.links.implPrNumber, undefined)
+
+  h.tick()
+  await h.run() // impl-step v2
+  assert.ok(h.submitted.at(-1).planning.evidence.includes('Add missing unit test'))
+  h.tick()
+  await pub('implementation') // PR #23
+  assert.equal(h.status().goal.links.implPrNumber, 23)
+  assert.ok(prBranches.get(23).endsWith('/implementation-r2-i1'))
+
+  // 3. Reject redo_spec once an implementation PR on the trace is merged
+  ds.updatePr({
+    ...ds.getPr('pr-23'),
+    mergeQueueStatus: 'merged',
+    mergedCommitSha: 'e'.repeat(40),
+    peerReviewCheck: 'passed',
+    ciPassed: true,
+  })
+  await assert.rejects(
+    () => pub('redo_spec', { feedback: 'Too late' }),
+    /Cannot redo spec after an implementation PR has already merged/,
+  )
+})
+
+test('delivery getSnapshot normalizes legacy stale PR rows with non-zero approvals', (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+  const nowIso = new Date(Date.UTC(2026, 4, 1, 12)).toISOString()
+  ds.insertTrace({
+    changeId: 'chg-legacy-stale',
+    projectId: h.project.id,
+    projectName: 'Test',
+    title: 'Legacy stale PR',
+    decisionId: 'dec-legacy',
+    parentIssueId: '#31',
+    parentIssueOpen: true,
+    stage: 'spec_pr',
+    riskTier: 'medium',
+    autonomyLevel: 2,
+    specApproved: false,
+    approvedSpecDigest: null,
+    prIds: ['pr-32'],
+    implementationPrsMerged: 0,
+    implementationPrsTotal: 1,
+    archiveCommitSha: null,
+    archivedOnce: false,
+    releaseReceiptId: null,
+    rollbackReceiptId: null,
+    shadowComparisonMode: false,
+    specDriftDetected: false,
+    updatedAt: nowIso,
+  })
+  ds.insertPr({
+    prId: 'pr-32',
+    changeId: 'chg-legacy-stale',
+    projectId: h.project.id,
+    kind: 'spec',
+    title: 'Legacy rejected PR',
+    headSha: 'a'.repeat(40),
+    baseSha: 'b'.repeat(40),
+    specDigest: 'sha256:legacy',
+    policyVersion: '14',
+    ciPassed: false,
+    peerReviewCheck: 'passed',
+    requiredApprovals: 2,
+    eligibleApprovalCount: 1,
+    unresolvedBlockers: [],
+    hasSecurityVeto: false,
+    ownerDecisionSatisfied: true,
+    mergeQueueStatus: 'rejected',
+    staleReason: 'Redo requested: old format',
+    mergedCommitSha: null,
+    updatedAt: nowIso,
+  })
+
+  const snap = delivery.getSnapshot({ projectId: h.project.id })
+  assert.equal(validateDeliverySnapshot(snap, 'live'), true)
+  assert.equal(snap.candidates[0].eligibleApprovalCount, 0)
+  assert.equal(snap.candidates[0].peerReviewCheck, 'failed')
+  assert.equal(snap.candidates[0].mergeQueueStatus, 'rejected')
+})
+
+test('archiveTrace allows archiving goal-* traces directly in Delivery once spec and impl PRs merge', async (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+  const nowIso = new Date(Date.UTC(2026, 4, 1, 12)).toISOString()
+  const changeId = 'goal-direct-archive'
+  ds.insertTrace({
+    changeId,
+    projectId: h.project.id,
+    projectName: 'Test',
+    title: 'Direct goal archive',
+    decisionId: 'dec-arch',
+    parentIssueId: '#41',
+    parentIssueOpen: true,
+    stage: 'merge_queue',
+    riskTier: 'medium',
+    autonomyLevel: 2,
+    specApproved: true,
+    approvedSpecDigest: 'sha256:arch',
+    prIds: ['pr-42'],
+    implementationPrsMerged: 1,
+    implementationPrsTotal: 1,
+    archiveCommitSha: null,
+    archivedOnce: false,
+    releaseReceiptId: null,
+    rollbackReceiptId: null,
+    shadowComparisonMode: false,
+    specDriftDetected: false,
+    updatedAt: nowIso,
+  })
+  const archived = await delivery.archiveTrace(changeId, {
+    actor: 'owner',
+    summary: 'Archived from Delivery UI',
+  })
+  assert.equal(archived.trace.archivedOnce, true)
+  assert.equal(archived.trace.stage, 'archived')
+  assert.equal(archived.trace.parentIssueOpen, false)
+  assert.equal(archived.receipt.kind, 'archived')
+  assert.equal(
+    validateDeliverySnapshot(delivery.getSnapshot({ projectId: h.project.id }), 'live'),
+    true,
+  )
+})
+
+test('syncIssueStatus reflects closed GitHub issues and warns before impl PRs merge', async (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  let issueState = 'closed'
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    adapter: {
+      publishCheck: (i) => ({ checkName: i.checkName, status: i.status, recordedAt: new Date().toISOString() }),
+      queueMerge: () => ({ queued: true, shadowOnly: false, mergedCommitSha: null, recordedAt: new Date().toISOString() }),
+      archiveCommit: () => ({ archiveCommitSha: 'arc', recordedAt: new Date().toISOString() }),
+      rollbackCommit: () => ({ rollbackCommitSha: 'rb', recordedAt: new Date().toISOString() }),
+      fetchIssueStatus: (parentIssueId) => ({
+        parentIssueId,
+        open: issueState === 'open',
+        state: issueState,
+        recordedAt: new Date().toISOString(),
+      }),
+    },
+  })
+  const nowIso = new Date(Date.UTC(2026, 4, 1, 12)).toISOString()
+  ds.insertTrace({
+    changeId: 'goal-issue-sync',
+    projectId: h.project.id,
+    projectName: 'Test',
+    title: 'Issue sync test',
+    decisionId: 'dec-sync',
+    parentIssueId: '#31',
+    parentIssueOpen: true,
+    stage: 'implementation_pr',
+    riskTier: 'medium',
+    autonomyLevel: 2,
+    specApproved: true,
+    approvedSpecDigest: 'sha256:sync',
+    prIds: [],
+    implementationPrsMerged: 0,
+    implementationPrsTotal: 1,
+    archiveCommitSha: null,
+    archivedOnce: false,
+    releaseReceiptId: null,
+    rollbackReceiptId: null,
+    shadowComparisonMode: false,
+    specDriftDetected: false,
+    updatedAt: nowIso,
+  })
+
+  // Closed on GitHub before impl PR merged -> warns and keeps parentIssueOpen=true for invariants
+  const early = await delivery.syncIssueStatus('goal-issue-sync')
+  assert.equal(early.changed, false)
+  assert.equal(early.trace.parentIssueOpen, true)
+  assert.match(early.warning ?? '', /0\/1 implementation PRs are merged/)
+  assert.equal(
+    validateDeliverySnapshot(delivery.getSnapshot({ projectId: h.project.id }), 'live'),
+    true,
+  )
+
+  // Once impl PRs merged -> updates parentIssueOpen to false
+  ds.updateTrace({ ...ds.getTrace('goal-issue-sync'), implementationPrsMerged: 1, stage: 'merge_queue' })
+  const closed = await delivery.syncIssueStatus('goal-issue-sync')
+  assert.equal(closed.changed, true)
+  assert.equal(closed.trace.parentIssueOpen, false)
+  assert.equal(closed.sync.state, 'closed')
+  assert.equal(
+    validateDeliverySnapshot(delivery.getSnapshot({ projectId: h.project.id }), 'live'),
+    true,
+  )
+
+  // Reopened on GitHub -> flips back to open
+  issueState = 'open'
+  const reopened = await delivery.syncIssueStatus('goal-issue-sync')
+  assert.equal(reopened.changed, true)
+  assert.equal(reopened.trace.parentIssueOpen, true)
+})
+
+test('automated floor-agent PR reviews select non-author Registry agents, parse verdicts, and submit them', async (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+
+  // Verdict parser tests
+  assert.deepEqual(
+    parseAgentPrVerdict('```json\n{"verdict":"approve","scopeChecked":"Checked spec","omissions":["e2e"]}\n```'),
+    { verdict: 'approve', scopeChecked: 'Checked spec', omissions: ['e2e'] },
+  )
+  assert.equal(parseAgentPrVerdict('not json at all'), null)
+  assert.equal(parseAgentPrVerdict('{"verdict":"invalid"}'), null)
+
+  const snapReg = h.options.registry.getSnapshot()
+  const nowIso = new Date(Date.UTC(2026, 4, 1, 12)).toISOString()
+  ds.insertTrace({
+    changeId: 'goal-auto-review',
+    projectId: h.project.id,
+    projectName: 'Test',
+    title: 'Auto review',
+    decisionId: 'dec-rev',
+    parentIssueId: '#55',
+    parentIssueOpen: true,
+    stage: 'spec_pr',
+    riskTier: 'medium',
+    autonomyLevel: 2,
+    specApproved: false,
+    approvedSpecDigest: null,
+    prIds: ['pr-56'],
+    implementationPrsMerged: 0,
+    implementationPrsTotal: 1,
+    archiveCommitSha: null,
+    archivedOnce: false,
+    releaseReceiptId: null,
+    rollbackReceiptId: null,
+    shadowComparisonMode: false,
+    specDriftDetected: false,
+    updatedAt: nowIso,
+  })
+  const pr = {
+    prId: 'pr-56',
+    changeId: 'goal-auto-review',
+    projectId: h.project.id,
+    kind: 'spec',
+    title: 'Spec PR for auto review',
+    headSha: 'a'.repeat(40),
+    baseSha: 'b'.repeat(40),
+    specDigest: 'sha256:rev',
+    policyVersion: '2',
+    ciPassed: true,
+    peerReviewCheck: 'pending',
+    requiredApprovals: 2,
+    eligibleApprovalCount: 0,
+    unresolvedBlockers: [],
+    hasSecurityVeto: false,
+    ownerDecisionSatisfied: true,
+    mergeQueueStatus: 'blocked',
+    staleReason: null,
+    mergedCommitSha: null,
+    updatedAt: nowIso,
+  }
+  ds.insertPr(pr)
+
+  const selected = selectEligibleFloorReviewers({
+    pr,
+    bindings: snapReg.bindings,
+    profiles: snapReg.profiles,
+    existingVerdicts: [],
+    authorBindingId: 'binding-architect',
+  })
+  assert.equal(selected.length, 2)
+  assert.ok(!selected.some((s) => s.bindingId === 'binding-architect'))
+
+  const reqRes = requestAgentPrReviews({
+    prId: 'pr-56',
+    deliveryStore: ds,
+    registryStore: h.options.registry,
+    supervisor: h.options.planning.supervisor,
+    ownerId: 'local-owner',
+    authorBindingId: 'binding-architect',
+  })
+  assert.equal(reqRes.dispatched.length, 2)
+  assert.equal(reqRes.alreadySatisfied, false)
+
+  for (const d of reqRes.dispatched) {
+    const ok = await completeAgentPrReview({
+      delivery,
+      registryStore: h.options.registry,
+      run: { runId: d.runId, bindingId: d.bindingId },
+      context: {
+        roomId: 'goal-auto-review',
+        role: d.reviewRole,
+        goal: 'Review',
+        evidence: [],
+        stage: 'pr_review',
+        prReview: {
+          prId: 'pr-56',
+          changeId: 'goal-auto-review',
+          kind: 'spec',
+          headSha: pr.headSha,
+          baseSha: pr.baseSha,
+          specDigest: pr.specDigest,
+          policyVersion: pr.policyVersion,
+          title: pr.title,
+          reviewerId: d.reviewerId,
+          reviewRole: d.reviewRole,
+        },
+      },
+      text: '{"verdict":"approve","scopeChecked":"Verified OpenSpec scenarios","omissions":[]}',
+      ownerId: 'local-owner',
+    })
+    assert.equal(ok, true)
+  }
+
+  const updated = ds.getPr('pr-56')
+  assert.equal(updated.eligibleApprovalCount, 2)
+  assert.equal(updated.peerReviewCheck, 'passed')
+  const verdicts = ds.listVerdictsByPr('pr-56')
+  assert.equal(verdicts.length, 2)
+  assert.deepEqual(
+    verdicts.map((v) => v.reviewerId).sort(),
+    reqRes.dispatched.map((d) => d.reviewerId).sort(),
+  )
+  assert.equal(
+    validateDeliverySnapshot(delivery.getSnapshot({ projectId: h.project.id }), 'live'),
+    true,
+  )
+})
+
+test('goal completes on next tick after direct Delivery archive and publish reports already archived', async (t) => {
+  const h = fixture(t, 2)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({
+    store: ds,
+    registryStore: h.options.registry,
+    allowDisposableAdapter: true,
+  })
+  const remote = {
+    issue: async () => 10,
+    publish: async (_t, stage) => ({
+      number: stage === 'spec' ? 11 : 12,
+      head: (stage === 'spec' ? 'a' : 'b').repeat(40),
+      base: 'c'.repeat(40),
+    }),
+    merged: async () => 'd'.repeat(40),
+    archive: async () => 'e'.repeat(40),
+  }
+  const rooms = [
+    {
+      id: 'room-arch',
+      projectId: h.project.id,
+      kind: 'planning',
+      question: 'Complete after archive',
+      revealedPositions: [],
+      decision: { decisionId: 'dec-arch-complete', outcome: 'accept', rationale: 'Accepted' },
+      issueIntents: [
+        {
+          intentId: 'intent-arch-complete',
+          decisionId: 'dec-arch-complete',
+          projectId: h.project.id,
+          roomId: 'room-arch',
+          title: 'Complete after archive',
+          summary: 'Archive directly in Delivery',
+          status: 'queued_for_08',
+          createdAt: new Date(Date.UTC(2026, 4, 1, 11)).toISOString(),
+        },
+      ],
+    },
+  ]
+  h.options.planning.rooms = { getSnapshot: () => ({ rooms }) }
+  Object.assign(h.options, { deliveryStore: ds, delivery, github: remote })
+  h.store.db
+    .prepare('UPDATE project_intake SET goal=?, room_id=?, review_json=? WHERE project_id=?')
+    .run(
+      'Complete after archive',
+      'room-arch',
+      JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }),
+      h.project.id,
+    )
+  let currentChange = ''
+  h.options.answer = ({ stage, managerId }) => {
+    currentChange = 'goal-' + managerId
+    if (stage === 'manage') {
+      return JSON.stringify({
+        rationale: 'Spec then implement',
+        steps: [
+          {
+            id: 'spec-step',
+            action: 'spec',
+            binding: 'binding-architect',
+            instruction: 'Draft spec',
+            check: 'Valid spec',
+            depends: [],
+          },
+          {
+            id: 'impl-step',
+            action: 'implement',
+            binding: 'binding-backend',
+            instruction: 'Implement',
+            check: 'Done',
+            depends: ['spec-step'],
+          },
+        ],
+      })
+    }
+    if (stage === 'spec') {
+      return JSON.stringify({
+        files: [
+          {
+            path: `openspec/changes/${currentChange}/proposal.md`,
+            content: '# Proposal\n',
+          },
+        ],
+      })
+    }
+    return JSON.stringify({ files: [{ path: 'src/done.ts', content: 'export const done = true\n' }] })
+  }
+
+  const m = h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+  h.cmd('start', { title: 'Complete after archive' })
+  const pub = (stage) => {
+    const v = h.status()
+    return m.publish(
+      'local-owner',
+      {
+        stage,
+        projectId: h.project.id,
+        goal: v.goal.id,
+        provider: v.provider,
+        registry: v.registry,
+        revision: v.revision,
+        key: randomUUID(),
+      },
+      () => true,
+    )
+  }
+
+  h.tick()
+  await h.run() // manage
+  h.tick()
+  await pub('issue')
+  await h.run() // spec-step
+  h.tick()
+  await pub('spec')
+
+  const nowIso = new Date(Date.UTC(2026, 4, 1, 12)).toISOString()
+  const pr11 = ds.getPr('pr-11')
+  await delivery.registerPr({ ...pr11, ciPassed: true, ownerDecisionSatisfied: true })
+  for (const reviewerId of ['qa', 'security']) {
+    await delivery.submitVerdict('pr-11', {
+      ...pr11,
+      reviewerId,
+      role: reviewerId,
+      isIndependent: true,
+      isShadow: false,
+      isContributorOrAlias: false,
+      authorDelegate: false,
+      verdict: 'approve',
+      scopeChecked: 'Spec',
+      omissions: [],
+    })
+  }
+  ds.updatePr({ ...ds.getPr('pr-11'), mergeQueueStatus: 'merged', mergedCommitSha: 'd'.repeat(40), updatedAt: nowIso })
+  ds.updateTrace({ ...ds.getTrace(currentChange), specApproved: true, approvedSpecDigest: pr11.specDigest, stage: 'implementation_pr', updatedAt: nowIso })
+
+  h.tick()
+  await h.run() // impl-step
+  h.tick()
+
+  // Simulate Delivery-side direct archive (no Rooms demo recorded)
+  const tr = ds.getTrace(currentChange)
+  ds.updateTrace({ ...tr, implementationPrsMerged: 1, stage: 'merge_queue', updatedAt: nowIso })
+  await delivery.archiveTrace(currentChange, { actor: 'owner', summary: 'Archived directly' })
+
+  // Before tick, publish('archive') should report "already archived" instead of "parent issue first"
+  await assert.rejects(() => pub('archive'), /already archived/)
+
+  // Next manager tick marks the goal completed
+  h.tick()
+  assert.equal(h.status().goal.status, 'completed')
+  assert.equal(h.status().goal.reason, 'Delivery verified. Release tracked separately.')
 })

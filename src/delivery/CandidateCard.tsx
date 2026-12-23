@@ -274,7 +274,7 @@ export function RecordVerdictForm({
     >
       <summary>
         <ShieldCheck aria-hidden="true" />
-        <span>Record review verdict</span>
+        <span>Manual verdict override</span>
         <ChevronRight className="delivery-summary-chevron" aria-hidden="true" />
       </summary>
       <form className="delivery-form" onSubmit={(e) => void handleSubmit(e)}>
@@ -309,7 +309,7 @@ export function RecordVerdictForm({
                 <option value="">Custom Reviewer ID…</option>
                 {reviewers.map((r) => (
                   <option key={r.bindingId} value={r.bindingId}>
-                    {r.displayName} · {r.role}
+                    {r.displayName} · {r.role} · {r.reviewerId}
                     {r.isShadow ? ' (shadow)' : ''}
                   </option>
                 ))}
@@ -334,7 +334,7 @@ export function RecordVerdictForm({
                 setSelectedBindingId('')
                 setReviewerId(e.target.value)
               }}
-              placeholder="bob-reviewer"
+              placeholder="Select a floor agent above or enter agent ID"
             />
           </label>
           <label className="delivery-field">
@@ -487,6 +487,9 @@ export function CandidateCard({
   feedback,
   onFeedback,
   onSyncCi,
+  onRequestAgentReviews,
+  humanMergeMeta,
+  onVerifyHumanMerge,
   runMutation,
   onQueueMerge,
 }: {
@@ -502,13 +505,45 @@ export function CandidateCard({
   feedback: CandidateFeedback | null
   onFeedback: (feedback: CandidateFeedback | null) => void
   onSyncCi?: (candidate: PullRequestCandidate) => void
+  onRequestAgentReviews?: (candidate: PullRequestCandidate) => void
+  humanMergeMeta?: { autonomyLevel: number; riskTier: string }
+  onVerifyHumanMerge?: (candidate: PullRequestCandidate) => void
   runMutation: MutationRunner
   onQueueMerge?: (candidate: PullRequestCandidate, mergeNow: boolean) => void
 }) {
+  const isRejected = candidate.mergeQueueStatus === 'rejected'
+  const isMerged = candidate.mergeQueueStatus === 'merged'
   const hasStaleVerdict = candidate.verdicts.some((v) =>
     isVerdictStale(candidate, v),
   )
   const isStale = candidate.staleReason !== null || hasStaleVerdict
+  const readyForHumanMerge =
+    candidate.ciPassed &&
+    candidate.peerReviewCheck === 'passed' &&
+    candidate.eligibleApprovalCount >= candidate.requiredApprovals &&
+    !candidate.hasSecurityVeto &&
+    !isStale &&
+    candidate.ownerDecisionSatisfied
+  const humanMergeGuidance = (() => {
+    if (!humanMergeMeta) return undefined
+    if (readyForHumanMerge) {
+      return `Ready for human merge (L${humanMergeMeta.autonomyLevel} · ${humanMergeMeta.riskTier} risk): merge this PR on GitHub, then click Verify human merge to reflect it here.`
+    }
+    const missing: string[] = []
+    if (candidate.eligibleApprovalCount < candidate.requiredApprovals) {
+      missing.push(
+        `${candidate.eligibleApprovalCount}/${candidate.requiredApprovals} independent approvals`,
+      )
+    }
+    if (!candidate.ciPassed) missing.push('passing CI')
+    if (!candidate.ownerDecisionSatisfied) missing.push('owner decision')
+    if (candidate.hasSecurityVeto) missing.push('security veto cleared')
+    if (isStale) missing.push('fresh review for current revision')
+    if (missing.length === 0) {
+      missing.push('all review checks passing')
+    }
+    return `Human merge required (L${humanMergeMeta.autonomyLevel} · ${humanMergeMeta.riskTier} risk): still need ${missing.join(' and ')} before Watchhouse can verify your GitHub merge.`
+  })()
   const prHref = githubPrUrl(repoSlug, candidate.prId)
   const hasCiFailureBlocker = candidate.unresolvedBlockers.some((b) =>
     /\bci\b.*fail/i.test(b),
@@ -658,10 +693,27 @@ export function CandidateCard({
       <div className="delivery-verdicts-group">
         <div className="delivery-line spread">
           <h4>Review verdicts ({candidate.verdicts.length})</h4>
-          <span className="muted">
-            Shadow, contributor, alias &amp; stale votes carry zero gate
+          <div className="delivery-line">
+            {live &&
+              !isMerged &&
+              !isRejected &&
+              candidate.eligibleApprovalCount < candidate.requiredApprovals &&
+              onRequestAgentReviews && (
+                <button
+                  type="button"
+                  className="btn delivery-btn-compact"
+                  disabled={busy}
+                  onClick={() => onRequestAgentReviews(candidate)}
+                >
+                  <ShieldCheck aria-hidden="true" />
+                  Request agent reviews
+                </button>
+              )}
+            <span className="muted">
+              Shadow, contributor, alias &amp; stale votes carry zero gate
             authority
           </span>
+          </div>
         </div>
         {candidate.verdicts.length === 0 ? (
           <p className="delivery-empty">No review verdicts recorded yet.</p>
@@ -677,7 +729,7 @@ export function CandidateCard({
             ))}
           </div>
         )}
-        {live && (
+        {live && !isRejected && !isMerged && (
           <RecordVerdictForm
             candidate={candidate}
             client={client}
@@ -727,14 +779,25 @@ export function CandidateCard({
         </div>
       )}
 
-      {live && (onSyncCi || onQueueMerge) && (
+      {live && !isMerged && !isRejected && humanMergeGuidance && (
+        <div className="delivery-banner delivery-banner-info" role="status">
+          <Clock3 aria-hidden="true" />
+          <div>
+            <p>{humanMergeGuidance}</p>
+          </div>
+        </div>
+      )}
+
+      {live && (onSyncCi || onQueueMerge || onVerifyHumanMerge) && (
         <div className="delivery-candidate-actions">
           <span className="muted">
-            {candidate.mergeQueueStatus === 'merged'
+            {isMerged
               ? candidate.mergedCommitSha
                 ? `Merged at ${shortSha(candidate.mergedCommitSha)}`
                 : 'Already merged'
-              : `Revision ${shortSha(candidate.headSha)}`}
+              : isRejected
+                ? 'Closed / superseded'
+                : `Revision ${shortSha(candidate.headSha)}`}
           </span>
           <div className="delivery-line">
             {onSyncCi && (
@@ -742,7 +805,7 @@ export function CandidateCard({
                 <button
                   type="button"
                   className="btn delivery-btn-compact"
-                  disabled={busy || syncing}
+                  disabled={busy || syncing || isRejected}
                   onClick={() => onSyncCi(candidate)}
                 >
                   <RefreshCw
@@ -757,32 +820,73 @@ export function CandidateCard({
                 />
               </span>
             )}
-            {onQueueMerge && (
+            {onVerifyHumanMerge && !isMerged && !isRejected ? (
               <>
+                {prHref && (
+                  <a
+                    href={prHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn delivery-btn-compact"
+                  >
+                    <ExternalLink aria-hidden="true" />
+                    Merge on GitHub
+                  </a>
+                )}
                 <button
                   type="button"
-                  className="btn delivery-btn-compact"
-                  disabled={busy || candidate.mergeQueueStatus === 'merged'}
-                  onClick={() => onQueueMerge(candidate, false)}
+                  className={
+                    readyForHumanMerge
+                      ? 'btn primary delivery-btn-compact'
+                      : 'btn delivery-btn-compact'
+                  }
+                  disabled={busy || !readyForHumanMerge}
+                  title={
+                    readyForHumanMerge
+                      ? 'Check GitHub and mark this PR as merged in Watchhouse'
+                      : humanMergeGuidance
+                  }
+                  onClick={() => onVerifyHumanMerge(candidate)}
                 >
-                  <GitMerge aria-hidden="true" />
-                  Queue merge
-                </button>
-                <button
-                  type="button"
-                  className="btn primary delivery-btn-compact"
-                  disabled={busy || candidate.mergeQueueStatus === 'merged'}
-                  onClick={() => onQueueMerge(candidate, true)}
-                >
-                  <GitMerge aria-hidden="true" />
-                  Merge now
+                  <CheckCircle2 aria-hidden="true" />
+                  Verify human merge
                 </button>
                 <HelpTip
-                  label="Queue merge vs Merge now help"
+                  label="Verify human merge help"
                   align="right"
-                  content="Queue merge adds this PR to the merge queue to land once checks clear. Merge now attempts an immediate merge once gates pass and asks for confirmation."
+                  content="At L0–L2 or medium/high risk, merge the PR yourself on GitHub after gates pass, then click Verify human merge so Watchhouse records the merge and advances the pipeline."
                 />
               </>
+            ) : (
+              onQueueMerge && (
+                <>
+                  <button
+                    type="button"
+                    className="btn delivery-btn-compact"
+                    disabled={busy || isMerged || isRejected}
+                    title={isRejected ? 'PR was closed and superseded' : undefined}
+                    onClick={() => onQueueMerge(candidate, false)}
+                  >
+                    <GitMerge aria-hidden="true" />
+                    Queue merge
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary delivery-btn-compact"
+                    disabled={busy || isMerged || isRejected}
+                    title={isRejected ? 'PR was closed and superseded' : undefined}
+                    onClick={() => onQueueMerge(candidate, true)}
+                  >
+                    <GitMerge aria-hidden="true" />
+                    Merge now
+                  </button>
+                  <HelpTip
+                    label="Queue merge vs Merge now help"
+                    align="right"
+                    content="Queue merge adds this PR to the merge queue to land once checks clear. Merge now attempts an immediate merge once gates pass and asks for confirmation."
+                  />
+                </>
+              )
             )}
           </div>
         </div>

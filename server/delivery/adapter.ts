@@ -83,12 +83,20 @@ export type FetchCheckStatusResult = {
   recordedAt: string
 }
 
+export type FetchIssueStatusResult = {
+  parentIssueId: string
+  open: boolean
+  state: 'open' | 'closed' | 'unknown'
+  recordedAt: string
+}
+
 export type MaybePromise<T> = T | Promise<T>
 
 export type DeliveryRepoAdapter = {
   publishCheck(input: PublishCheckInput): MaybePromise<PublishCheckResult>
   publishPrComment?(input: PublishPrCommentInput): MaybePromise<PublishPrCommentResult>
   fetchCheckStatus?(headSha: string): MaybePromise<FetchCheckStatusResult>
+  fetchIssueStatus?(parentIssueId: string): MaybePromise<FetchIssueStatusResult>
   queueMerge(input: QueueMergeInput): MaybePromise<QueueMergeResult>
   archiveCommit(input: ArchiveCommitInput): MaybePromise<ArchiveCommitResult>
   rollbackCommit(input: RollbackCommitInput): MaybePromise<RollbackCommitResult>
@@ -129,6 +137,14 @@ export function createDisposableRepoAdapter(
       return {
         commentId: `disp-cmt-${comments.length}`,
         url: null,
+        recordedAt: new Date(clock()).toISOString(),
+      }
+    },
+    fetchIssueStatus(parentIssueId) {
+      return {
+        parentIssueId,
+        open: true,
+        state: 'open',
         recordedAt: new Date(clock()).toISOString(),
       }
     },

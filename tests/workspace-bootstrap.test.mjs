@@ -213,8 +213,13 @@ test('inspectRepoSetup detects Python uv/venv, Node npm/pnpm, and extracts bound
   )
   const npmInfo = inspectRepoSetup(npmDir)
   assert.equal(npmInfo.detectedStack, 'Node (npm)')
-  assert.equal(npmInfo.proposedSetupCmd, 'npm ci --ignore-scripts')
+  assert.equal(npmInfo.proposedSetupCmd, 'npm install --ignore-scripts')
   assert.equal(npmInfo.testCmd, 'npm test')
+
+  writeFileSync(join(npmDir, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3 }), 'utf8')
+  const npmLockedInfo = inspectRepoSetup(npmDir)
+  assert.equal(npmLockedInfo.detectedStack, 'Node (npm)')
+  assert.equal(npmLockedInfo.proposedSetupCmd, 'npm ci --ignore-scripts')
 
   const pnpmDir = makeTempDir(t, 'wh-stack-pnpm-')
   writeFileSync(join(pnpmDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8')

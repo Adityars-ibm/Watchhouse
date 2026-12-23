@@ -17,7 +17,7 @@ import {
   Radio,
 } from 'lucide-react'
 import { Pixel } from '../office/presentation.tsx'
-import { APP_TABS, type AppTab } from './navigation.ts'
+import { APP_TABS, formatNavBadgeCount, type AppTab } from './navigation.ts'
 import { fixturesEnabled } from './auth.ts'
 import { OwnerAuthControl, type AuthStatus } from './OwnerAuth.tsx'
 
@@ -49,6 +49,7 @@ export type AppHeaderProps = {
   showFixtureSwitcher?: boolean
   inboxPendingCount?: number
   inboxCountsByProject?: Record<string, number>
+  tabCounts?: Partial<Record<AppTab, number>>
   authStatus: AuthStatus
   sessionEpoch: number
   onAuthStatusChange?: (status: AuthStatus) => void
@@ -101,6 +102,7 @@ export function AppHeader({
   showFixtureSwitcher,
   inboxPendingCount = 0,
   inboxCountsByProject,
+  tabCounts,
   authStatus,
   sessionEpoch,
   onAuthStatusChange,
@@ -530,22 +532,29 @@ export function AppHeader({
       <nav className="wh-app-nav" aria-label="Primary navigation">
         {APP_TABS.map((tab) => {
           const active = tab.id === activeTab
-          const showBadge = tab.id === 'inbox' && inboxPendingCount > 0
+          const badgeCount =
+            tabCounts?.[tab.id] ?? (tab.id === 'inbox' ? inboxPendingCount : 0)
+          const showBadge = badgeCount > 0
           return (
             <button
               key={tab.id}
               type="button"
               className="wh-app-tab"
               aria-current={active ? 'page' : undefined}
+              title={
+                showBadge
+                  ? `${tab.label} · ${badgeCount} needing attention`
+                  : undefined
+              }
               onClick={() => onSelectTab(tab.id)}
             >
               <span>{tab.label}</span>
               {showBadge && (
                 <span
                   className="wh-nav-badge"
-                  aria-label={`${inboxPendingCount} pending`}
+                  aria-label={`${badgeCount} needing attention`}
                 >
-                  {inboxPendingCount}
+                  {formatNavBadgeCount(badgeCount)}
                 </span>
               )}
             </button>

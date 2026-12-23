@@ -5,6 +5,7 @@ import {
   Archive,
   CheckCircle2,
   ChevronRight,
+  Clock3,
   ExternalLink,
   Eye,
   GitMerge,
@@ -590,6 +591,10 @@ export function TraceDetail({
   const [rollbackActor, setRollbackActor] = useState<'owner' | 'merge_service'>(
     'owner',
   )
+  const [issueSyncNotice, setIssueSyncNotice] = useState<{
+    kind: 'success' | 'warn' | 'info'
+    message: string
+  } | null>(null)
 
   const steps = traceTimelineSteps(trace, candidates)
   const multiPrOpen =
@@ -638,6 +643,31 @@ export function TraceDetail({
 
         <h2 id={`trace-title-${trace.changeId}`}>{trace.title}</h2>
 
+        {issueSyncNotice && (
+          <div
+            className={
+              'delivery-banner ' +
+              (issueSyncNotice.kind === 'warn'
+                ? 'delivery-banner-warn'
+                : issueSyncNotice.kind === 'info'
+                  ? 'delivery-banner-info'
+                  : 'delivery-banner-good')
+            }
+            role="status"
+          >
+            {issueSyncNotice.kind === 'warn' ? (
+              <AlertTriangle aria-hidden="true" />
+            ) : issueSyncNotice.kind === 'info' ? (
+              <Clock3 aria-hidden="true" />
+            ) : (
+              <CheckCircle2 aria-hidden="true" />
+            )}
+            <div>
+              <p>{issueSyncNotice.message}</p>
+            </div>
+          </div>
+        )}
+
         <dl className="delivery-meta-grid">
           <div>
             <dt>Change ID</dt>
@@ -664,6 +694,53 @@ export function TraceDetail({
                 <code className="delivery-mono">{trace.parentIssueId}</code>
               )}{' '}
               · {trace.parentIssueOpen ? 'Open' : 'Closed'}
+              {live && !trace.archivedOnce && (
+                <>
+                  {' '}
+                  <button
+                    type="button"
+                    className="btn delivery-btn-compact"
+                    disabled={busy}
+                    onClick={() => {
+                      setIssueSyncNotice(null)
+                      let nextNotice: {
+                        kind: 'success' | 'warn' | 'info'
+                        message: string
+                      } | null = null
+                      void runMutation(
+                        async (signal) => {
+                          const res = await client.syncIssue(trace.changeId, signal)
+                          if (res.warning) {
+                            nextNotice = { kind: 'warn', message: res.warning }
+                          } else if (res.sync.state === 'closed') {
+                            nextNotice = {
+                              kind: 'success',
+                              message: `Parent issue ${trace.parentIssueId} synced: closed.`,
+                            }
+                          } else if (res.sync.state === 'open') {
+                            nextNotice = {
+                              kind: 'info',
+                              message: `Parent issue ${trace.parentIssueId} synced: open.`,
+                            }
+                          } else {
+                            nextNotice = {
+                              kind: 'warn',
+                              message: `Parent issue ${trace.parentIssueId} status is unknown.`,
+                            }
+                          }
+                        },
+                        { selectChangeId: trace.changeId },
+                      ).then((ok) => {
+                        if (ok && nextNotice) {
+                          setIssueSyncNotice(nextNotice)
+                        }
+                      })
+                    }}
+                  >
+                    Sync issue
+                  </button>
+                </>
+              )}
             </dd>
           </div>
           <div>
@@ -900,39 +977,60 @@ export function TraceDetail({
         </section>
       )}
 
-      {candidates.map((candidate) => (
-        <CandidateCard
-          key={candidate.prId}
-          candidate={candidate}
-          repoSlug={repoSlug}
-          reviewers={reviewers}
-          agentNames={agentNames}
-          live={live}
-          client={client}
-          busy={busy}
-          syncing={syncingPrId === candidate.prId}
-          ciSync={ciSyncByPr[candidate.prId]}
-          feedback={candidateFeedback[candidate.prId] ?? null}
-          onFeedback={(fb) => onCandidateFeedback(candidate.prId, fb)}
-          onSyncCi={live ? onSyncCi : undefined}
-          runMutation={runMutation}
-          onQueueMerge={
-            live
-              ? (cand, mergeNow) => {
-                  const execute = () => {
+      {(() => {
+        const requiresHumanMerge =
+          trace.changeId.startsWith('goal-') &&
+          (trace.autonomyLevel < 3 || trace.riskTier !== 'low')
+        const humanMergeMeta = requiresHumanMerge
+          ? { autonomyLevel: trace.autonomyLevel, riskTier: trace.riskTier }
+          : undefined
+        return candidates.map((candidate) => (
+          <CandidateCard
+            key={candidate.prId}
+            candidate={candidate}
+            repoSlug={repoSlug}
+            reviewers={reviewers}
+            agentNames={agentNames}
+            live={live}
+            client={client}
+            busy={busy}
+            syncing={syncingPrId === candidate.prId}
+            ciSync={ciSyncByPr[candidate.prId]}
+            feedback={candidateFeedback[candidate.prId] ?? null}
+            onFeedback={(fb) => onCandidateFeedback(candidate.prId, fb)}
+            onSyncCi={live ? onSyncCi : undefined}
+            onRequestAgentReviews={
+              live
+                ? (cand) => {
                     onCandidateFeedback(cand.prId, null)
-                    const payload: Record<string, unknown> = {
-                      actor: 'merge_service',
-                      mergeNow,
-                      headSha: cand.headSha,
-                      baseSha: cand.baseSha,
-                      specDigest: cand.specDigest,
-                      policyVersion: cand.policyVersion,
-                      idempotencyKey: makeIdempotencyKey(),
-                    }
+                    void client
+                      .requestAgentReviews(cand.prId, new AbortController().signal)
+                      .then((res) => {
+                        onCandidateFeedback(cand.prId, {
+                          kind: res.dispatched.length > 0 ? 'info' : res.alreadySatisfied ? 'success' : 'warn',
+                          message: res.message,
+                        })
+                      })
+                      .catch((err) => {
+                        onCandidateFeedback(cand.prId, {
+                          kind: 'error',
+                          message:
+                            err instanceof Error
+                              ? err.message
+                              : 'Failed to request floor-agent reviews.',
+                        })
+                      })
+                  }
+                : undefined
+            }
+            humanMergeMeta={humanMergeMeta}
+            onVerifyHumanMerge={
+              live && requiresHumanMerge
+                ? (cand) => {
+                    onCandidateFeedback(cand.prId, null)
                     void runMutation(
                       async (signal) => {
-                        await client.queueMerge(cand.prId, payload, signal)
+                        await client.verifyHumanMerge(trace.projectId, trace.changeId, signal)
                       },
                       {
                         selectChangeId: trace.changeId,
@@ -946,34 +1044,73 @@ export function TraceDetail({
                       if (ok) {
                         onCandidateFeedback(cand.prId, {
                           kind: 'success',
-                          message: mergeNow
-                            ? `Merged ${cand.prId} (or recorded shadow verdict if shadow mode is enabled).`
-                            : `Queued merge for ${cand.prId}.`,
+                          message: `Verified human merge for ${cand.prId}.`,
                         })
                       }
                     })
                   }
-                  if (mergeNow) {
-                    requestConfirm({
-                      title: 'Merge PR now?',
-                      description:
-                        'This attempts an immediate merge for this pull request if all delivery gates pass.',
-                      confirmLabel: 'Merge now',
-                      details: [
-                        { label: 'PR', value: cand.prId },
-                        { label: 'Title', value: cand.title },
-                        { label: 'Head SHA', value: shortSha(cand.headSha) },
-                      ],
-                      onConfirm: execute,
-                    })
-                  } else {
-                    execute()
+                : undefined
+            }
+            runMutation={runMutation}
+            onQueueMerge={
+              live
+                ? (cand, mergeNow) => {
+                    const execute = () => {
+                      onCandidateFeedback(cand.prId, null)
+                      const payload: Record<string, unknown> = {
+                        actor: 'merge_service',
+                        mergeNow,
+                        headSha: cand.headSha,
+                        baseSha: cand.baseSha,
+                        specDigest: cand.specDigest,
+                        policyVersion: cand.policyVersion,
+                        idempotencyKey: makeIdempotencyKey(),
+                      }
+                      void runMutation(
+                        async (signal) => {
+                          await client.queueMerge(cand.prId, payload, signal)
+                        },
+                        {
+                          selectChangeId: trace.changeId,
+                          onError: (message) =>
+                            onCandidateFeedback(cand.prId, {
+                              kind: 'error',
+                              message,
+                            }),
+                        },
+                      ).then((ok) => {
+                        if (ok) {
+                          onCandidateFeedback(cand.prId, {
+                            kind: 'success',
+                            message: mergeNow
+                              ? `Merged ${cand.prId} (or recorded shadow verdict if shadow mode is enabled).`
+                              : `Queued merge for ${cand.prId}.`,
+                          })
+                        }
+                      })
+                    }
+                    if (mergeNow) {
+                      requestConfirm({
+                        title: 'Merge PR now?',
+                        description:
+                          'This attempts an immediate merge for this pull request if all delivery gates pass.',
+                        confirmLabel: 'Merge now',
+                        details: [
+                          { label: 'PR', value: cand.prId },
+                          { label: 'Title', value: cand.title },
+                          { label: 'Head SHA', value: shortSha(cand.headSha) },
+                        ],
+                        onConfirm: execute,
+                      })
+                    } else {
+                      execute()
+                    }
                   }
-                }
-              : undefined
-          }
-        />
-      ))}
+                : undefined
+            }
+          />
+        ))
+      })()}
 
       <ReceiptList receipts={receipts} />
     </article>

@@ -37,7 +37,7 @@ export const defaults: Policy = {
   cooldownMinutes: 60,
   dailyAt: '09:00',
   timezone: 'UTC',
-  spend: 0.1,
+  spend: 1,
   tokens: 2000,
 }
 export const grants = {
@@ -102,6 +102,8 @@ export type Step = {
   attempt?: number
   run?: string
   output?: string
+  runState?: string
+  error?: string
 }
 export type GoalLinks = {
   repo?: string
@@ -111,6 +113,29 @@ export type GoalLinks = {
   specPrUrl?: string
   implPrNumber?: number
   implPrUrl?: string
+}
+export type IssueReview = {
+  status: 'satisfied' | 'dissatisfied' | 'revised' | 'replaced'
+  issueNumber: number
+  previousIssueNumber?: number
+  feedback?: string
+  reviewedAt: string
+}
+export type IssueRevision = {
+  id: string
+  issueNumber: number
+  mode: 'modify' | 'replace'
+  feedback: string
+  status: 'drafting' | 'ready' | 'applied' | 'failed'
+  run?: string
+  draft?: {
+    title: string
+    summary: string
+    details?: string
+  }
+  error?: string
+  requestedAt: string
+  updatedAt: string
 }
 export type Goal = {
   provider: import('./onboarding-v1.ts').RuntimeProvider
@@ -136,6 +161,10 @@ export type Goal = {
   rationale?: string
   created: number
   links?: GoalLinks
+  issueReview?: IssueReview
+  issueRevision?: IssueRevision
+  implRevision?: number
+  implFeedback?: string[]
 }
 export type ManagerView = {
   provider: Goal['provider']
@@ -152,4 +181,5 @@ export type ManagerView = {
   tokens: number
   events: string[]
   frozen: boolean
+  githubConfigured?: boolean
 }

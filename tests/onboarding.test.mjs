@@ -1198,3 +1198,71 @@ test('dynamic GitHub repo add/create validates input, persists across restarts, 
   await req(cookie3, 'github/repos', { action: 'add', repo: 'Acme/Added' }, 422)
   await req(cookie3, 'github/repos', { action: 'create', name: 'no-token' }, 422)
 })
+
+test('declined planning room stays in history and allows starting a follow-up planning room', async (t) => {
+  const h = harness()
+  t.after(() => h.store.close())
+  const { projectId } = await h.save()
+  assign(h, projectId)
+  const { projects, profiles, bindings, revision: expectedRevision } = h.registry.getSnapshot()
+  Object.assign(projects[0].limits, {
+    maxTokens: 0,
+    maxSpendUsd: 0,
+    allowedActions: ['observe', 'plan'],
+  })
+  h.registry.apply({
+    projects,
+    profiles,
+    bindings,
+    expectedRevision,
+    idempotencyKey: 'allow-plan',
+  })
+  h.planning.useReply = () => true
+
+  const startMeeting = (goal) =>
+    h.call('meeting', {
+      projectId,
+      revision: h.store.getRevision(),
+      goal,
+      idempotencyKey: crypto.randomUUID(),
+      confirmed: true,
+    })
+
+  const { roomId: firstRoomId } = await startMeeting('Initial planning goal')
+  assert.equal((await h.call('portfolio')).projects[0].meeting.roomId, firstRoomId)
+
+  // Complete both blind round-1 runs, reveal, and decline
+  const finish = async () => {
+    const { run } = await h.supervisor.claimAndExecuteNext('test-worker')
+    await h.supervisor.executeRunCommand(run.runId, {
+      command: 'reconcile',
+      reason: 'test',
+      idempotencyKey: crypto.randomUUID(),
+    })
+  }
+  await finish()
+  await finish()
+  h.rooms.revealRound(firstRoomId)
+  h.rooms.recordDecision(firstRoomId, {
+    outcome: 'decline',
+    rationale: 'Missing repository checkout',
+    dissent: [],
+    actionItems: [],
+    idempotencyKey: 'decline-first-room',
+  })
+
+  // Portfolio clears active meeting roomId after decline
+  assert.equal((await h.call('portfolio')).projects[0].meeting.roomId, null)
+
+  // Starting a new meeting creates a distinct follow-up planning room while preserving the declined room
+  const { roomId: secondRoomId } = await startMeeting('Retry after cloning repository')
+  assert.notEqual(secondRoomId, firstRoomId)
+
+  const allRooms = h.rooms.getSnapshot().rooms
+  assert.equal(allRooms.length, 2)
+  const declinedRoom = allRooms.find((r) => r.id === firstRoomId)
+  const followUpRoom = allRooms.find((r) => r.id === secondRoomId)
+  assert.equal(declinedRoom?.decision?.outcome, 'decline')
+  assert.equal(followUpRoom?.title, 'Follow-up planning meeting')
+  assert.equal(followUpRoom?.question, 'Retry after cloning repository')
+})

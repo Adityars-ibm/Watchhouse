@@ -499,3 +499,91 @@ export function compactFloor(canvas: HTMLCanvasElement) {
   for (const y of [127, 277])
     ctx.drawImage(source, 80, 139, 320, 23, 0, y, 320, 23)
 }
+
+export function christmasBeaver(c: HTMLCanvasElement) {
+  const r = pen(c, 22, 26)
+  const palette: Record<string, string> = {
+    x: '#4b281f',
+    o: '#e78135',
+    y: '#ffb849',
+    a: '#ffcf78',
+    b: '#211820',
+    w: '#fff3d7',
+    s: '#a65028',
+    r: '#e5484d',
+    d: '#b83238',
+    f: '#fff5e6',
+    g: '#d9d0c1',
+  }
+  ;[
+    '        rrrrr         ',
+    '       rrrrrdrff      ',
+    '      rrrrrrddff      ',
+    '     rrrrrrrrd        ',
+    '    ffffffffff        ',
+    '   fgffffffffgf       ',
+    '  xxxx          xxxx  ',
+    ' xoyyoxxxxxxxxxxoyyox ',
+    ' xyssoyyyyyyyyyyossyx ',
+    ' xysoyyyyyyyyyyyyosyx ',
+    ' xoyyyyyyyyyyyyyyyyox ',
+    '  xyyyyyyyyyyyyyyyyx  ',
+    ' xoyyyayyyyyyyayyyyox ',
+    ' xyyybbbyyyyyybbbyyyx ',
+    ' xyyywbbyyyyyywbbyyyx ',
+    ' xoyybbbyyyyyybbbyyox ',
+    ' xooyyaaabbbbaaayysox ',
+    ' xssoaaaabbbbaaaaossx ',
+    ' xsoaaaaaabbaaaaaaosx ',
+    ' xsoaaabbabbabbaaaosx ',
+    '  xsoaaaabbbbaaaaosx  ',
+    '   xsooaawwawwaoosx   ',
+    '    xssoswwswwossx    ',
+    '      xxxwwxwwxx      ',
+    '         xxxxxx       ',
+  ].forEach((row, y) =>
+    [...row].forEach((p, x) => {
+      if (palette[p]) r(x, y + 1, 1, 1, palette[p])
+    }),
+  )
+}
+
+export function christmasTree(c: HTMLCanvasElement) {
+  const r = pen(c, 16, 20)
+  const palette: Record<string, string> = {
+    s: '#ffe79a',
+    g: '#ffbf5c',
+    l: '#57dfa0',
+    m: '#359663',
+    d: '#256d49',
+    r: '#f05c64',
+    b: '#80bbff',
+    t: '#7a4a2b',
+    u: '#5a331c',
+  }
+  ;[
+    '       s        ',
+    '      gsg       ',
+    '       m        ',
+    '      lmd       ',
+    '     mrmmd      ',
+    '    lmmbmmdd    ',
+    '     mmgmd      ',
+    '    lmrmmmd     ',
+    '   lmmmmlmdd    ',
+    '  mmdmmgbmmdd   ',
+    '    mmrmmmd     ',
+    '   lmmmmmmdd    ',
+    '  lmbmmlmrmdd   ',
+    ' mmmmmmmmgmmdd  ',
+    'dmmrmmlmmmmmmdd ',
+    ' ddddddddddddd  ',
+    '      tuu       ',
+    '      tuu       ',
+    '      uuu       ',
+  ].forEach((row, y) =>
+    [...row].forEach((p, x) => {
+      if (palette[p]) r(x, y + 1, 1, 1, palette[p])
+    }),
+  )
+}

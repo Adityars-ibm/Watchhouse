@@ -9,6 +9,7 @@ import {
   type Step,
   type ManagerView,
 } from '../../contracts/manager-v1.ts'
+import type { DesignRoomView } from '../../contracts/rooms-v1.ts'
 import type { RegistryStore } from '../store/sqlite-store.ts'
 import type { RegistryService } from '../registry/service.ts'
 import type { ResearchService } from '../research/service.ts'
@@ -20,7 +21,7 @@ import { check, clean, parsePlan, shortenTitle, unattended, validate, occurrence
 import { sanitizeSummary } from '../runs/validation.ts'
 import { formatLogError, logError, logInfo } from '../logger.ts'
 import type { PlanningContext } from '../runs/provider.ts'
-import type { githubWorkspace } from './github.ts'
+import { parseFileProposalJson, type githubWorkspace } from './github.ts'
 import type { DeliveryStore } from '../store/delivery-store.ts'
 import { demoState, version, verified, recordHumanMerge } from './delivery.ts'
 import { validateGitHubRepo } from '../delivery/github-adapter.ts'
@@ -44,6 +45,12 @@ type Options = {
   clock?: () => number
   runtime?: () => Goal['provider']
   ledger?: LedgerService
+  onPrPublished?: (params: {
+    prId: string
+    projectId: string
+    authorBindingId?: string
+    evidence?: string[]
+  }) => void
 }
 type State = {
   scheduleProvider?: Goal['provider']
@@ -76,6 +83,13 @@ export function defaultPolicyForProject(project?: {
 }): Policy {
   const base = structuredClone(defaults)
   if (!project) return base
+  if (
+    Number.isFinite(project.limits.maxSpendUsd) &&
+    project.limits.maxSpendUsd > 0 &&
+    project.limits.maxSpendUsd < base.spend
+  ) {
+    base.spend = project.limits.maxSpendUsd
+  }
   if (project.autonomyLevel === 4) {
     const hasFiniteCaps =
       Number.isFinite(project.limits.maxSpendUsd) &&
@@ -219,9 +233,41 @@ export function createManager(o: Options) {
       ],
     }
   }
+  function parseIssueRevisionJson(raw: string): {
+    title: string
+    summary: string
+    details?: string
+  } {
+    const cleaned = raw
+      .trim()
+      .replace(/^\x60{3}(?:json)?\s*\n/i, '')
+      .replace(/\n\x60{3}$/, '')
+      .trim()
+    let data: unknown
+    try {
+      data = JSON.parse(cleaned)
+    } catch {
+      check(
+        false,
+        'Issue revision output is not valid JSON (expected {"title":"...","summary":"...","details":"..."}).',
+      )
+    }
+    const obj = data as { title?: unknown; summary?: unknown; details?: unknown } | null
+    const title = clean(obj?.title, 200, 'Revised issue title')
+    const summary = clean(obj?.summary, 1500, 'Revised issue summary')
+    let details: string | undefined
+    if (typeof obj?.details === 'string' && obj.details.trim()) {
+      details = clean(obj.details, 6000, 'Revised issue details')
+    }
+    return { title, summary, ...(details ? { details } : {}) }
+  }
   function result(id: string, goal: string, run: string, text: string) {
     const g = load(id).goal
-    if (g?.id !== goal || !g.steps.some((t) => t.run === run)) return
+    if (
+      g?.id !== goal ||
+      (!g.steps.some((t) => t.run === run) && g.issueRevision?.run !== run)
+    )
+      return
     const value = text
       .trim()
       .replace(/^\x60{3}(?:json|markdown|diff)?\s*/i, '')
@@ -284,10 +330,21 @@ export function createManager(o: Options) {
         !g ||
         g.id !== ctx.managerId ||
         g.registry !== c.reg.revision ||
-        g.status !== 'active' ||
+        (ctx.stage === 'issue_revision'
+          ? g.status !== 'active' && g.status !== 'paused'
+          : g.status !== 'active') ||
         g.mode !== s.policy.mode
       )
         return false
+      if (ctx.stage === 'issue_revision') {
+        const binding = c.team.find((x) => x.bindingId === g.steps[0]?.binding)
+        return (
+          g.issueRevision?.run === run &&
+          Boolean(binding) &&
+          permission(c.project, s.policy, 'manage', clock(), binding, 'issue_revision').rule !==
+            'disabled'
+        )
+      }
       const t = g.steps.find((t) => t.run === run)
       if (t && (t.action === 'implement' || t.action === 'review')) {
         const list = rooms.getSnapshot({ projectId: id, ownerId }).rooms
@@ -354,6 +411,52 @@ export function createManager(o: Options) {
     s.cycles++
     s.next = now + p.cooldownMinutes * 60000
   }
+  function stepFailureDetail(c: Context, g: Goal, t: Step): string {
+    if (!t.run) return ''
+    const runRecord = c.runs.runs.find((x) => x.projectId === c.id && x.runId === t.run)
+    let detail = runRecord?.blocker?.trim() || runRecord?.handoffSummary?.trim() || ''
+    if (!detail) {
+      const row = db
+        .prepare('SELECT error FROM manager_results WHERE project=? AND goal=? AND run=?')
+        .get(c.id, g.id, t.run)
+      if (row?.error) detail = String(row.error).trim()
+    }
+    return detail ? sanitizeSummary(detail, 280) : ''
+  }
+  function adoptPriorGoalTrace(
+    c: Context,
+    g: Goal,
+    acceptedRoom: DesignRoomView | undefined,
+  ) {
+    const ds = o.deliveryStore
+    if (
+      !ds?.rebindTraceChangeId ||
+      !acceptedRoom ||
+      acceptedRoom.projectId !== c.id ||
+      acceptedRoom.decision?.outcome !== 'accept'
+    )
+      return
+    const targetChange = 'goal-' + g.id
+    if (ds.getTrace(targetChange)) return
+    const existing = delivery
+      .getSnapshot({ projectId: c.id })
+      .traces.find(
+        (t) =>
+          t.projectId === c.id &&
+          t.decisionId === acceptedRoom.decision!.decisionId &&
+          t.changeId !== targetChange &&
+          t.changeId.startsWith('goal-') &&
+          !t.archivedOnce &&
+          t.stage !== 'rolled_back' &&
+          t.prIds.length === 0,
+      )
+    if (!existing) return
+    ds.rebindTraceChangeId(
+      existing.changeId,
+      targetChange,
+      new Date(clock()).toISOString(),
+    )
+  }
   function advance(c: Context, s: State) {
     if (terminal(s.goal)) trigger(c, s)
     const g = s.goal
@@ -378,14 +481,42 @@ export function createManager(o: Options) {
     )
     g.pending = undefined
     g.reason = g.provider === 'bob' ? 'Waiting for Bob Shell' : 'Waiting for DAM'
+    for (const t of g.steps.filter(
+      (t) => (t.action === 'spec' || t.action === 'implement') && t.output,
+    )) {
+      try {
+        parseFileProposalJson(t.output!)
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : ''
+        const safe = detail ? sanitizeSummary(detail, 240) : 'Expected valid JSON file proposal.'
+        t.output = undefined
+        if (t.run) {
+          db.prepare('UPDATE manager_results SET error=? WHERE project=? AND goal=? AND run=?').run(
+            safe,
+            id,
+            g.id,
+            t.run,
+          )
+        }
+        g.status = 'paused'
+        g.reason = `Invalid ${t.action} output: ${safe}`
+        return
+      }
+    }
     for (const t of g.steps.filter((t) => t.run && !t.output)) {
       const state = status(t.run!)
       if (state === 'cancelled' || state === 'failed') {
         g.status = 'paused'
-        g.reason = t.id + ' ' + state
+        const detail = stepFailureDetail(c, g, t)
+        g.reason = detail ? `${t.id} ${state}: ${detail}` : `${t.id} ${state}`
         return
       }
       if (state !== 'completed') {
+        if (state === 'blocked') {
+          const detail = stepFailureDetail(c, g, t)
+          g.reason = detail ? `${t.id} · blocked: ${detail}` : `${t.id} · blocked`
+          continue
+        }
         g.reason = t.id + ' · ' + (state ?? 'reconcile in Runs')
         continue
       }
@@ -442,6 +573,23 @@ export function createManager(o: Options) {
               : 'Invalid manager plan. Review the team and goal.'
           return
         }
+      } else if (t.action === 'spec' || t.action === 'implement') {
+        try {
+          parseFileProposalJson(output)
+          t.output = output
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : ''
+          const safe = detail ? sanitizeSummary(detail, 240) : 'Expected valid JSON file proposal.'
+          db.prepare('UPDATE manager_results SET error=? WHERE project=? AND goal=? AND run=?').run(
+            safe,
+            id,
+            g.id,
+            t.run!,
+          )
+          g.status = 'paused'
+          g.reason = `Invalid ${t.action} output: ${safe}`
+          return
+        }
       } else t.output = output
     }
     const grouped = g.steps.some((t) => t.action === 'spec')
@@ -455,6 +603,9 @@ export function createManager(o: Options) {
             r.kind === 'planning' &&
             r.question === g.title,
         )
+    if (g.room) {
+      adoptPriorGoalTrace(c, g, room())
+    }
     const trace = () =>
       verified(
         delivery.getSnapshot({ projectId: id }),
@@ -468,8 +619,29 @@ export function createManager(o: Options) {
       if (grouped) {
         const evidence = trace()
         if (!evidence.done) {
-          g.reason = evidence.reason
-          return
+          const deliverySnap = delivery.getSnapshot({ projectId: id })
+          const archivedTrace = deliverySnap.traces.find(
+            (t) =>
+              t.changeId === 'goal-' + g.id &&
+              t.projectId === id &&
+              t.archivedOnce &&
+              t.stage === 'archived' &&
+              !t.parentIssueOpen &&
+              Boolean(t.archiveCommitSha) &&
+              t.specApproved &&
+              t.implementationPrsMerged >= t.implementationPrsTotal,
+          )
+          const hasArchiveReceipt = Boolean(
+            archivedTrace &&
+              deliverySnap.receipts.some(
+                (r) => r.changeId === archivedTrace.changeId && r.kind === 'archived',
+              ),
+          )
+          const hasPendingDemo = demos(id, g).pending.length > 0
+          if (!archivedTrace || !hasArchiveReceipt || hasPendingDemo) {
+            g.reason = evidence.reason
+            return
+          }
         }
       }
       const run = runs.runs.find((r) => r.runId === g.steps[0].run)!
@@ -516,6 +688,7 @@ export function createManager(o: Options) {
         if (!g.room && c.intake.room_id && c.intake.goal === g.title) {
           g.room = String(c.intake.room_id)
           if (room()?.decision?.outcome !== 'accept') g.room = undefined
+          else adoptPriorGoalTrace(c, g, room())
         }
         if (!g.room) {
           g.reason = 'Approve a planning meeting with the manager and researcher.'
@@ -615,6 +788,11 @@ export function createManager(o: Options) {
       }
       if (t.action === 'spec' || t.action === 'implement')
         evidence.push('OpenSpec change ID: goal-' + g.id)
+      if (t.action === 'implement' && g.implFeedback?.length)
+        evidence.push(
+          'Revise the implementation using owner PR redo feedback:',
+          ...g.implFeedback,
+        )
       const profile = reg.profiles.find((p) => p.id === binding.profileId)
       check(profile, 'Agent profile missing.')
       evidence.push(
@@ -664,7 +842,10 @@ export function createManager(o: Options) {
             t.id +
             '-' +
             (t.attempt ?? 0) +
-            (g.amendment ? '-r' + g.amendment.revision : ''),
+            (g.amendment ? '-r' + g.amendment.revision : '') +
+            (g.implRevision && (t.action === 'implement' || t.action === 'review')
+              ? '-ir' + g.implRevision
+              : ''),
         },
         ownerId,
         {
@@ -753,6 +934,45 @@ export function createManager(o: Options) {
     g.pending = undefined
     g.request = undefined
   }
+  function reconcileIssueRevision(c: Context, s: State) {
+    const g = s.goal
+    const rev = g?.issueRevision
+    if (!g || !rev || rev.status !== 'drafting' || !rev.run) return
+    const runRecord = c.runs.runs.find((x) => x.projectId === c.id && x.runId === rev.run)
+    if (!runRecord) return
+    const nowIso = new Date(clock()).toISOString()
+    if (runRecord.state === 'failed' || runRecord.state === 'cancelled') {
+      const detail =
+        runRecord.blocker?.trim() || runRecord.handoffSummary?.trim() || runRecord.state
+      rev.status = 'failed'
+      rev.error = sanitizeSummary(detail, 280)
+      rev.updatedAt = nowIso
+      return
+    }
+    if (runRecord.state !== 'completed') return
+    const row = db
+      .prepare('SELECT output,error FROM manager_results WHERE project=? AND goal=? AND run=?')
+      .get(c.id, g.id, rev.run)
+    if (!row?.output) {
+      rev.status = 'failed'
+      rev.error = String(row?.error ?? 'Issue revision returned no usable output.')
+      rev.updatedAt = nowIso
+      return
+    }
+    try {
+      const draft = parseIssueRevisionJson(String(row.output))
+      rev.status = 'ready'
+      rev.draft = draft
+      rev.error = undefined
+      rev.updatedAt = nowIso
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Invalid issue revision output.'
+      rev.status = 'failed'
+      rev.error = sanitizeSummary(detail, 280)
+      rev.updatedAt = nowIso
+    }
+  }
+  const lastTickErrorByProject = new Map<string, string>()
   function tick() {
     for (const { project } of db.prepare('SELECT project FROM manager_projects').all()) {
       const id = String(project)
@@ -762,6 +982,7 @@ export function createManager(o: Options) {
           if (terminal(s.goal) && !unattended(s.policy)) return
           const before = hash(s)
           const c = context(id)
+          reconcileIssueRevision(c, s)
           advance(c, s)
           requestApproval(c, s)
           if (before !== hash(s)) {
@@ -773,16 +994,20 @@ export function createManager(o: Options) {
             })
           }
         })
+        lastTickErrorByProject.delete(id)
       } catch (error) {
         const reason =
           error instanceof IntakeError
             ? sanitizeSummary(error.message, 200)
             : 'Check team, grants, budget or provider.'
-        logError('manager_tick_error', {
-          projectId: id,
-          reason,
-          error: formatLogError(error),
-        })
+        if (lastTickErrorByProject.get(id) !== reason) {
+          lastTickErrorByProject.set(id, reason)
+          logError('manager_tick_error', {
+            projectId: id,
+            reason,
+            error: formatLogError(error),
+          })
+        }
         store.transaction(() => {
           const s = load(id)
           if (s.goal?.status === 'active' && s.goal.reason !== reason) {
@@ -885,16 +1110,22 @@ export function createManager(o: Options) {
     const issueNumber = parseRefNumber(trace?.parentIssueId)
     const scoped =
       snapshot?.candidates.filter(
-        (p) => p.changeId === changeId && p.policyVersion === version(g),
+        (p) =>
+          p.changeId === changeId &&
+          p.policyVersion === version(g) &&
+          p.mergeQueueStatus !== 'rejected',
       ) ?? []
-    const candidates =
-      scoped.length > 0
-        ? scoped
-        : (snapshot?.candidates.filter((p) => p.changeId === changeId) ?? [])
-    const pickLatest = (kind: 'spec' | 'implementation') =>
-      candidates
+    const fallback = g.amendment
+      ? []
+      : (snapshot?.candidates.filter(
+          (p) => p.changeId === changeId && p.mergeQueueStatus !== 'rejected',
+        ) ?? [])
+    const pickLatest = (kind: 'spec' | 'implementation') => {
+      const pool = scoped.length > 0 ? scoped : kind === 'spec' ? fallback : []
+      return pool
         .filter((p) => p.kind === kind)
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+    }
     const specPrNumber = parseRefNumber(pickLatest('spec')?.prId)
     const implPrNumber = parseRefNumber(pickLatest('implementation')?.prId)
     const links: GoalLinks = {}
@@ -1063,7 +1294,115 @@ export function createManager(o: Options) {
             } else {
               check(g.status !== 'cancelling', 'Cancellation pending.')
               if (action === 'amend') amend(c, s, g, cancellations)
-              else if (action === 'retry') {
+              else if (action === 'issue_satisfy') {
+                const links = goalLinks(c, g)
+                check(links?.issueNumber, 'Publish a parent issue first.')
+                const nowIso = new Date(clock()).toISOString()
+                g.issueReview = {
+                  status: 'satisfied',
+                  issueNumber: links.issueNumber,
+                  reviewedAt: nowIso,
+                }
+                if (g.issueRevision && g.issueRevision.status !== 'drafting') {
+                  g.issueRevision = undefined
+                }
+                if (ledger) {
+                  ledger.recordLedgerEvent({
+                    projectId: id,
+                    idempotencyKey: buildIdempotencyKey('manager', 'issue_satisfied', g.id, key),
+                    actor: { actorId: owner, actorKind: 'owner' },
+                    correlationId: g.id,
+                    source: 'manager',
+                    action: 'manager.issue_satisfied',
+                    eventType: 'review',
+                    summary: `Owner marked issue #${links.issueNumber} satisfied for goal ${g.id}.`,
+                    result: 'succeeded',
+                    highRisk: false,
+                    evidenceRefs: [{ kind: 'goal', id: g.id }],
+                    payload: { goalId: g.id, issueNumber: links.issueNumber },
+                  })
+                }
+              } else if (action === 'issue_revise') {
+                const links = goalLinks(c, g)
+                check(links?.issueNumber, 'Publish a parent issue first.')
+                check(
+                  g.issueRevision?.status !== 'drafting',
+                  'An issue revision is already in progress.',
+                )
+                const mode = input.mode === 'replace' ? 'replace' : 'modify'
+                const feedback = clean(input.feedback, 1000, 'Issue feedback')
+                const managerBinding = c.team.find((b) => b.bindingId === g.steps[0]?.binding)
+                check(managerBinding, 'Manager agent unavailable.')
+                check(
+                  permission(
+                    c.project,
+                    s.policy,
+                    'manage',
+                    clock(),
+                    managerBinding,
+                    'issue_revision',
+                  ).rule !== 'disabled',
+                  'Manager revision restricted.',
+                )
+                const evidence: string[] = [
+                  `Current parent issue: #${links.issueNumber}`,
+                  `Requested mode: ${mode === 'replace' ? 'close and reopen new issue' : 'modify existing issue'}`,
+                  `Owner feedback: ${feedback}`,
+                ]
+                for (const step of g.steps) {
+                  if (step.action === 'research' && step.output) {
+                    evidence.push(`Research (${step.id}): ${step.output.slice(0, 3000)}`)
+                  }
+                }
+                if (g.room) {
+                  const roomView = rooms
+                    .getSnapshot({ projectId: id, ownerId })
+                    .rooms.find((r) => r.id === g.room)
+                  for (const pos of roomView?.revealedPositions ?? []) {
+                    evidence.push(`Planning room (${pos.role}, ${pos.stance}): ${pos.summary}`)
+                  }
+                }
+                const revId = randomUUID()
+                const receipt = supervisor.dispatch(
+                  {
+                    projectId: id,
+                    bindingId: managerBinding.bindingId,
+                    taskLabel: `Revise issue #${links.issueNumber}`,
+                    room: 'management',
+                    isReviewTask: false,
+                    estimatedSpendUsd: s.policy.spend,
+                    estimatedTokens: s.policy.tokens,
+                    idempotencyKey: `issue-rev-${g.id}-${revId}`,
+                  },
+                  ownerId,
+                  {
+                    managerId: g.id,
+                    roomId: g.room ?? g.id,
+                    stage: 'issue_revision',
+                    goal: g.title,
+                    role: managerBinding.role,
+                    evidence,
+                  },
+                )
+                check(receipt.accepted && receipt.runId, 'Issue revision run rejected.')
+                const nowIso = new Date(clock()).toISOString()
+                g.issueReview = {
+                  status: 'dissatisfied',
+                  issueNumber: links.issueNumber,
+                  feedback,
+                  reviewedAt: nowIso,
+                }
+                g.issueRevision = {
+                  id: revId,
+                  issueNumber: links.issueNumber,
+                  mode,
+                  feedback,
+                  status: 'drafting',
+                  run: receipt.runId,
+                  requestedAt: nowIso,
+                  updatedAt: nowIso,
+                }
+              } else if (action === 'retry') {
                 check(g.status === 'paused' && g.registry === c.reg.revision, 'Pause before retry.')
                 const t = g.steps.find((x) => x.id === input.step)
                 check(t && t.run && !t.output && (t.attempt ?? 0) < 2, 'No retry available.')
@@ -1112,7 +1451,39 @@ export function createManager(o: Options) {
       }
       const binding = c.team.find((b) => b.bindingId === input.binding)
       const links = s.goal ? goalLinks(c, s.goal) : undefined
-      const goalView = s.goal ? (links ? { ...s.goal, links } : s.goal) : undefined
+      let goalView: Goal | undefined
+      if (s.goal) {
+        const enrichedSteps = s.goal.steps.map((t) => {
+          if (!t.run) return t
+          const runRecord = c.runs.runs.find((x) => x.projectId === c.id && x.runId === t.run)
+          const runState = runRecord?.state
+          const needsError =
+            !t.output &&
+            (runState === 'failed' || runState === 'cancelled' || runState === 'blocked')
+          const error = needsError ? stepFailureDetail(c, s.goal!, t) || undefined : undefined
+          return {
+            ...t,
+            ...(runState ? { runState } : {}),
+            ...(error ? { error } : {}),
+          }
+        })
+        let reason = s.goal.reason
+        if (s.goal.status === 'paused') {
+          const bareMatch = /^(.*)\s+(failed|cancelled)$/.exec(reason)
+          if (bareMatch) {
+            const matched = enrichedSteps.find((t) => t.id === bareMatch[1] && t.error)
+            if (matched?.error) {
+              reason = `${reason}: ${matched.error}`
+            }
+          }
+        }
+        goalView = {
+          ...s.goal,
+          reason,
+          steps: enrichedSteps,
+          ...(links ? { links } : {}),
+        }
+      }
       return {
         provider: runtime(),
         scheduleProvider: s.scheduleProvider,
@@ -1139,6 +1510,7 @@ export function createManager(o: Options) {
         spend: c.control?.budget.spendUsd ?? 0,
         tokens: c.control?.budget.tokensUsed ?? 0,
         frozen: c.control?.dispatchState === 'frozen',
+        githubConfigured: Boolean(o.github),
       }
     })
     for (const run of cancellations)
@@ -1170,11 +1542,16 @@ export function createManager(o: Options) {
     const c = context(id),
       s = load(id),
       g = s.goal
+    const isIssueUpdate =
+      input.stage === 'issue_modify' ||
+      input.stage === 'issue_replace' ||
+      input.stage === 'redo_spec' ||
+      input.stage === 'redo_implementation'
     check(
       g &&
         (!o.runtime || input.provider === runtime()) &&
         g.id === input.goal &&
-        g.status === 'active' &&
+        (isIssueUpdate ? !terminal(g) : g.status === 'active') &&
         g.room &&
         g.registry === c.reg.revision &&
         s.revision === input.revision &&
@@ -1194,10 +1571,73 @@ export function createManager(o: Options) {
       room?.decision?.outcome === 'accept' && intent && c.intake.review_json,
       'A reviewed repository and accepted decision are required.',
     )
+    adoptPriorGoalTrace(c, g, room)
     const repository = JSON.parse(String(c.intake.review_json)).report.repository
     const change = 'goal-' + g.id
-    const fullTitle = clean(intent.title, 500, 'Issue title')
+    const safeIssueText = (
+      value: string | null | undefined,
+      maxLen: number,
+    ): string | undefined => {
+      if (!value) return undefined
+      const cleaned = sanitizeSummary(value, maxLen).trim()
+      if (!cleaned || cleaned.includes('[redacted]')) return undefined
+      return cleaned
+    }
+    const rawIntentTitle = intent.title.trim()
+    const baseTitle =
+      /^(?:follow-up )?planning meeting$/i.test(rawIntentTitle) && g.title.trim()
+        ? g.title.trim()
+        : rawIntentTitle
+    const fullTitle = clean(baseTitle, 500, 'Issue title')
     const shortTitle = shortenTitle(fullTitle, 120)
+    const rationale = safeIssueText(g.rationale, 1200)
+    const researchFindings = g.steps
+      .filter((step) => step.action === 'research' && step.output)
+      .flatMap((step) => {
+        const summaryText = safeIssueText(step.output, 2000)
+        return summaryText ? [{ stepId: step.id, summary: summaryText }] : []
+      })
+    const roomPositions = (room?.revealedPositions ?? []).flatMap((pos) => {
+      const summaryText = safeIssueText(pos.summary, 600)
+      if (!summaryText) return []
+      return [
+        {
+          role: pos.role,
+          stance: pos.stance,
+          summary: summaryText,
+          proposedAction: safeIssueText(pos.proposedAction, 300) ?? null,
+        },
+      ]
+    })
+    const actionItems = (room?.decision?.actionItems ?? []).flatMap((item) => {
+      const summaryText = safeIssueText(item.summary, 300)
+      if (!summaryText) return []
+      return [
+        {
+          owner: safeIssueText(item.owner, 80) ?? item.owner,
+          summary: summaryText,
+          dueCondition: safeIssueText(item.dueCondition, 160),
+        },
+      ]
+    })
+    const dissent = (room?.decision?.dissent ?? []).flatMap((item) => {
+      const text = safeIssueText(item, 300)
+      return text ? [text] : []
+    })
+    const plannedSteps = g.steps
+      .filter((step) => step.action !== 'manage')
+      .flatMap((step) => {
+        const instruction = safeIssueText(step.instruction, 300)
+        if (!instruction) return []
+        return [
+          {
+            id: step.id,
+            action: step.action,
+            instruction,
+            check: safeIssueText(step.check, 200) ?? '',
+          },
+        ]
+      })
     const target = {
       revision: g.amendment?.revision,
       repo: repository.name,
@@ -1206,7 +1646,13 @@ export function createManager(o: Options) {
       decision: intent.decisionId,
       title: shortTitle,
       summary: clean(intent.summary, 1500, 'Issue summary'),
-      ...(shortTitle !== fullTitle ? { goal: fullTitle } : {}),
+      goal: shortTitle !== fullTitle ? fullTitle : g.title.trim(),
+      ...(rationale ? { rationale } : {}),
+      ...(researchFindings.length ? { researchFindings } : {}),
+      ...(roomPositions.length ? { roomPositions } : {}),
+      ...(actionItems.length ? { actionItems } : {}),
+      ...(dissent.length ? { dissent } : {}),
+      ...(plannedSteps.length ? { plannedSteps } : {}),
     }
     function guard() {
       const current = context(id),
@@ -1280,11 +1726,272 @@ export function createManager(o: Options) {
         idempotencyKey: 'trace-' + change,
       })
     } else {
-      check(
-        trace && trace.changeId === change && !trace.archivedOnce && trace.stage !== 'rolled_back',
-        'Publish this goal’s parent issue first.',
-      )
-      if (input.stage === 'archive') {
+      check(trace && trace.changeId === change, 'Publish this goal’s parent issue first.')
+      check(trace.stage !== 'rolled_back', 'This goal’s delivery trace was rolled back.')
+      check(!trace.archivedOnce, 'This goal is already archived.')
+      if (input.stage === 'issue_modify' || input.stage === 'issue_replace') {
+        const parentMatch = /^#(\d+)$/.exec(trace.parentIssueId)
+        check(parentMatch, 'Invalid parent issue reference.')
+        const currentIssueNumber = Number(parentMatch[1])
+        const useDraft =
+          input.useDraft !== false &&
+          g.issueRevision?.status === 'ready' &&
+          Boolean(g.issueRevision.draft)
+        const feedback =
+          safeIssueText(
+            typeof input.feedback === 'string' && input.feedback.trim()
+              ? input.feedback
+              : g.issueRevision?.feedback,
+            1000,
+          ) ?? ''
+        const draft = useDraft ? g.issueRevision!.draft! : undefined
+        const effectiveTitle = draft ? shortenTitle(clean(draft.title, 500, 'Issue title'), 120) : target.title
+        const effectiveSummary = draft ? clean(draft.summary, 1500, 'Issue summary') : target.summary
+        const effectiveDetails = draft?.details ? safeIssueText(draft.details, 6000) : undefined
+        const issueTarget = {
+          ...target,
+          title: effectiveTitle,
+          summary: effectiveSummary,
+          ...(effectiveDetails ? { revisionDetails: effectiveDetails } : {}),
+          ...(feedback ? { ownerFeedback: feedback } : {}),
+        }
+        const revisionKey =
+          typeof input.key === 'string' && input.key.trim()
+            ? input.key.trim()
+            : g.issueRevision?.id ?? randomUUID()
+        const nowIso = new Date(clock()).toISOString()
+        const ds = o.deliveryStore
+        if (input.stage === 'issue_modify') {
+          check(remote.updateIssue, 'GitHub issue updates are not configured.')
+          await remote.updateIssue(issueTarget, currentIssueNumber, guard, revisionKey)
+          guard()
+          ds.updateTrace({
+            ...trace,
+            title: effectiveTitle,
+            updatedAt: nowIso,
+          })
+          store.transaction(() => {
+            const latest = load(id)
+            if (latest.goal?.id === g.id) {
+              latest.goal.issueReview = {
+                status: 'revised',
+                issueNumber: currentIssueNumber,
+                ...(feedback ? { feedback } : {}),
+                reviewedAt: nowIso,
+              }
+              if (latest.goal.issueRevision) {
+                latest.goal.issueRevision = {
+                  ...latest.goal.issueRevision,
+                  status: 'applied',
+                  updatedAt: nowIso,
+                }
+              }
+              save(id, latest, `Revised issue #${currentIssueNumber}`)
+            }
+          })
+        } else {
+          check(remote.replaceIssue, 'GitHub issue replacement is not configured.')
+          const newNumber = await remote.replaceIssue(
+            issueTarget,
+            currentIssueNumber,
+            feedback,
+            guard,
+            revisionKey,
+          )
+          guard()
+          ds.updateTrace({
+            ...trace,
+            parentIssueId: '#' + newNumber,
+            parentIssueOpen: true,
+            title: effectiveTitle,
+            updatedAt: nowIso,
+          })
+          store.transaction(() => {
+            const latest = load(id)
+            if (latest.goal?.id === g.id) {
+              latest.goal.issueReview = {
+                status: 'replaced',
+                issueNumber: newNumber,
+                previousIssueNumber: currentIssueNumber,
+                ...(feedback ? { feedback } : {}),
+                reviewedAt: nowIso,
+              }
+              if (latest.goal.issueRevision) {
+                latest.goal.issueRevision = {
+                  ...latest.goal.issueRevision,
+                  status: 'applied',
+                  updatedAt: nowIso,
+                }
+              }
+              save(id, latest, `Replaced issue #${currentIssueNumber} with #${newNumber}`)
+            }
+          })
+        }
+      } else if (input.stage === 'redo_spec' || input.stage === 'redo_implementation') {
+        const isSpecRedo = input.stage === 'redo_spec'
+        check(
+          !snapshot.candidates.some(
+            (p) => p.changeId === change && p.mergeQueueStatus === 'queued',
+          ),
+          'Reconcile queued merges first.',
+        )
+        check(
+          !isSpecRedo ||
+            !candidates.some(
+              (p) => p.changeId === change && p.kind !== 'spec' && p.mergeQueueStatus === 'merged',
+            ),
+          'Cannot redo spec after an implementation PR has already merged.',
+        )
+        const matchingKind = candidates.filter(
+          (p) => p.changeId === change && (isSpecRedo ? p.kind === 'spec' : p.kind === 'implementation'),
+        )
+        check(matchingKind.length > 0, 'No PR to redo.')
+        const toClose = candidates.filter(
+          (p) =>
+            p.changeId === change &&
+            p.mergeQueueStatus !== 'merged' &&
+            p.mergeQueueStatus !== 'rejected' &&
+            (isSpecRedo ? p.kind === 'spec' || p.kind === 'implementation' : p.kind === 'implementation'),
+        )
+        const feedback =
+          safeIssueText(typeof input.feedback === 'string' ? input.feedback : '', 1000) ?? ''
+        const redoKey =
+          typeof input.key === 'string' && input.key.trim() ? input.key.trim() : randomUUID()
+        for (const pr of toClose) {
+          if (remote.closePr && /^pr-\d+$/.test(pr.prId)) {
+            await remote.closePr(target, Number(pr.prId.slice(3)), feedback, guard, redoKey)
+          }
+        }
+        guard()
+        const nowIso = new Date(clock()).toISOString()
+        const ds = o.deliveryStore
+        ds.transaction(() => {
+          const reason = feedback
+            ? 'Redo requested: ' + feedback
+            : 'Superseded by owner PR redo'
+          for (const pr of toClose) {
+            const stored = ds.getPr(pr.prId)
+            if (
+              stored &&
+              stored.mergeQueueStatus !== 'merged' &&
+              stored.mergeQueueStatus !== 'rejected'
+            ) {
+              for (const v of ds.listVerdictsByPr(pr.prId)) {
+                if (v.eligible) {
+                  ds.updateVerdict({
+                    ...v,
+                    eligible: false,
+                    ineligibilityReason: reason,
+                  })
+                }
+              }
+              ds.updatePr({
+                ...stored,
+                eligibleApprovalCount: 0,
+                peerReviewCheck: 'failed',
+                unresolvedBlockers: [reason],
+                mergeQueueStatus: 'rejected',
+                staleReason: reason,
+                updatedAt: nowIso,
+              })
+            }
+          }
+          const latestTrace = ds.getTrace(change)
+          if (latestTrace) {
+            ds.updateTrace(
+              isSpecRedo
+                ? {
+                    ...latestTrace,
+                    stage: 'spec_pr',
+                    specApproved: false,
+                    approvedSpecDigest: null,
+                    specDriftDetected: false,
+                    implementationPrsMerged: 0,
+                    updatedAt: nowIso,
+                  }
+                : {
+                    ...latestTrace,
+                    stage: 'implementation_pr',
+                    implementationPrsMerged: 0,
+                    updatedAt: nowIso,
+                  },
+            )
+          }
+        })
+        const queuedToCancel: string[] = []
+        store.transaction(() => {
+          const latest = load(id)
+          const latestGoal = latest.goal
+          if (!latestGoal || latestGoal.id !== g.id) return
+          const reset = new Set<string>()
+          if (isSpecRedo) {
+            const specStep = latestGoal.steps.find((t) => t.action === 'spec')
+            const prior = latestGoal.amendment
+            latestGoal.amendment = {
+              revision: (prior?.revision ?? 1) + 1,
+              handled: prior?.handled ?? [],
+              priorDemos: prior?.priorDemos ?? [],
+              feedback: feedback
+                ? [...(prior?.feedback ?? []), feedback]
+                : (prior?.feedback ?? ['Owner requested a fresh OpenSpec PR.']),
+              previousSpec: (specStep?.output ?? prior?.previousSpec ?? '').slice(0, 6000),
+            }
+            latestGoal.implRevision = undefined
+            latestGoal.implFeedback = undefined
+            for (const t of latestGoal.steps) {
+              if (t !== specStep && !t.depends.some((dep) => reset.has(dep))) continue
+              if (t.run) {
+                const run = c.runs.runs.find((r) => r.runId === t.run && r.projectId === id)
+                if (run?.state === 'queued') queuedToCancel.push(t.run)
+              }
+              reset.add(t.id)
+              delete t.output
+              delete t.run
+              delete t.attempt
+            }
+            latestGoal.reason = `Redoing spec PR (revision ${latestGoal.amendment.revision})`
+          } else {
+            latestGoal.implRevision = (latestGoal.implRevision ?? 0) + 1
+            if (feedback) {
+              latestGoal.implFeedback = [...(latestGoal.implFeedback ?? []), feedback]
+            }
+            for (const t of latestGoal.steps) {
+              if (t.action !== 'implement' && !t.depends.some((dep) => reset.has(dep))) continue
+              if (t.run) {
+                const run = c.runs.runs.find((r) => r.runId === t.run && r.projectId === id)
+                if (run?.state === 'queued') queuedToCancel.push(t.run)
+              }
+              reset.add(t.id)
+              delete t.output
+              delete t.run
+              delete t.attempt
+            }
+            latestGoal.reason = `Redoing implementation PR (revision ${latestGoal.implRevision})`
+          }
+          latestGoal.approved = latestGoal.approved.filter((stepId) => !reset.has(stepId))
+          latestGoal.pending = undefined
+          latestGoal.request = undefined
+          latest.epoch = (latest.epoch ?? 0) + 1
+          if (latestGoal.status === 'paused') latestGoal.status = 'active'
+          save(id, latest, latestGoal.reason)
+        })
+        for (const runId of queuedToCancel) {
+          void supervisor
+            .executeRunCommand(
+              runId,
+              {
+                command: 'cancel',
+                confirmed: true,
+                reason: 'Superseded by PR redo',
+                idempotencyKey: 'cancel-' + runId,
+              },
+              ownerId,
+            )
+            .catch(() => {
+              /* Runs remains authoritative until confirmed. */
+            })
+        }
+      } else if (input.stage === 'archive') {
         const implementation = candidates.find(
           (p) =>
             p.changeId === change && p.kind === 'implementation' && p.mergeQueueStatus === 'merged',
@@ -1349,6 +2056,7 @@ export function createManager(o: Options) {
             p.changeId === change &&
             p.projectId === id &&
             p.mergeQueueStatus !== 'merged' &&
+            p.mergeQueueStatus !== 'rejected' &&
             /^pr-\d+$/.test(p.prId),
         )
         check(pr, 'No outstanding candidate.')
@@ -1383,15 +2091,22 @@ export function createManager(o: Options) {
           )
         }
         check(
-          !candidates.some((p) => p.changeId === change && p.kind === stage),
+          !candidates.some(
+            (p) =>
+              p.changeId === change && p.kind === stage && p.mergeQueueStatus !== 'rejected',
+          ),
           'PR already registered.',
         )
         const raw =
           stage === 'spec'
             ? spec.output
-            : JSON.stringify({ files: work.flatMap((t) => JSON.parse(t.output!).files) })
+            : JSON.stringify({ files: work.flatMap((t) => parseFileProposalJson(t.output!).files) })
+        const prTarget =
+          stage === 'implementation' && g.implRevision
+            ? { ...target, implRevision: g.implRevision }
+            : target
         const pr = await remote.publish(
-          target,
+          prTarget,
           stage,
           raw,
           Number(trace.parentIssueId.slice(1)),
@@ -1411,8 +2126,29 @@ export function createManager(o: Options) {
           policyVersion: version(g),
           ciPassed: false,
           ownerDecisionSatisfied: room.decision.outcome === 'accept',
-          idempotencyKey: change + '-' + stage + (g.amendment ? '-r' + g.amendment.revision : ''),
+          idempotencyKey:
+            change +
+            '-' +
+            stage +
+            (g.amendment ? '-r' + g.amendment.revision : '') +
+            (stage === 'implementation' && g.implRevision ? '-ir' + g.implRevision : ''),
         })
+        if (o.onPrPublished) {
+          try {
+            o.onPrPublished({
+              prId: 'pr-' + pr.number,
+              projectId: id,
+              authorBindingId: stage === 'spec' ? spec?.binding : work[0]?.binding,
+              evidence: [
+                `PR Title: ${target.title}`,
+                `Summary: ${target.summary}`,
+                raw.slice(0, 4000),
+              ],
+            })
+          } catch {
+            // Non-fatal: PR publication already succeeded; reviews can be requested in Delivery.
+          }
+        }
       }
     }
     if (ledger) {

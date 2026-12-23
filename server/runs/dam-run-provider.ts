@@ -462,14 +462,18 @@ export function buildStructuredPrompt(input: ProviderSubmitInput): string {
             : input.planning.stage === 'research'
             ? 'Return a short research report with evidence, risks and uncertainties.'
             : input.planning.stage === 'implement'
-            ? 'Propose only new or replacement files under src/, tests/ or docs/, with tests. Return JSON only {"files":[{"path":"src/example.ts","content":"complete file"}]}.'
+            ? 'Propose only new or replacement files under src/, tests/ or docs/, with tests. Return JSON only {"files":[{"path":"src/example.ts","content":"complete file"}]}. Do not write files to disk; return the JSON object only in your final response.'
             : input.planning.stage === 'spec'
-            ? input.planning.managerId ? 'Return JSON only {"files":[{"path":"openspec/changes/CHANGE/proposal.md","content":"..."}]}. Use the given change ID. Include proposal.md, design.md, tasks.md, specs/capability/spec.md with ADDED Requirements and WHEN/THEN scenarios.' : 'Draft a concise implementation spec with acceptance tests. Return Markdown only.'
+            ? input.planning.managerId ? 'Return JSON only {"files":[{"path":"openspec/changes/CHANGE/proposal.md","content":"..."}]}. Use the given change ID. Include proposal.md, design.md, tasks.md, specs/capability/spec.md with ADDED Requirements and WHEN/THEN scenarios. Do not write files to disk; return the JSON object only in your final response.' : 'Draft a concise implementation spec with acceptance tests. Return Markdown only.'
             : input.planning.stage === 'prototype'
               ? 'Implement the approved spec as a self-contained prototype. Return only a unified git diff including tests, without Markdown fences. Do not execute it.'
               : input.planning.stage === 'review'
                 ? 'Independently review the supplied patch against the spec. Report bugs, missing tests and suggested fixes. This is advisory only.'
-                : input.planning.replyAs
+                : input.planning.stage === 'issue_revision'
+                  ? 'Revise the GitHub parent issue using the owner feedback, research findings, and planning room context. Do not write files to disk; return JSON only {"title":"concise issue title under 120 chars","summary":"clear executive summary","details":"detailed Markdown body covering findings, acceptance criteria, and scope without secrets"}.'
+                  : input.planning.stage === 'pr_review'
+                    ? 'Independently review this pull request against its specification and repository standards. Do not write files to disk. Return JSON only: {"verdict":"approve|request_changes|veto","scopeChecked":"concise summary of files, checks, and invariants verified (max 380 chars)","omissions":["optional areas not checked"]}.'
+                    : input.planning.replyAs
                   ? 'Give your independent planning position. Research the evidence and risks for your role. Return JSON only {"stance":"accept|revise|defer|decline|veto","summary":"evidence and reasoning up to 480 characters","proposedAction":"next step"}.'
                   : 'Submit a blind round 1 position using watchhouse_submit_room_position for the specified roomId and role.',
           JSON.stringify(input.planning),

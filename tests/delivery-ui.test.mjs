@@ -425,3 +425,85 @@ test('delivery UI decomposition defines stage filter, manual disclosure, and non
     'Delivery handleSyncCi must use formatCiSyncBanner',
   )
 })
+
+test('verifyHumanMerge fetches manager status, posts publish verify, and surfaces error field', async () => {
+  const calls = []
+  const okClient = createDeliveryClient(async (url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push({ url, method: init.method, body })
+    if (body.action === 'status') {
+      return new Response(
+        JSON.stringify({
+          provider: 'bob',
+          revision: 3,
+          registry: 5,
+          goal: { id: 'abc' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  })
+
+  await okClient.verifyHumanMerge('proj-1', 'goal-abc', new AbortController().signal)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].url, '/api/v1/onboarding/manager')
+  assert.deepEqual(calls[0].body, { action: 'status', projectId: 'proj-1' })
+  assert.equal(calls[1].url, '/api/v1/onboarding/manager')
+  assert.equal(calls[1].body.action, 'publish')
+  assert.equal(calls[1].body.stage, 'verify')
+  assert.equal(calls[1].body.projectId, 'proj-1')
+  assert.equal(calls[1].body.provider, 'bob')
+  assert.equal(calls[1].body.revision, 3)
+  assert.equal(calls[1].body.registry, 5)
+  assert.equal(calls[1].body.goal, 'abc')
+  assert.equal(typeof calls[1].body.key, 'string')
+  assert.ok(calls[1].body.key.length > 0)
+
+  const errClient = createDeliveryClient(async (_url, init) => {
+    const body = JSON.parse(init.body)
+    if (body.action === 'status') {
+      return new Response(
+        JSON.stringify({
+          provider: 'bob',
+          revision: 3,
+          registry: 5,
+          goal: { id: 'abc' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+    return new Response(
+      JSON.stringify({ error: 'Waiting for verified human merge of this revision.' }),
+      { status: 422, headers: { 'Content-Type': 'application/json' } },
+    )
+  })
+  await assert.rejects(
+    () => errClient.verifyHumanMerge('proj-1', 'goal-abc', new AbortController().signal),
+    (err) =>
+      err instanceof DeliveryApiError &&
+      err.status === 422 &&
+      err.message === 'Waiting for verified human merge of this revision.',
+  )
+})
+
+test('syncIssue and requestAgentReviews hit their POST routes', async () => {
+  const calls = []
+  const client = createDeliveryClient(async (url, init) => {
+    calls.push({ url, method: init.method })
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  })
+  const signal = new AbortController().signal
+  await client.syncIssue('goal/1', signal)
+  await client.requestAgentReviews('pr/34', signal)
+  assert.deepEqual(calls, [
+    { url: '/api/v1/delivery/traces/goal%2F1/sync-issue', method: 'POST' },
+    { url: '/api/v1/delivery/prs/pr%2F34/request-agent-reviews', method: 'POST' },
+  ])
+})

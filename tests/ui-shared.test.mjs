@@ -4,10 +4,12 @@ import { describe, it } from 'node:test'
 import {
   APP_TABS,
   countPendingInboxRequests,
+  formatNavBadgeCount,
   isAppTab,
   parseNavState,
   serializeNavSearch,
 } from '../src/ui/navigation.ts'
+import { computeNavAttention } from '../server/nav-attention.ts'
 import { formatTimestamp } from '../src/ui/time.ts'
 import {
   parseInlineMarkdown,
@@ -417,5 +419,109 @@ describe('ui/auth plain operator copy & safety invariants', () => {
       }),
       false,
     )
+  })
+})
+
+describe('nav attention counts and formatting', () => {
+  it('formats nav badge counts and caps at 99+', () => {
+    assert.equal(formatNavBadgeCount(0), '')
+    assert.equal(formatNavBadgeCount(-3), '')
+    assert.equal(formatNavBadgeCount(1), '1')
+    assert.equal(formatNavBadgeCount(12), '12')
+    assert.equal(formatNavBadgeCount(99), '99')
+    assert.equal(formatNavBadgeCount(100), '99+')
+  })
+
+  it('computes per-tab attention counts scoped by projectId', () => {
+    const res = computeNavAttention({
+      projectId: 'p1',
+      managerGoals: [
+        { projectId: 'p1', status: 'paused' },
+        { projectId: 'p2', status: 'failed' },
+      ],
+      blockedAgentsCount: 1,
+      pendingApprovalsCount: 2,
+      registry: {
+        bindings: [
+          { projectId: 'p1', status: 'blocked_isolation', reviewMode: 'active' },
+          { projectId: 'p1', status: 'active', reviewMode: 'shadow' },
+          { projectId: 'p1', status: 'retired', reviewMode: 'shadow' },
+          { projectId: 'p2', status: 'blocked_isolation', reviewMode: 'active' },
+        ],
+      },
+      runs: {
+        runs: [
+          { projectId: 'p1', state: 'failed', requiresReconciliation: false },
+          { projectId: 'p1', state: 'completed', requiresReconciliation: true },
+          { projectId: 'p1', state: 'completed', requiresReconciliation: false },
+          { projectId: 'p2', state: 'blocked', requiresReconciliation: false },
+        ],
+      },
+      memory: {
+        driftConflicts: [
+          { projectId: 'p1', status: 'unresolved' },
+          { projectId: 'p1', status: 'resolved' },
+        ],
+        records: [
+          { projectId: 'p1', trustStatus: 'untrusted_evidence', layer: 'project_decision' },
+          { projectId: 'p1', trustStatus: 'untrusted_evidence', layer: 'private_note' },
+        ],
+      },
+      inbox: {
+        requests: [
+          { projectId: 'p1', status: 'pending' },
+          { projectId: 'p1', status: 'resolved' },
+          { projectId: 'p2', status: 'pending' },
+        ],
+      },
+      rooms: {
+        rooms: [
+          { projectId: 'p1', decision: null, requiresReDemo: false, specAmendmentRequested: false, implementationPausedForSpec: false },
+          { projectId: 'p1', decision: { outcome: 'accept' }, requiresReDemo: true, specAmendmentRequested: false, implementationPausedForSpec: false },
+          { projectId: 'p1', decision: { outcome: 'accept' }, requiresReDemo: false, specAmendmentRequested: false, implementationPausedForSpec: false },
+        ],
+      },
+      delivery: {
+        candidates: [
+          { projectId: 'p1', mergeQueueStatus: 'blocked' },
+          { projectId: 'p1', mergeQueueStatus: 'merged' },
+          { projectId: 'p1', mergeQueueStatus: 'rejected' },
+        ],
+        traces: [
+          { projectId: 'p1', specApproved: true, implementationPrsMerged: 1, implementationPrsTotal: 1, archivedOnce: false, stage: 'merge_queue' },
+          { projectId: 'p1', specApproved: true, implementationPrsMerged: 1, implementationPrsTotal: 1, archivedOnce: true, stage: 'archived' },
+        ],
+      },
+      research: {
+        pitches: [
+          { projectId: 'p1', status: 'shortlisted' },
+          { projectId: 'p1', status: 'reconsideration' },
+          { projectId: 'p1', status: 'declined' },
+        ],
+      },
+      governance: [
+        {
+          controls: [
+            { status: 'pending', verificationStatus: 'pending' },
+            { status: 'applied', verificationStatus: 'failed' },
+          ],
+          verification: { valid: false },
+        },
+      ],
+      disputedEvaluationsCount: 1,
+    })
+
+    assert.deepEqual(res.counts, {
+      office: 4,
+      registry: 2,
+      runs: 2,
+      memory: 2,
+      inbox: 1,
+      rooms: 2,
+      delivery: 2,
+      research: 2,
+      governance: 4,
+    })
+    assert.deepEqual(res.inboxByProject, { p1: 1, p2: 1 })
   })
 })
