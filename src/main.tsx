@@ -195,6 +195,7 @@ function App() {
           back={goOffice}
           live={live}
           onLiveChange={onLiveChange}
+          onPendingCountChange={setInboxPendingCount}
         />
       )
       break
@@ -203,6 +204,7 @@ function App() {
         <Rooms
           key={`rooms-${roomId}-${sessionEpoch}`}
           initialRoom={live ? roomId : undefined}
+          projectId={live ? projectId : undefined}
           back={goOffice}
           live={live}
           onLiveChange={onLiveChange}

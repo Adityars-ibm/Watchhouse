@@ -78,16 +78,29 @@ export function AppHeader({
 }: AppHeaderProps) {
   const [liveProjects, setLiveProjects] = useState<ProjectOption[]>([])
   const loadedEpochRef = useRef<number | null>(null)
+  const lastRefetchedProjectRef = useRef<string | null>(null)
   const fixturesAllowed = showFixtureSwitcher ?? fixturesEnabled()
 
   useEffect(() => {
     if (!live || authStatus === 'signed_out') {
       setLiveProjects([])
       loadedEpochRef.current = null
+      lastRefetchedProjectRef.current = null
       return
     }
-    if (authStatus === 'signed_in' && loadedEpochRef.current === sessionEpoch) {
+    const refetchKey = projectId ? `${sessionEpoch}:${projectId}` : null
+    const alreadyLoaded =
+      authStatus === 'signed_in' && loadedEpochRef.current === sessionEpoch
+    const missingProject =
+      alreadyLoaded &&
+      Boolean(projectId) &&
+      !liveProjects.some((p) => p.id === projectId) &&
+      lastRefetchedProjectRef.current !== refetchKey
+    if (alreadyLoaded && !missingProject) {
       return
+    }
+    if (missingProject) {
+      lastRefetchedProjectRef.current = refetchKey
     }
     const controller = new AbortController()
     const probeOfficeFallback = async () => {
@@ -139,8 +152,12 @@ export function AppHeader({
         }
         const payload: unknown = await res.json().catch(() => null)
         if (controller.signal.aborted) return
+        const parsed = parsePortfolioProjects(payload)
         loadedEpochRef.current = sessionEpoch
-        setLiveProjects(parsePortfolioProjects(payload))
+        if (projectId && !parsed.some((p) => p.id === projectId)) {
+          lastRefetchedProjectRef.current = `${sessionEpoch}:${projectId}`
+        }
+        setLiveProjects(parsed)
         onAuthStatusChange?.('signed_in')
         onAuthProbeDone?.()
       })
@@ -152,7 +169,15 @@ export function AppHeader({
       })
 
     return () => controller.abort()
-  }, [live, authStatus, sessionEpoch, onAuthStatusChange, onAuthProbeDone])
+  }, [
+    live,
+    authStatus,
+    sessionEpoch,
+    projectId,
+    liveProjects,
+    onAuthStatusChange,
+    onAuthProbeDone,
+  ])
 
   const mergedProjects = useMemo(() => {
     const map = new Map<string, ProjectOption>()

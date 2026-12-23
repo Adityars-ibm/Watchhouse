@@ -758,7 +758,7 @@ function Queue({
                         key={request.id}
                         request={request}
                         selected={request.id === selectedRequest?.id}
-                        titleText={fmt(request.title)}
+                        titleText={fmt(resolveDisplayTitle(request))}
                         onSelect={() => handleSelectRow(request.id)}
                         onKeyDown={(e) => handleRowKeyDown(e, idx)}
                       />
@@ -780,7 +780,7 @@ function Queue({
                         key={request.id}
                         request={request}
                         selected={request.id === selectedRequest?.id}
-                        titleText={fmt(request.title)}
+                        titleText={fmt(resolveDisplayTitle(request))}
                         onSelect={() => handleSelectRow(request.id)}
                         onKeyDown={(e) => handleRowKeyDown(e, idx)}
                       />
@@ -969,6 +969,42 @@ function Digest({ digest: d }: { digest: OwnerInboxSnapshot['digest'] }) {
   )
 }
 
+function resolveDisplayTitle(request: OwnerInboxRequest): string {
+  const raw = request.title
+  const sep = ' · '
+  const idx = raw.indexOf(sep)
+  if (idx > 0 && raw.startsWith('Approve ')) {
+    const prefix = raw.slice(0, idx + sep.length)
+    const part = raw.slice(idx + sep.length)
+    if (part.length === 80) {
+      const marker = ' for '
+      const mIdx = request.exactDecision.indexOf(marker)
+      if (mIdx >= 0) {
+        const checkIdx = request.exactDecision.indexOf(
+          '? Check: ',
+          mIdx + marker.length,
+        )
+        const qIdx =
+          checkIdx >= 0
+            ? checkIdx
+            : request.exactDecision.endsWith('?')
+              ? request.exactDecision.length - 1
+              : -1
+        if (qIdx > mIdx + marker.length) {
+          const fullGoal = request.exactDecision.slice(
+            mIdx + marker.length,
+            qIdx,
+          )
+          if (fullGoal.startsWith(part) && fullGoal.length > part.length) {
+            return prefix + fullGoal
+          }
+        }
+      }
+    }
+  }
+  return raw
+}
+
 function SidebarRow({
   request: r,
   selected,
@@ -1053,6 +1089,9 @@ function ReaderPane({
   const matchedAgents = extractMatchedAgents(r, receipts, agentNames)
   const riskLabel = r.riskCategory.replaceAll('_', ' ')
 
+  const fullTitle = fmt(resolveDisplayTitle(r))
+  const displayTitle = truncateWordBoundary(fullTitle, 110)
+
   return (
     <article className="inbox-reader-card" aria-labelledby={'inbox-' + r.id}>
       <header className="inbox-reader-head">
@@ -1085,8 +1124,13 @@ function ReaderPane({
           </b>
         </div>
 
-        <h2 tabIndex={-1} id={'inbox-' + r.id} className="inbox-reader-title">
-          {fmt(r.title)}
+        <h2
+          tabIndex={-1}
+          id={'inbox-' + r.id}
+          className="inbox-reader-title"
+          title={displayTitle.truncated ? fullTitle : undefined}
+        >
+          {displayTitle.text}
         </h2>
 
         <div className="inbox-reader-submeta">

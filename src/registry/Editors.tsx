@@ -767,6 +767,36 @@ function ProfileForm({
   )
 }
 
+function slugPart(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 20)
+    .replace(/-+$/g, '')
+  return cleaned || fallback
+}
+function randomHex4(): string {
+  if (
+    typeof crypto !== 'undefined' &&
+    typeof crypto.getRandomValues === 'function'
+  ) {
+    const bytes = new Uint8Array(2)
+    crypto.getRandomValues(bytes)
+    return Array.from(bytes, (x) => x.toString(16).padStart(2, '0')).join('')
+  }
+  return Math.floor(Math.random() * 0x10000)
+    .toString(16)
+    .padStart(4, '0')
+}
+function generateBindingId(
+  profileId: string | undefined,
+  projectId: string | undefined,
+  short: string,
+): string {
+  return `binding-${slugPart(profileId, 'profile')}-${slugPart(projectId, 'project')}-${short}`
+}
+
 function BindingForm({
   item: b,
   draft,
@@ -780,6 +810,9 @@ function BindingForm({
 }) {
   const f = b?.flavour,
     i = b?.isolation
+  const isBob =
+    agents.length > 0 && agents.every((a) => a.damAgentId.startsWith('bob-'))
+  const [shortHex] = useState(() => randomHex4())
   const [restricted, restrict] = useState(!!f?.restrictActionsTo)
   const [selectedProjectId, setSelectedProjectId] = useState(
     b?.projectId ?? draft.projects[0]?.id ?? '',
@@ -794,6 +827,21 @@ function BindingForm({
   const [profileId, setProfile] = useState(
     b?.profileId ?? draft.profiles[0]?.id,
   )
+  const [customBindingId, setCustomBindingId] = useState('')
+  const [bindingIdTouched, setBindingIdTouched] = useState(false)
+  const profileSlug = slugPart(profileId, 'profile')
+  const generatedBindingId = generateBindingId(
+    profileId,
+    selectedProjectId,
+    shortHex,
+  )
+  const bindingId = b
+    ? b.bindingId
+    : bindingIdTouched
+      ? customBindingId
+      : generatedBindingId
+  const autoAgentId = `bob-${profileSlug}-${shortHex}`
+  const autoProof = `Bob Shell isolated workspace · ${selectedProjectId} · ${profileSlug}`
   const selectedProject = draft.projects.find((p) => p.id === selectedProjectId)
   const bindingActionOptions = uniqueStrings([
     ...(selectedProject?.limits.allowedActions ?? CANONICAL_ACTIONS),
@@ -831,11 +879,24 @@ function BindingForm({
           return
         }
         setCapError('')
+        const effectiveProjectId = get('project') || selectedProjectId
+        const effectiveBindingId = b
+          ? b.bindingId
+          : get('id') || generatedBindingId
+        const effectiveDamAgentId =
+          get('agent') || (isBob && !b ? autoAgentId : '')
+        const effectiveBoundaryId =
+          get('boundary') || (isBob && !b ? effectiveDamAgentId : '')
+        const effectiveProof =
+          get('proof') ||
+          (isBob && !b
+            ? `Bob Shell isolated workspace · ${effectiveProjectId} · ${profileSlug}`
+            : null)
         const value: ProjectBindingConfig = {
-          bindingId: get('id'),
-          projectId: get('project'),
+          bindingId: effectiveBindingId,
+          projectId: effectiveProjectId,
           profileId,
-          damAgentId: get('agent'),
+          damAgentId: effectiveDamAgentId,
           role: role as RegistryRole,
           reviewMode: shadow
             ? 'shadow'
@@ -866,30 +927,18 @@ function BindingForm({
             ...(tokenNum !== undefined ? { maxTokens: tokenNum } : {}),
           },
           isolation: {
-            boundaryId: get('boundary'),
+            boundaryId: effectiveBoundaryId,
             workspaceType: get(
               'workspace',
             ) as ProjectBindingConfig['isolation']['workspaceType'],
             credentialBoundary: get('credential') as 'shared' | 'isolated',
-            proof: get('proof') || null,
+            proof: effectiveProof,
             verified: data.has('verified'),
           },
         }
         save({ ...draft, bindings: upsert(draft.bindings, b, value) })
       }}
     >
-      <Field
-        name="id"
-        label="Binding ID"
-        value={b?.bindingId}
-        locked={!!b}
-        tip={{
-          label: 'Binding identifier',
-          content:
-            'Unique ID connecting one shared profile to one project and one isolated runtime agent.',
-        }}
-        hint={b ? 'Locked after creation.' : 'No spaces (e.g. binding-atlas-qa).'}
-      />
       <div className="rg-pair">
         <label>
           <span>
@@ -946,15 +995,17 @@ function BindingForm({
       </div>
       <fieldset>
         <legend>
-          {agents.length > 0 &&
-          agents.every((a) => a.damAgentId.startsWith('bob-'))
-            ? 'Discovered agents'
-            : 'Discovered runtime agents'}{' '}
+          {isBob ? 'Discovered agents' : 'Discovered runtime agents'}{' '}
           <HelpTip
             label="Runtime agent"
             content="Each active project binding requires its own isolated runtime agent ID."
           />
         </legend>
+        {isBob && !b && (
+          <p className="field-hint" style={{ marginTop: 0 }}>
+            Leave unselected to auto-generate <code>{autoAgentId}</code>.
+          </p>
+        )}
         {b && !agents.some((a) => a.damAgentId === b.damAgentId) && (
           <label className="rg-choice">
             <input
@@ -987,7 +1038,7 @@ function BindingForm({
                 type="radio"
                 name="agent"
                 value={a.damAgentId}
-                required
+                required={!(isBob && !b)}
                 defaultChecked={current}
                 disabled={!current && !!(bound || a.disabled || a.overBudget)}
               />
@@ -1183,13 +1234,19 @@ function BindingForm({
       <Field
         name="boundary"
         label="Boundary ID"
+        optional={isBob && !b}
         value={i?.boundaryId}
+        placeholder={isBob && !b ? autoAgentId : undefined}
         tip={{
           label: 'Isolation boundary ID',
           content:
             'Must be unique per project — two different projects cannot share the same isolation boundary.',
         }}
-        hint="Unique boundary identifier for this project."
+        hint={
+          isBob && !b
+            ? 'Leave blank to auto-generate from the agent ID.'
+            : 'Unique boundary identifier for this project.'
+        }
       />
       <div className="rg-pair">
         <Choice
@@ -1231,17 +1288,54 @@ function BindingForm({
         label="Proof reference"
         optional
         value={i?.proof ?? ''}
+        placeholder={isBob && !b ? autoProof : undefined}
         tip={{
           label: 'Isolation proof reference',
           content:
             'Non-secret attestation note or ticket ID confirming workspace isolation. Cannot be reused across different projects.',
         }}
-        hint="Reference only — never paste secrets or tokens."
+        hint={
+          isBob && !b
+            ? 'Leave blank to auto-generate a Bob Shell isolation note.'
+            : 'Reference only — never paste secrets or tokens.'
+        }
       />
       <label className="rg-choice">
         <input name="verified" type="checkbox" defaultChecked={i?.verified} />
         Isolation verified
       </label>
+      <details className="wh-tech-details">
+        <summary>Advanced</summary>
+        <div className="wh-tech-details-body">
+          <label>
+            <span>
+              Binding ID{' '}
+              <HelpTip
+                label="Binding identifier"
+                content="Internal unique link connecting one agent profile to one project. Auto-generated for you."
+              />
+            </span>
+            <input
+              name="id"
+              type="text"
+              value={bindingId}
+              readOnly={!!b}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => {
+                if (b) return
+                setBindingIdTouched(true)
+                setCustomBindingId(e.target.value)
+              }}
+            />
+            <small className="field-hint">
+              {b
+                ? 'Locked after creation.'
+                : 'Auto-generated for you. Edit only if you need a custom ID (no spaces).'}
+            </small>
+          </label>
+        </div>
+      </details>
     </Form>
   )
 }
