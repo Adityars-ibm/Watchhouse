@@ -53,6 +53,10 @@ type Options = {
     authorBindingId?: string
     evidence?: string[]
   }) => void
+  workspace?: {
+    isReady(projectId: string): boolean
+    ensureReady(projectId: string, repoFullName: string): Promise<void>
+  }
 }
 type State = {
   scheduleProvider?: Goal['provider']
@@ -256,17 +260,21 @@ export function createManager(o: Options) {
     s.queue.push(item)
     return item
   }
-  function hasGitHubRepo(c: Context): boolean {
-    if (!o.github || !o.deliveryStore || !c.intake.review_json) return false
+  function getGitHubRepoName(c: Context): string | null {
+    if (!o.github || !o.deliveryStore || !c.intake.review_json) return null
     try {
       const parsed = JSON.parse(String(c.intake.review_json)) as {
         report?: { repository?: { name?: string } }
       }
       const name = parsed?.report?.repository?.name?.trim()
-      return Boolean(name && validateGitHubRepo(name))
+      if (!name) return null
+      return validateGitHubRepo(name)
     } catch {
-      return false
+      return null
     }
+  }
+  function hasGitHubRepo(c: Context): boolean {
+    return Boolean(getGitHubRepoName(c))
   }
   function begin(c: Context, s: State, title: string) {
     check(terminal(s.goal), 'A goal is already active.')
@@ -831,6 +839,19 @@ export function createManager(o: Options) {
       recordRecentGoal(s)
       return
     }
+    if (auto && repoAttached && o.workspace) {
+      if (!o.workspace.isReady(id)) {
+        const cooldownUntil = workspaceSetupCooldown.get(id) ?? 0
+        const lastErr = workspaceSetupError.get(id)
+        g.reason =
+          clock() < cooldownUntil && lastErr
+            ? lastErr
+            : 'Cloning & bootstrapping project workspace…'
+        return
+      }
+      workspaceSetupCooldown.delete(id)
+      workspaceSetupError.delete(id)
+    }
     let capacity = (c.control?.activeCount ?? 0) + (c.control?.queuedCount ?? 0)
     for (const t of g.steps) {
       if (
@@ -1165,6 +1186,90 @@ export function createManager(o: Options) {
   const lastTickErrorByProject = new Map<string, string>()
   const inFlightAutoPublish = new Map<string, Promise<void>>()
   const autoPublishCooldown = new Map<string, number>()
+  const inFlightWorkspaceSetup = new Set<string>()
+  const inFlightWorkspacePromises = new Map<string, Promise<void>>()
+  const workspaceSetupCooldown = new Map<string, number>()
+  const workspaceSetupError = new Map<string, string>()
+  function findAutoWorkspaceCandidate(
+    c: Context,
+    s: State,
+  ): { projectId: string; goal: string; repoFullName: string } | null {
+    const g = s.goal
+    if (
+      !o.workspace ||
+      !g ||
+      g.status !== 'active' ||
+      g.registry !== c.reg.revision ||
+      !isL4Auto(c.project, s.policy)
+    ) {
+      return null
+    }
+    const repoFullName = getGitHubRepoName(c)
+    if (!repoFullName) return null
+    if (o.workspace.isReady(c.id)) {
+      workspaceSetupCooldown.delete(c.id)
+      workspaceSetupError.delete(c.id)
+      return null
+    }
+    return { projectId: c.id, goal: g.id, repoFullName }
+  }
+  function scheduleAutoWorkspace(
+    candidate: NonNullable<ReturnType<typeof findAutoWorkspaceCandidate>>,
+  ) {
+    const { projectId, goal, repoFullName } = candidate
+    if (inFlightWorkspaceSetup.has(projectId)) return
+    const cooldownUntil = workspaceSetupCooldown.get(projectId) ?? 0
+    if (clock() < cooldownUntil) return
+    inFlightWorkspaceSetup.add(projectId)
+    const promise = o
+      .workspace!.ensureReady(projectId, repoFullName)
+      .then(() => {
+        workspaceSetupCooldown.delete(projectId)
+        workspaceSetupError.delete(projectId)
+        logInfo('manager_auto_workspace_ready', {
+          projectId,
+          goalId: goal,
+          repo: repoFullName,
+        })
+      })
+      .catch((error) => {
+        workspaceSetupCooldown.set(projectId, clock() + 60_000)
+        const detail = error instanceof Error ? error.message : String(error)
+        const reason = sanitizeSummary(`Workspace setup failed: ${detail}`, 220)
+        workspaceSetupError.set(projectId, reason)
+        logError('manager_auto_workspace_error', {
+          projectId,
+          goalId: goal,
+          repo: repoFullName,
+          error: formatLogError(error),
+        })
+        try {
+          store.transaction(() => {
+            const s = load(projectId)
+            if (
+              s.goal?.id === goal &&
+              s.goal.status === 'active' &&
+              s.goal.reason !== reason
+            ) {
+              s.goal.reason = reason
+              save(projectId, s, reason)
+            }
+          })
+        } catch {
+          // Never mask workspace setup error handling.
+        }
+      })
+      .finally(() => {
+        inFlightWorkspaceSetup.delete(projectId)
+        inFlightWorkspacePromises.delete(projectId)
+      })
+    inFlightWorkspacePromises.set(projectId, promise)
+  }
+  async function flushAutoWorkspace() {
+    while (inFlightWorkspacePromises.size > 0) {
+      await Promise.allSettled([...inFlightWorkspacePromises.values()])
+    }
+  }
   function findAutoPublishCandidate(
     c: Context,
     s: State,
@@ -1335,14 +1440,18 @@ export function createManager(o: Options) {
     inFlightAutoPublish.set(key, promise)
   }
   async function flushAutoPublish() {
-    while (inFlightAutoPublish.size > 0) {
-      await Promise.allSettled([...inFlightAutoPublish.values()])
+    while (inFlightAutoPublish.size > 0 || inFlightWorkspacePromises.size > 0) {
+      await Promise.allSettled([
+        ...inFlightAutoPublish.values(),
+        ...inFlightWorkspacePromises.values(),
+      ])
     }
   }
   function tick() {
     for (const { project } of db.prepare('SELECT project FROM manager_projects').all()) {
       const id = String(project)
       try {
+        let pendingWorkspace: ReturnType<typeof findAutoWorkspaceCandidate> = null
         let pendingPublish: ReturnType<typeof findAutoPublishCandidate> = null
         store.transaction(() => {
           const s = load(id)
@@ -1360,8 +1469,10 @@ export function createManager(o: Options) {
               reason: s.goal?.reason ?? undefined,
             })
           }
+          pendingWorkspace = findAutoWorkspaceCandidate(c, s)
           pendingPublish = findAutoPublishCandidate(c, s)
         })
+        if (pendingWorkspace) scheduleAutoWorkspace(pendingWorkspace)
         if (pendingPublish) scheduleAutoPublish(pendingPublish)
         lastTickErrorByProject.delete(id)
       } catch (error) {
@@ -2604,7 +2715,7 @@ export function createManager(o: Options) {
               evidence: [
                 `PR Title: ${target.title}`,
                 `Summary: ${target.summary}`,
-                raw.slice(0, 4000),
+                raw.slice(0, 64000),
               ],
             })
           } catch {
@@ -2688,5 +2799,14 @@ export function createManager(o: Options) {
       return false
     }
   }
-  return { tick, result, claim, command, publish, canQueue, flushAutoPublish }
+  return {
+    tick,
+    result,
+    claim,
+    command,
+    publish,
+    canQueue,
+    flushAutoPublish,
+    flushAutoWorkspace,
+  }
 }

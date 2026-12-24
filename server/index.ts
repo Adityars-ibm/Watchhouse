@@ -2983,6 +2983,16 @@ async function main(): Promise<void> {
           resolveManagerWorkspace(t.repo).closePr(t, prNumber, reason, guard, redoKey),
       }
     : undefined
+  const projectLifecycle: ProjectLifecycleDeps = {
+    db: registryStore.db,
+    runStore,
+    workspaceRoot: bobWorkspaceRoot,
+    getGithubToken: () => readerToken || undefined,
+    onProjectChanged: () => {
+      refreshMappings(mappings())
+      void poller.pollOnce()
+    },
+  }
   if (managerEnabled)
     manager = createManager({
       runtime,
@@ -2997,6 +3007,53 @@ async function main(): Promise<void> {
       research,
       ownerId,
       ledger: ledgerService,
+      workspace: {
+        isReady: (projectId) => {
+          const repoFullName = resolveWorkspaceRepoFullName(
+            projectLifecycle,
+            ownerId,
+            projectId,
+          )
+          if (!repoFullName) return true
+          const ws = getWorkspaceState(
+            registryStore.db,
+            projectId,
+            repoFullName,
+            bobWorkspaceRoot,
+          )
+          if (ws.status === 'ready') return true
+          if (
+            ws.status === 'cloned' &&
+            Boolean(ws.clonePath) &&
+            (!ws.proposedSetupCmd || Boolean(ws.baseEnvPath))
+          ) {
+            return true
+          }
+          return false
+        },
+        ensureReady: async (projectId, repoFullName) => {
+          const ws = cloneAndInspectWorkspace(registryStore.db, {
+            projectId,
+            repoFullName,
+            workspaceRoot: bobWorkspaceRoot,
+            githubToken: projectLifecycle.getGithubToken?.(),
+          })
+          const setupCmd = ws.proposedSetupCmd?.trim()
+          if (setupCmd && ws.status !== 'ready' && !ws.baseEnvPath) {
+            const bootstrapped = await bootstrapWorkspace(registryStore.db, {
+              projectId,
+              repoFullName,
+              workspaceRoot: bobWorkspaceRoot,
+              approved: true,
+              setupCommand: setupCmd,
+              ...(ws.testCmd ? { testCommand: ws.testCmd } : {}),
+            })
+            if (bootstrapped.status === 'failed') {
+              throw new Error(bootstrapped.lastError || 'Workspace bootstrap failed.')
+            }
+          }
+        },
+      },
       onPrPublished: ({ prId, authorBindingId, evidence }) => {
         if (!activeRuntimeEnabled()) return
         requestAgentPrReviews({
@@ -3143,16 +3200,7 @@ async function main(): Promise<void> {
   const officeServer = createOfficeServer({
     manager,
     onboarding,
-    projectLifecycle: {
-      db: registryStore.db,
-      runStore,
-      workspaceRoot: bobWorkspaceRoot,
-      getGithubToken: () => readerToken || undefined,
-      onProjectChanged: () => {
-        refreshMappings(mappings())
-        void poller.pollOnce()
-      },
-    },
+    projectLifecycle,
     poller,
     sessionManager,
     registry,
