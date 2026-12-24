@@ -22,6 +22,7 @@ export type Restriction = {
 }
 export type Policy = {
   mode: (typeof modes)[number]
+  autoAdvance?: boolean
   rules: Restriction[]
   maxCycles: number
   cooldownMinutes: number
@@ -166,6 +167,20 @@ export type Goal = {
   implRevision?: number
   implFeedback?: string[]
 }
+export type QueuedGoal = {
+  id: string
+  title: string
+  created: number
+  source: 'owner' | 'continuous' | 'scheduled'
+}
+export type RecentGoal = {
+  id: string
+  title: string
+  status: Goal['status']
+  reason: string
+  created: number
+  finished: number
+}
 export type ManagerView = {
   provider: Goal['provider']
   scheduleProvider?: Goal['provider']
@@ -175,6 +190,8 @@ export type ManagerView = {
   policy: Policy
   amendmentRequested?: boolean
   goal?: Goal
+  queue: QueuedGoal[]
+  recentGoals: RecentGoal[]
   bindings: { id: string; role: string }[]
   effective: { action: Action; rule: Rule; reason: string }[]
   spend: number

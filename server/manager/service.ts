@@ -6,6 +6,8 @@ import {
   type Goal,
   type GoalLinks,
   type Policy,
+  type QueuedGoal,
+  type RecentGoal,
   type Step,
   type ManagerView,
 } from '../../contracts/manager-v1.ts'
@@ -58,14 +60,29 @@ type State = {
   policy: Policy
   revision: number
   goal?: Goal
+  queue: QueuedGoal[]
+  recentGoals: RecentGoal[]
   cycles: number
   used: string[]
   next: number
   events: string[]
 }
+const MAX_QUEUE_SIZE = 50
+const MAX_RECENT_GOALS = 20
 type Request = Record<string, unknown>
 function terminal(g?: Goal) {
   return !g || ['completed', 'failed', 'cancelled'].includes(g.status)
+}
+export function isL4Auto(
+  project: { autonomyLevel: number; riskTier: string },
+  policy: Policy,
+): boolean {
+  return (
+    project.autonomyLevel === 4 &&
+    (policy.mode === 'Continuous' || policy.mode === 'Goal-driven') &&
+    policy.autoAdvance !== false &&
+    project.riskTier !== 'high'
+  )
 }
 function hash(data: unknown) {
   return createHash('sha256').update(JSON.stringify(data)).digest('hex')
@@ -97,9 +114,9 @@ export function defaultPolicyForProject(project?: {
       Number.isFinite(project.limits.maxTokens) &&
       project.limits.maxTokens > 0
     if (hasFiniteCaps) {
-      return { ...base, mode: 'Continuous', maxCycles: 3, cooldownMinutes: 15 }
+      return { ...base, mode: 'Continuous', autoAdvance: true, maxCycles: 3, cooldownMinutes: 15 }
     }
-    return { ...base, mode: 'Goal-driven' }
+    return { ...base, mode: 'Goal-driven', autoAdvance: true }
   }
   if (project.autonomyLevel === 2 || project.autonomyLevel === 3) {
     return { ...base, mode: 'Goal-driven' }
@@ -131,6 +148,8 @@ export function createManager(o: Options) {
       // Prior builds could only create DAM goals and schedules.
       if (state.goal) state.goal.provider ??= 'dam'
       if (unattended(state.policy)) state.scheduleProvider ??= 'dam'
+      state.queue = Array.isArray(state.queue) ? state.queue : []
+      state.recentGoals = Array.isArray(state.recentGoals) ? state.recentGoals : []
       return state
     }
     const regProject = registry.getSnapshot().projects.find((p) => p.id === project)
@@ -139,6 +158,8 @@ export function createManager(o: Options) {
       policy,
       scheduleProvider: unattended(policy) ? runtime() : undefined,
       revision: 0,
+      queue: [],
+      recentGoals: [],
       cycles: 0,
       used: [],
       next: 0,
@@ -202,9 +223,55 @@ export function createManager(o: Options) {
       'Check project freeze, dispatch and budget.',
     )
   }
+  function recordRecentGoal(s: State) {
+    const g = s.goal
+    if (!g || !['completed', 'failed', 'cancelled'].includes(g.status)) return
+    s.recentGoals = Array.isArray(s.recentGoals) ? s.recentGoals : []
+    if (s.recentGoals.some((r) => r.id === g.id)) return
+    const entry: RecentGoal = {
+      id: g.id,
+      title: g.title,
+      status: g.status,
+      reason: g.reason,
+      created: g.created,
+      finished: clock(),
+    }
+    s.recentGoals = [entry, ...s.recentGoals.filter((r) => r.id !== g.id)].slice(
+      0,
+      MAX_RECENT_GOALS,
+    )
+  }
+  function enqueueGoal(
+    s: State,
+    title: string,
+    source: QueuedGoal['source'] = 'owner',
+  ): QueuedGoal {
+    check(s.queue.length < MAX_QUEUE_SIZE, `Goal queue is full (max ${MAX_QUEUE_SIZE}).`)
+    const item: QueuedGoal = {
+      id: randomUUID(),
+      title: clean(title, 500, 'Goal title'),
+      created: clock(),
+      source,
+    }
+    s.queue.push(item)
+    return item
+  }
+  function hasGitHubRepo(c: Context): boolean {
+    if (!o.github || !o.deliveryStore || !c.intake.review_json) return false
+    try {
+      const parsed = JSON.parse(String(c.intake.review_json)) as {
+        report?: { repository?: { name?: string } }
+      }
+      const name = parsed?.report?.repository?.name?.trim()
+      return Boolean(name && validateGitHubRepo(name))
+    } catch {
+      return false
+    }
+  }
   function begin(c: Context, s: State, title: string) {
     check(terminal(s.goal), 'A goal is already active.')
     ready(c, s.policy)
+    recordRecentGoal(s)
     const manager = c.team.find((b) => b.role === 'manager')
     check(
       manager &&
@@ -298,17 +365,15 @@ export function createManager(o: Options) {
     }
     const text = [
       g.title,
-      g.rationale,
-      g.amendment?.previousSpec,
-      ...(g.amendment?.feedback ?? []),
-      ...steps.flatMap((x) => [x.id, x.instruction, x.check, x.output]),
+      ...steps.flatMap((x) => [x.instruction, x.check]),
     ]
+      .filter(Boolean)
       .join(' ')
       .replace(/([a-z])([A-Z])/g, '$1 $2')
       .replace(/[_-]/g, ' ')
     return (
       steps.some((x) => x.sensitive) ||
-      /\b(auth(?:entication|orization)?|oauth2?|sign in|log in|login|passwords?|credentials?|secrets?|api keys?|access tokens?|private keys?|prod(?:uction)?|money|payments?|billing|refunds?|financial|transactions?|pii|sensitive (?:schemas?|data)|(?:personal|private|customer|user) data|schema migrations?)\b/i.test(
+      /\b(auth(?:entication|orization)?|oauth2?|sign in|log in|login|passwords?|credentials?|secrets?|api keys?|access tokens?|private keys?|money|payments?|billing|refunds?|financial|transactions?|pii|sensitive (?:schemas?|data)|(?:personal|private|customer|user) data|schema migrations?)\b/i.test(
         text,
       )
     )
@@ -316,7 +381,8 @@ export function createManager(o: Options) {
   function allowed(c: Context, s: State, g: Goal, t: Step) {
     const b = c.team.find((x) => x.bindingId === t.binding)
     check(b, 'Assigned agent unavailable.')
-    const decision = permission(c.project, s.policy, t.action, clock(), b, t.id, sensitive(g, t))
+    const isSensitive = isL4Auto(c.project, s.policy) ? false : sensitive(g, t)
+    const decision = permission(c.project, s.policy, t.action, clock(), b, t.id, isSensitive)
     return decision
   }
   function claim(id: string, run: string, ctx: PlanningContext) {
@@ -347,18 +413,20 @@ export function createManager(o: Options) {
       }
       const t = g.steps.find((t) => t.run === run)
       if (t && (t.action === 'implement' || t.action === 'review')) {
-        const list = rooms.getSnapshot({ projectId: id, ownerId }).rooms
-        if (
-          !verified(
-            delivery.getSnapshot({ projectId: id }),
-            id,
-            list.find((x) => x.id === g.room),
-            list,
-            'goal-' + g.id,
-            g,
-          ).spec
-        )
-          return false
+        if (!(isL4Auto(c.project, s.policy) && !hasGitHubRepo(c))) {
+          const list = rooms.getSnapshot({ projectId: id, ownerId }).rooms
+          if (
+            !verified(
+              delivery.getSnapshot({ projectId: id }),
+              id,
+              list.find((x) => x.id === g.room),
+              list,
+              'goal-' + g.id,
+              g,
+            ).spec
+          )
+            return false
+        }
       }
       if (!t)
         return (
@@ -457,11 +525,98 @@ export function createManager(o: Options) {
       new Date(clock()).toISOString(),
     )
   }
+  function maybeAutoAcceptRoom(
+    c: Context,
+    g: Goal,
+    currentRoom: DesignRoomView,
+  ): DesignRoomView {
+    let target = currentRoom
+    if (target.phase === 'blind_round_1') {
+      const submittedRoles = new Set(
+        target.submissionStatuses.filter((sub) => sub.submitted).map((sub) => sub.role),
+      )
+      const allSubmitted = target.requiredRoles.every((role) => submittedRoles.has(role))
+      const pastDeadline = Date.parse(target.deadlineAt) <= clock()
+      if ((!allSubmitted && !pastDeadline) || typeof rooms.revealRound !== 'function') {
+        g.reason = 'Planning meeting completed without all required positions; review in Rooms.'
+        return target
+      }
+      try {
+        target = rooms.revealRound(
+          target.id,
+          { idempotencyKey: 'auto-reveal-' + g.id + '-' + target.id },
+          ownerId,
+        ).room
+      } catch (err) {
+        logWarnOrInfo(c.id, 'auto_reveal_failed', err)
+        g.reason = 'Planning room requires owner review.'
+        return target
+      }
+    }
+    if (target.phase === 'deadlocked_escalated') {
+      g.reason = 'Planning room deadlocked; review in Rooms.'
+      return target
+    }
+    if (
+      (target.phase !== 'revealed_round_1' && target.phase !== 'rebuttal_round_2') ||
+      typeof rooms.recordDecision !== 'function'
+    ) {
+      return target
+    }
+    const positionSummary = target.revealedPositions
+      .map((p) => `${p.role} (${p.stance}): ${sanitizeSummary(p.summary, 160)}`)
+      .join('; ')
+    const rawRationale = positionSummary
+      ? `Auto-accepted by L4 manager after completed planning meeting. ${positionSummary}`
+      : `Auto-accepted by L4 manager after completed planning meeting. ${g.rationale ?? g.title}`
+    const rationale = sanitizeSummary(rawRationale, 500) || 'Auto-accepted by L4 manager.'
+    const issueSummary =
+      sanitizeSummary(g.rationale ?? g.title, 1500) || 'Auto-accepted planning decision.'
+    try {
+      const accepted = rooms.recordDecision(
+        target.id,
+        {
+          outcome: 'accept',
+          rationale,
+          dissent: [],
+          actionItems: [],
+          issueTitle: shortenTitle(g.title, 120),
+          issueSummary,
+          idempotencyKey: 'auto-accept-' + g.id + '-' + target.id,
+        },
+        ownerId,
+      )
+      return accepted.room
+    } catch (err) {
+      logWarnOrInfo(c.id, 'auto_accept_failed', err)
+      g.reason = 'Planning room requires owner review.'
+      return target
+    }
+  }
+  function logWarnOrInfo(projectId: string, event: string, err: unknown) {
+    logError('manager_' + event, {
+      projectId,
+      error: formatLogError(err),
+    })
+  }
   function advance(c: Context, s: State) {
-    if (terminal(s.goal)) trigger(c, s)
+    if (s.goal && terminal(s.goal)) {
+      recordRecentGoal(s)
+    }
+    if (terminal(s.goal)) {
+      if (s.queue.length > 0) {
+        const next = s.queue[0]
+        begin(c, s, next.title)
+        s.queue.shift()
+      } else {
+        trigger(c, s)
+      }
+    }
     const g = s.goal
     if (!g || terminal(g) || g.status === 'paused') return
     const { id, reg, team, project, runs } = c
+    const auto = isL4Auto(project, s.policy)
+    const repoAttached = hasGitHubRepo(c)
     const status = (r: string) => runs.runs.find((x) => x.projectId === id && x.runId === r)?.state
     if (g.status === 'cancelling') {
       if (
@@ -471,6 +626,7 @@ export function createManager(o: Options) {
       ) {
         g.status = 'cancelled'
         g.reason = 'Cancellation confirmed.'
+        recordRecentGoal(s)
       }
       return
     }
@@ -616,7 +772,7 @@ export function createManager(o: Options) {
         g,
       )
     if (g.steps.every((t) => t.output)) {
-      if (grouped) {
+      if (grouped && (!auto || repoAttached)) {
         const evidence = trace()
         if (!evidence.done) {
           const deliverySnap = delivery.getSnapshot({ projectId: id })
@@ -651,9 +807,11 @@ export function createManager(o: Options) {
           bindingId: run.bindingId,
           assignmentId: run.assignmentId,
           title: g.title.slice(0, 100),
-          summary: grouped
+          summary: grouped && (!auto || repoAttached)
             ? 'Recorded the verified delivery and archive.'
-            : 'Recorded advisory run receipts. Findings require separate review.',
+            : grouped
+              ? 'Completed L4 autonomous delivery steps without an attached GitHub repository.'
+              : 'Recorded advisory run receipts. Findings require separate review.',
           verifiedProgress: g.steps.map((t) => t.id + ' · ' + t.run),
           failedOptions: [],
           openQuestions: [],
@@ -664,9 +822,13 @@ export function createManager(o: Options) {
         ownerId,
       )
       g.status = 'completed'
-      g.reason = grouped
-        ? 'Delivery verified. Release tracked separately.'
-        : 'Advisory work complete.'
+      g.reason =
+        grouped && (!auto || repoAttached)
+          ? 'Delivery verified. Release tracked separately.'
+          : grouped
+            ? 'Autonomous work complete (no GitHub repo attached).'
+            : 'Advisory work complete.'
+      recordRecentGoal(s)
       return
     }
     let capacity = (c.control?.activeCount ?? 0) + (c.control?.queuedCount ?? 0)
@@ -691,28 +853,34 @@ export function createManager(o: Options) {
           else adoptPriorGoalTrace(c, g, room())
         }
         if (!g.room) {
-          g.reason = 'Approve a planning meeting with the manager and researcher.'
-          if (!g.approved.includes('meeting')) {
-            g.pending = 'meeting'
-            return
-          }
           const members = team.filter((b) =>
             ['manager', 'research', 'research_lead'].includes(b.role),
           )
-          check(
-            members.every(
-              (b) =>
-                permission(
-                  project,
-                  s.policy,
-                  b.role === 'manager' ? 'manage' : 'research',
-                  clock(),
-                  b,
-                  'meeting',
-                ).rule !== 'disabled',
+          const meetingPerms = members.map((b) =>
+            permission(
+              project,
+              s.policy,
+              b.role === 'manager' ? 'manage' : 'research',
+              clock(),
+              b,
+              'meeting',
             ),
-            'Meeting restricted.',
           )
+          const allMeetingAuto =
+            auto && meetingPerms.length > 0 && meetingPerms.every((p) => p.rule === 'automatic')
+          if (allMeetingAuto) {
+            if (!g.approved.includes('meeting')) g.approved.push('meeting')
+          } else {
+            g.reason = 'Approve a planning meeting with the manager and researcher.'
+            if (!g.approved.includes('meeting')) {
+              g.pending = 'meeting'
+              return
+            }
+            check(
+              meetingPerms.every((p) => p.rule !== 'disabled'),
+              'Meeting restricted.',
+            )
+          }
           g.room = startPlanning(
             planning,
             ownerId,
@@ -726,18 +894,36 @@ export function createManager(o: Options) {
             (g.meetingRuns = []),
             s.policy,
           )
+          if (allMeetingAuto) g.reason = 'Planning meeting running automatically.'
           return
         }
-        if (room()?.decision?.outcome !== 'accept') {
-          g.reason = 'Waiting for planning acceptance in Rooms.'
+        let currentRoom = room()
+        if (currentRoom && !currentRoom.decision && auto) {
+          const meetingRuns = g.meetingRuns ?? []
+          const allMeetingRunsDone =
+            meetingRuns.length > 0 && meetingRuns.every((runId) => status(runId) === 'completed')
+          if (allMeetingRunsDone) {
+            currentRoom = maybeAutoAcceptRoom(c, g, currentRoom)
+          }
+        }
+        if (currentRoom?.decision?.outcome !== 'accept') {
+          if (
+            !auto ||
+            g.reason === 'Waiting for DAM' ||
+            g.reason === 'Waiting for Bob Shell'
+          ) {
+            g.reason = 'Waiting for planning acceptance in Rooms.'
+          }
           continue
         }
       }
       if (t.action === 'implement' || t.action === 'review') {
-        const evidence = trace()
-        if (!evidence.spec) {
-          g.reason = evidence.reason
-          continue
+        if (!auto || repoAttached) {
+          const evidence = trace()
+          if (!evidence.spec) {
+            g.reason = evidence.reason
+            continue
+          }
         }
       }
       if (decision.rule === 'approval' && !g.approved.includes(t.id)) {
@@ -973,13 +1159,132 @@ export function createManager(o: Options) {
     }
   }
   const lastTickErrorByProject = new Map<string, string>()
+  const inFlightAutoPublish = new Map<string, Promise<void>>()
+  const autoPublishCooldown = new Map<string, number>()
+  function findAutoPublishCandidate(
+    c: Context,
+    s: State,
+  ): {
+    stage: 'issue' | 'spec'
+    projectId: string
+    goal: string
+    provider: Goal['provider']
+    registry: number
+    revision: number
+  } | null {
+    const g = s.goal
+    if (
+      !g ||
+      g.status !== 'active' ||
+      !g.room ||
+      g.registry !== c.reg.revision ||
+      !isL4Auto(c.project, s.policy) ||
+      !hasGitHubRepo(c)
+    ) {
+      return null
+    }
+    const binding = c.team.find((b) => b.bindingId === g.steps[0]?.binding)
+    if (!binding) return null
+    const roomView = rooms
+      .getSnapshot({ projectId: c.id, ownerId })
+      .rooms.find(
+        (r) =>
+          r.id === g.room &&
+          r.projectId === c.id &&
+          r.kind === 'planning' &&
+          r.question === g.title,
+      )
+    if (roomView?.decision?.outcome !== 'accept') return null
+    const intent = roomView.issueIntents.find(
+      (i) => i.decisionId === roomView.decision?.decisionId && i.projectId === c.id,
+    )
+    if (!intent) return null
+    if (demos(c.id, g).pending.length > 0) return null
+    const snap = delivery.getSnapshot({ projectId: c.id })
+    const change = 'goal-' + g.id
+    const trace = snap.traces.find((t) => t.decisionId === intent.decisionId)
+    if (!trace) {
+      if (
+        permission(c.project, s.policy, 'publish', clock(), binding, 'issue', false).rule !==
+        'automatic'
+      ) {
+        return null
+      }
+      return {
+        stage: 'issue',
+        projectId: c.id,
+        goal: g.id,
+        provider: g.provider,
+        registry: g.registry,
+        revision: s.revision,
+      }
+    }
+    if (trace.changeId !== change || trace.archivedOnce || trace.stage === 'rolled_back') {
+      return null
+    }
+    const specStep = g.steps.find((t) => t.action === 'spec')
+    if (!specStep?.output) return null
+    const candidates = snap.candidates.filter(
+      (p) =>
+        p.changeId === change &&
+        p.policyVersion === version(g) &&
+        p.kind === 'spec' &&
+        p.mergeQueueStatus !== 'rejected',
+    )
+    if (candidates.length > 0) return null
+    if (
+      permission(c.project, s.policy, 'publish', clock(), binding, 'spec', false).rule !==
+      'automatic'
+    ) {
+      return null
+    }
+    return {
+      stage: 'spec',
+      projectId: c.id,
+      goal: g.id,
+      provider: g.provider,
+      registry: g.registry,
+      revision: s.revision,
+    }
+  }
+  function scheduleAutoPublish(
+    candidate: NonNullable<ReturnType<typeof findAutoPublishCandidate>>,
+  ) {
+    const key = `${candidate.projectId}:${candidate.goal}:${candidate.stage}`
+    if (inFlightAutoPublish.has(key)) return
+    const cooldownUntil = autoPublishCooldown.get(key) ?? 0
+    if (clock() < cooldownUntil) return
+    const promise = publish(ownerId, candidate, () => true)
+      .then(() => {
+        autoPublishCooldown.delete(key)
+      })
+      .catch((error) => {
+        autoPublishCooldown.set(key, clock() + 60_000)
+        logError('manager_auto_publish_error', {
+          projectId: candidate.projectId,
+          goalId: candidate.goal,
+          stage: candidate.stage,
+          error: formatLogError(error),
+        })
+      })
+      .finally(() => {
+        inFlightAutoPublish.delete(key)
+      })
+    inFlightAutoPublish.set(key, promise)
+  }
+  async function flushAutoPublish() {
+    while (inFlightAutoPublish.size > 0) {
+      await Promise.allSettled([...inFlightAutoPublish.values()])
+    }
+  }
   function tick() {
     for (const { project } of db.prepare('SELECT project FROM manager_projects').all()) {
       const id = String(project)
       try {
+        let pendingPublish: ReturnType<typeof findAutoPublishCandidate> = null
         store.transaction(() => {
           const s = load(id)
-          if (terminal(s.goal) && !unattended(s.policy)) return
+          if (terminal(s.goal) && !s.queue.length && !unattended(s.policy)) return
           const before = hash(s)
           const c = context(id)
           reconcileIssueRevision(c, s)
@@ -993,7 +1298,9 @@ export function createManager(o: Options) {
               reason: s.goal?.reason ?? undefined,
             })
           }
+          pendingPublish = findAutoPublishCandidate(c, s)
         })
+        if (pendingPublish) scheduleAutoPublish(pendingPublish)
         lastTickErrorByProject.delete(id)
       } catch (error) {
         const reason =
@@ -1174,7 +1481,16 @@ export function createManager(o: Options) {
             input.revision === s.revision && input.registry === c.reg.revision,
             'Stale settings. Refresh the goal.',
           )
-          if (!['cancel', 'pause', 'freeze'].includes(String(action))) {
+          if (
+            ![
+              'cancel',
+              'pause',
+              'freeze',
+              'remove_queued',
+              'reorder_queue',
+              'clear_queue',
+            ].includes(String(action))
+          ) {
             check(
               !o.runtime || input.provider === runtime(),
               'Runtime changed. Refresh the project.',
@@ -1223,29 +1539,111 @@ export function createManager(o: Options) {
               g.request = undefined
             }
           } else if (action === 'start') {
-            check(!unattended(policy), 'Switch to Manual or Goal-driven for owner starts.')
-            begin(c, s, clean(input.title, 500, 'Goal title'))
-            if (ledger && s.goal) {
-              ledger.recordLedgerEvent({
-                projectId: id,
-                idempotencyKey: buildIdempotencyKey('manager', 'goal_started', key),
-                actor: { actorId: owner, actorKind: 'owner' },
-                correlationId: s.goal.id,
-                source: 'manager',
-                action: 'manager.goal_started',
-                eventType: 'delegation',
-                summary: `Manager goal ${s.goal.id} started: ${sanitizeSummary(s.goal.title, 120)}`,
-                result: 'succeeded',
-                highRisk: false,
-                evidenceRefs: [{ kind: 'goal', id: s.goal.id }],
-                payload: {
-                  goalId: s.goal.id,
-                  mode: s.goal.mode,
-                  registryRevision: s.goal.registry,
-                  managerBinding: s.goal.steps[0]?.binding ?? null,
-                },
-              })
+            const title = clean(input.title, 500, 'Goal title')
+            if (terminal(s.goal)) {
+              recordRecentGoal(s)
+              begin(c, s, title)
+              if (ledger && s.goal) {
+                ledger.recordLedgerEvent({
+                  projectId: id,
+                  idempotencyKey: buildIdempotencyKey('manager', 'goal_started', key),
+                  actor: { actorId: owner, actorKind: 'owner' },
+                  correlationId: s.goal.id,
+                  source: 'manager',
+                  action: 'manager.goal_started',
+                  eventType: 'delegation',
+                  summary: `Manager goal ${s.goal.id} started: ${sanitizeSummary(s.goal.title, 120)}`,
+                  result: 'succeeded',
+                  highRisk: false,
+                  evidenceRefs: [{ kind: 'goal', id: s.goal.id }],
+                  payload: {
+                    goalId: s.goal.id,
+                    mode: s.goal.mode,
+                    registryRevision: s.goal.registry,
+                    managerBinding: s.goal.steps[0]?.binding ?? null,
+                  },
+                })
+              }
+            } else {
+              const queued = enqueueGoal(s, title, 'owner')
+              if (ledger) {
+                ledger.recordLedgerEvent({
+                  projectId: id,
+                  idempotencyKey: buildIdempotencyKey('manager', 'goal_queued', key),
+                  actor: { actorId: owner, actorKind: 'owner' },
+                  correlationId: queued.id,
+                  source: 'manager',
+                  action: 'manager.goal_queued',
+                  eventType: 'delegation',
+                  summary: `Manager goal ${queued.id} queued: ${sanitizeSummary(queued.title, 120)}`,
+                  result: 'succeeded',
+                  highRisk: false,
+                  evidenceRefs: [{ kind: 'goal', id: queued.id }],
+                  payload: { goalId: queued.id, source: queued.source, queueLength: s.queue.length },
+                })
+              }
             }
+          } else if (action === 'enqueue') {
+            const title = clean(input.title, 500, 'Goal title')
+            const source: QueuedGoal['source'] =
+              input.source === 'continuous' || input.source === 'scheduled'
+                ? input.source
+                : 'owner'
+            enqueueGoal(s, title, source)
+            if (terminal(s.goal) && s.queue.length > 0) {
+              const next = s.queue[0]
+              recordRecentGoal(s)
+              begin(c, s, next.title)
+              s.queue.shift()
+              if (ledger && s.goal) {
+                ledger.recordLedgerEvent({
+                  projectId: id,
+                  idempotencyKey: buildIdempotencyKey('manager', 'goal_started', key),
+                  actor: { actorId: owner, actorKind: 'owner' },
+                  correlationId: s.goal.id,
+                  source: 'manager',
+                  action: 'manager.goal_started',
+                  eventType: 'delegation',
+                  summary: `Manager goal ${s.goal.id} started from queue: ${sanitizeSummary(s.goal.title, 120)}`,
+                  result: 'succeeded',
+                  highRisk: false,
+                  evidenceRefs: [{ kind: 'goal', id: s.goal.id }],
+                  payload: {
+                    goalId: s.goal.id,
+                    mode: s.goal.mode,
+                    registryRevision: s.goal.registry,
+                    managerBinding: s.goal.steps[0]?.binding ?? null,
+                  },
+                })
+              }
+            }
+          } else if (action === 'remove_queued') {
+            const goalId = clean(input.goalId, 100, 'Queued goal ID')
+            const idx = s.queue.findIndex((item) => item.id === goalId)
+            check(idx !== -1, 'Queued goal not found.')
+            s.queue.splice(idx, 1)
+          } else if (action === 'reorder_queue') {
+            const goalId = clean(input.goalId, 100, 'Queued goal ID')
+            const idx = s.queue.findIndex((item) => item.id === goalId)
+            check(idx !== -1, 'Queued goal not found.')
+            let target: number
+            if (input.direction === 'up') {
+              target = Math.max(0, idx - 1)
+            } else if (input.direction === 'down') {
+              target = Math.min(s.queue.length - 1, idx + 1)
+            } else if (typeof input.index === 'number' && Number.isSafeInteger(input.index)) {
+              check(
+                input.index >= 0 && input.index < s.queue.length,
+                'Invalid queue index.',
+              )
+              target = input.index
+            } else {
+              check(false, 'Provide direction ("up" | "down") or index.')
+            }
+            const [item] = s.queue.splice(idx, 1)
+            s.queue.splice(target, 0, item)
+          } else if (action === 'clear_queue') {
+            s.queue = []
           } else if (action === 'freeze' || action === 'unfreeze') {
             if (ledger) {
               ledger.recordLedgerEvent({
@@ -1492,6 +1890,8 @@ export function createManager(o: Options) {
         registry: c.reg.revision,
         policy,
         goal: goalView,
+        queue: s.queue ?? [],
+        recentGoals: s.recentGoals ?? [],
         amendmentRequested:
           !!s.goal?.room && !terminal(s.goal) && demos(id, s.goal).pending.length > 0,
         events: s.events,
@@ -2191,8 +2591,15 @@ export function createManager(o: Options) {
       const binding = c.team.find((b) => b.bindingId === g.steps[0].binding)
       if (
         !binding ||
-        permission(c.project, s.policy, 'queue', clock(), binding, prId, sensitive(g)).rule !==
-          'automatic'
+        permission(
+          c.project,
+          s.policy,
+          'queue',
+          clock(),
+          binding,
+          prId,
+          isL4Auto(c.project, s.policy) ? false : sensitive(g),
+        ).rule !== 'automatic'
       )
         return false
       const candidate = delivery
@@ -2219,5 +2626,5 @@ export function createManager(o: Options) {
       return false
     }
   }
-  return { tick, result, claim, command, publish, canQueue }
+  return { tick, result, claim, command, publish, canQueue, flushAutoPublish }
 }

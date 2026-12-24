@@ -32,6 +32,7 @@ export function validate(policy: Policy, p: ProjectConfig, team: ProjectBindingC
       Object.keys(policy).every((k) =>
         [
           'mode',
+          'autoAdvance',
           'rules',
           'maxCycles',
           'cooldownMinutes',
@@ -42,6 +43,7 @@ export function validate(policy: Policy, p: ProjectConfig, team: ProjectBindingC
         ].includes(k),
       ) &&
       modes.includes(policy.mode) &&
+      (policy.autoAdvance === undefined || typeof policy.autoAdvance === 'boolean') &&
       Array.isArray(policy.rules) &&
       policy.rules.length <= 100,
     'Invalid policy.',
