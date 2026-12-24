@@ -9,7 +9,9 @@ import { createMemoryInboxStore } from '../server/store/memory-inbox-store.ts'
 import { createMemoryService } from '../server/memory/service.ts'
 import { createRunControlStore } from '../server/store/run-control-store.ts'
 import { createRunSupervisor, fullRunControlCapabilities } from '../server/runs/supervisor.ts'
-import { createManager, defaultPolicyForProject } from '../server/manager/service.ts'
+import { createManager, defaultPolicyForProject, isL4Auto } from '../server/manager/service.ts'
+import { createRoomsStore } from '../server/store/rooms-store.ts'
+import { createRoomsService } from '../server/rooms/service.ts'
 import { buildGhEnv } from '../server/delivery/github-adapter.ts'
 import {
   completeAgentPrReview,
@@ -25,6 +27,7 @@ import {
   formatIssueBody,
   formatPrBody,
   formatPrTitle,
+  parseFileProposalJson,
 } from '../server/manager/github.ts'
 import { verified } from '../server/manager/delivery.ts'
 import { validateDeliverySnapshot } from '../src/delivery/validation.ts'
@@ -933,17 +936,16 @@ test('dynamic flags, stale provider commands and unattended runtime changes fail
   assert.equal(h.status().goal.provider, 'bob')
 })
 
-test('L4 requires owner approval for sensitive goals and newly discovered sensitive steps', async (t) => {
+test('L4 with autoAdvance: false requires owner approval for sensitive goals and newly discovered sensitive steps', async (t) => {
   for (const title of [
     'authentication',
     'Rotate credentials',
-    'Deploy to production',
     'Move money',
     'Sensitive schema',
     'sensitive data',
   ]) {
     const h = fixture(t, 4)
-    h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+    h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven', autoAdvance: false } })
     h.cmd('start', { title })
     h.tick()
     assert.equal(h.status().goal.pending, 'manager', title)
@@ -952,7 +954,7 @@ test('L4 requires owner approval for sensitive goals and newly discovered sensit
   for (const extra of [{ instruction: 'Check payments' }, { sensitive: true }]) {
     const h = fixture(t, 4)
     h.options.answer = () => JSON.stringify({ ...plan, steps: [{ ...plan.steps[0], ...extra }] })
-    h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+    h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven', autoAdvance: false } })
     h.cmd('start', { title: 'Research mail' })
     h.tick()
     await h.run()
@@ -1007,7 +1009,11 @@ test('sensitive goals are blocked by canQueue() at L3/L4 and use riskCategory se
       provider: v0.provider,
       registry: v0.registry,
       revision: v0.revision,
-      policy: { ...defaults, mode: 'Goal-driven' },
+      policy: {
+        ...defaults,
+        mode: 'Goal-driven',
+        ...(level === 4 ? { autoAdvance: false } : {}),
+      },
     })
     const v1 = mgr.command('local-owner', { action: 'status', projectId: h.project.id })
     mgr.command('local-owner', {
@@ -1317,10 +1323,12 @@ test('autonomy-based default Manager policies apply only when no saved row exist
   assert.equal(defaultPolicyForProject({ autonomyLevel: 3, limits: { maxSpendUsd: 5, maxTokens: 30000 } }).mode, 'Goal-driven')
   assert.deepEqual(
     defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 5, maxTokens: 30000 } }),
-    { ...defaults, mode: 'Continuous', maxCycles: 3, cooldownMinutes: 15 },
+    { ...defaults, mode: 'Continuous', autoAdvance: true, maxCycles: 3, cooldownMinutes: 15 },
   )
   assert.equal(defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 0, maxTokens: 30000 } }).mode, 'Goal-driven')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 0, maxTokens: 30000 } }).autoAdvance, true)
   assert.equal(defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 5, maxTokens: 0 } }).mode, 'Goal-driven')
+  assert.equal(defaultPolicyForProject({ autonomyLevel: 4, limits: { maxSpendUsd: 5, maxTokens: 0 } }).autoAdvance, true)
 
   // Verify through createManager status() with no manager_projects row
   for (const [level, expectedMode] of [
@@ -2876,3 +2884,788 @@ test('goal completes on next tick after direct Delivery archive and publish repo
   assert.equal(h.status().goal.status, 'completed')
   assert.equal(h.status().goal.reason, 'Delivery verified. Release tracked separately.')
 })
+
+function addL4DeliveryTeam(h) {
+  const snap = h.options.registry.getSnapshot()
+  const base = snap.bindings[0]
+  const baseProfile = snap.profiles[0]
+  const additions = ['architect', 'backend', 'security']
+  const bindings = [...snap.bindings]
+  const profiles = [...snap.profiles]
+  const discovered = []
+  for (const role of additions) {
+    const b = structuredClone(base)
+    b.bindingId = b.damAgentId = 'binding-' + role
+    b.isolation.boundaryId = 'boundary-' + role
+    b.profileId = role
+    b.role = role
+    bindings.push(b)
+    profiles.push({ ...baseProfile, id: role, name: role, defaultRole: role })
+    discovered.push(b)
+  }
+  const origDiscovered = snap.discoveredAgents
+  // Re-register with extra team members
+  const newRegistry = createRegistryService({
+    store: h.store,
+    getDiscoveredAgents: () => [
+      ...origDiscovered,
+      ...discovered.map((b) => ({
+        damAgentId: b.damAgentId,
+        disabled: false,
+        overBudget: false,
+        displayLabel: b.role,
+        alreadyBoundToProjectId: null,
+      })),
+    ],
+  })
+  newRegistry.apply({
+    projects: snap.projects,
+    profiles,
+    bindings,
+    expectedRevision: h.store.getRevision(),
+    idempotencyKey: 'l4-team-' + randomUUID(),
+  })
+  h.options.registry = newRegistry
+  return bindings
+}
+
+test('isL4Auto helper and policy.autoAdvance validation', (t) => {
+  const { project, team } = fixture(t, 4)
+  assert.equal(isL4Auto(project, { ...defaults, mode: 'Continuous' }), true)
+  assert.equal(isL4Auto(project, { ...defaults, mode: 'Continuous', autoAdvance: true }), true)
+  assert.equal(isL4Auto(project, { ...defaults, mode: 'Goal-driven' }), true)
+  assert.equal(isL4Auto(project, { ...defaults, mode: 'Goal-driven', autoAdvance: false }), false)
+  assert.equal(isL4Auto(project, { ...defaults, mode: 'Manual', autoAdvance: true }), false)
+  assert.equal(isL4Auto(project, { ...defaults, mode: 'Scheduled', autoAdvance: true }), false)
+  assert.equal(isL4Auto({ ...project, riskTier: 'high' }, { ...defaults, mode: 'Continuous' }), false)
+  assert.equal(isL4Auto({ ...project, autonomyLevel: 3 }, { ...defaults, mode: 'Goal-driven' }), false)
+  validate({ ...defaults, mode: 'Continuous', autoAdvance: true }, project, team)
+  validate({ ...defaults, mode: 'Goal-driven', autoAdvance: false }, project, team)
+  assert.throws(() => validate({ ...defaults, mode: 'Goal-driven', autoAdvance: 'yes' }, project, team))
+})
+
+test('sensitive heuristic does not false-positive on production or upstream step output prose', async (t) => {
+  // 1. "Deploy to production" alone does not pause even at L4 with autoAdvance: false
+  const h1 = fixture(t, 4)
+  h1.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven', autoAdvance: false } })
+  h1.cmd('start', { title: 'Deploy to production' })
+  h1.tick()
+  assert.equal(h1.status().goal.pending, undefined)
+  assert.ok(h1.status().goal.steps[0].run)
+
+  // 2. Upstream research output mentioning "password", "billing", "oauth" does NOT pause downstream step
+  const h2 = fixture(t, 4)
+  h2.options.answer = (planning) =>
+    planning?.stage === 'manage'
+      ? JSON.stringify({
+          rationale: 'Read docs then summarize',
+          steps: [
+            {
+              id: 'scan',
+              action: 'research',
+              binding: 'binding-1',
+              instruction: 'Inspect readme',
+              check: 'Return summary',
+              depends: [],
+            },
+            {
+              id: 'followup',
+              action: 'research',
+              binding: 'binding-1',
+              instruction: 'Format outline',
+              check: 'Markdown list',
+              depends: ['scan'],
+            },
+          ],
+        })
+      : 'Notes mention password resets, oauth flows, and billing terms found in old docs.'
+  h2.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven', autoAdvance: false } })
+  h2.cmd('start', { title: 'Summarize repository documentation' })
+  h2.tick()
+  await h2.run() // manager
+  h2.tick()
+  await h2.run() // scan (outputs prose containing sensitive keywords)
+  h2.tick()
+  assert.equal(h2.status().goal.pending, undefined)
+  assert.ok(h2.status().goal.steps.find((s) => s.id === 'followup')?.run)
+})
+
+test('L4 auto-run completes end-to-end without GitHub repo (no meeting pause, auto-accept room, Continuous owner start)', async (t) => {
+  const h = fixture(t, 4)
+  addL4DeliveryTeam(h)
+  const roomsStore = createRoomsStore({ db: h.store.db, transaction: h.store.transaction, clock: h.options.clock })
+  const roomsService = createRoomsService({ store: roomsStore, registryStore: h.store, clock: h.options.clock })
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry, allowDisposableAdapter: true })
+  Object.assign(h.options, { deliveryStore: ds, delivery })
+  h.options.planning.rooms = roomsService
+  h.options.research = { getSnapshot: () => ({ pitches: [] }) }
+
+  let currentChange = ''
+  h.options.answer = (planning) => {
+    if (planning?.managerId) currentChange = 'goal-' + planning.managerId
+    if (planning?.stage === 'manage') {
+      return JSON.stringify({
+        rationale: 'Deliver auth improvements',
+        steps: [
+          {
+            id: 'spec-step',
+            action: 'spec',
+            binding: 'binding-architect',
+            instruction: 'Draft OpenSpec proposal for authentication',
+            check: 'Valid OpenSpec JSON',
+            depends: [],
+          },
+          {
+            id: 'impl-step',
+            action: 'implement',
+            binding: 'binding-backend',
+            instruction: 'Implement spec',
+            check: 'Tests pass',
+            depends: ['spec-step'],
+            sensitive: true,
+          },
+          {
+            id: 'review-step',
+            action: 'review',
+            binding: 'binding-security',
+            instruction: 'Security review',
+            check: 'Review complete',
+            depends: ['impl-step'],
+          },
+        ],
+      })
+    }
+    if (planning?.stage === 'spec') {
+      return JSON.stringify({
+        files: [{ path: `openspec/changes/${currentChange}/proposal.md`, content: '# Proposal\n' }],
+      })
+    }
+    if (planning?.stage === 'implement') {
+      return JSON.stringify({ files: [{ path: 'src/auth.ts', content: 'export const ok = true\n' }] })
+    }
+    return 'Looks clean.'
+  }
+
+  h.restart()
+  // Default policy for L4 is Continuous + autoAdvance: true
+  assert.equal(h.status().policy.mode, 'Continuous')
+  assert.equal(h.status().policy.autoAdvance, true)
+
+  // Owner can start directly in Continuous mode even with sensitive title
+  h.cmd('start', { title: 'Rotate authentication credentials' })
+  h.tick()
+  assert.equal(h.status().goal.pending, undefined)
+  await h.run() // manager step
+
+  // Next tick automatically starts planning meeting without pending='meeting'
+  h.tick()
+  const afterPlan = h.status().goal
+  assert.equal(afterPlan.pending, undefined)
+  assert.ok(afterPlan.room, 'expected planning room to auto-start')
+  assert.ok(afterPlan.approved.includes('meeting'))
+  assert.equal(afterPlan.meetingRuns.length, 2)
+
+  // Complete both meeting runs and record blind round-1 positions
+  for (const runId of afterPlan.meetingRuns) {
+    const claimed = await h.supervisor.claimAndExecuteNext('test')
+    assert.equal(claimed.claimed, true)
+    await h.supervisor.executeRunCommand(claimed.run.runId, {
+      command: 'reconcile',
+      reason: 'done',
+      idempotencyKey: randomUUID(),
+    })
+    assert.ok(afterPlan.meetingRuns.includes(claimed.run.runId))
+    const role = claimed.run.bindingId === 'binding-0' ? 'manager' : 'research'
+    roomsService.submitPosition(
+      afterPlan.room,
+      {
+        round: 1,
+        participantId: claimed.run.bindingId,
+        role,
+        stance: 'accept',
+        severity: 'info',
+        summary: `${role} supports proceeding.`,
+        evidence: [],
+        idempotencyKey: randomUUID(),
+      },
+      'local-owner',
+    )
+  }
+
+  // Next tick auto-reveals, auto-accepts room, and dispatches spec step
+  h.tick()
+  const roomView = roomsService.getSnapshot({ projectId: h.project.id, ownerId: 'local-owner' }).rooms[0]
+  assert.equal(roomView.decision?.outcome, 'accept')
+  assert.equal(roomView.issueIntents.length, 1)
+  assert.ok(h.status().goal.steps.find((s) => s.id === 'spec-step').run)
+
+  await h.run() // spec-step
+  h.tick() // skips missing-GitHub gate and dispatches impl-step even though sensitive: true
+  assert.equal(h.status().goal.pending, undefined)
+  assert.ok(h.status().goal.steps.find((s) => s.id === 'impl-step').run)
+
+  await h.run() // impl-step
+  h.tick() // dispatches review-step
+  assert.ok(h.status().goal.steps.find((s) => s.id === 'review-step').run)
+
+  await h.run() // review-step
+  h.tick() // completes cleanly without deadlocking on missing GitHub PRs
+  const finished = h.status()
+  assert.equal(finished.goal.status, 'completed', finished.goal.reason)
+  assert.match(finished.goal.reason, /no GitHub repo attached/i)
+  assert.equal(finished.recentGoals.length, 1)
+  assert.equal(finished.recentGoals[0].id, finished.goal.id)
+  assert.equal(finished.recentGoals[0].status, 'completed')
+})
+
+test('L4 auto-run with GitHub repo auto-publishes parent issue and spec PR after room auto-accept', async (t) => {
+  const h = fixture(t, 4)
+  addL4DeliveryTeam(h)
+  const roomsStore = createRoomsStore({ db: h.store.db, transaction: h.store.transaction, clock: h.options.clock })
+  const roomsService = createRoomsService({ store: roomsStore, registryStore: h.store, clock: h.options.clock })
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry, allowDisposableAdapter: true })
+  const published = []
+  const reviewed = []
+  h.store.db
+    .prepare('UPDATE project_intake SET review_json=? WHERE project_id=?')
+    .run(JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }), h.project.id)
+  const github = {
+    issue: async (target) => {
+      published.push({ kind: 'issue', title: target.title })
+      return 41
+    },
+    publish: async (target, stage) => {
+      published.push({ kind: stage, title: target.title })
+      return { number: 42, head: 'a'.repeat(40), base: 'b'.repeat(40) }
+    },
+    merged: async () => 'c'.repeat(40),
+    archive: async () => 'd'.repeat(40),
+  }
+  Object.assign(h.options, {
+    deliveryStore: ds,
+    delivery,
+    github,
+    onPrPublished: (info) => reviewed.push(info.prId),
+  })
+  h.options.planning.rooms = roomsService
+  h.options.research = { getSnapshot: () => ({ pitches: [] }) }
+
+  let currentChange = ''
+  h.options.answer = (planning) => {
+    if (planning?.managerId) currentChange = 'goal-' + planning.managerId
+    if (planning?.stage === 'manage') {
+      return JSON.stringify({
+        rationale: 'Ship spec PR automatically',
+        steps: [
+          {
+            id: 'spec-step',
+            action: 'spec',
+            binding: 'binding-architect',
+            instruction: 'Draft OpenSpec',
+            check: 'Valid OpenSpec',
+            depends: [],
+          },
+          {
+            id: 'impl-step',
+            action: 'implement',
+            binding: 'binding-backend',
+            instruction: 'Implement spec',
+            check: 'Tests pass',
+            depends: ['spec-step'],
+          },
+        ],
+      })
+    }
+    return JSON.stringify({
+      files: [{ path: `openspec/changes/${currentChange}/proposal.md`, content: '# Proposal\n' }],
+    })
+  }
+
+  const m = h.restart()
+  h.cmd('start', { title: 'Auto publish pipeline test' })
+  h.tick()
+  await h.run() // manager
+  h.tick() // auto-starts planning room
+  const g = h.status().goal
+  for (const runId of g.meetingRuns) {
+    const claimed = await h.supervisor.claimAndExecuteNext('test')
+    await h.supervisor.executeRunCommand(claimed.run.runId, {
+      command: 'reconcile',
+      reason: 'done',
+      idempotencyKey: randomUUID(),
+    })
+    const role = claimed.run.bindingId === 'binding-0' ? 'manager' : 'research'
+    roomsService.submitPosition(
+      g.room,
+      {
+        round: 1,
+        participantId: claimed.run.bindingId,
+        role,
+        stance: 'accept',
+        severity: 'info',
+        summary: 'Approved.',
+        evidence: [],
+        idempotencyKey: randomUUID(),
+      },
+      'local-owner',
+    )
+  }
+
+  h.tick() // auto-accepts room, dispatches spec-step, schedules auto-publish of issue
+  await m.flushAutoPublish()
+  assert.deepEqual(
+    published.map((p) => p.kind),
+    ['issue'],
+  )
+  assert.equal(h.status().goal.links.issueNumber, 41)
+
+  await h.run() // spec-step
+  h.tick() // schedules auto-publish of spec PR
+  await m.flushAutoPublish()
+  assert.deepEqual(
+    published.map((p) => p.kind),
+    ['issue', 'spec'],
+  )
+  assert.equal(h.status().goal.links.specPrNumber, 42)
+  assert.deepEqual(reviewed, ['pr-42'])
+})
+
+test('L4 enforces explicit policy.rules, riskTier high, and unresolved room veto', async (t) => {
+  // 1. Explicit policy.rules approval rule still pauses in L4 auto mode
+  const h1 = fixture(t, 4)
+  h1.cmd('apply', {
+    policy: {
+      ...defaults,
+      mode: 'Continuous',
+      autoAdvance: true,
+      rules: [{ action: 'manage', rule: 'approval' }],
+    },
+  })
+  h1.cmd('start', { title: 'Simple docs tweak' })
+  h1.tick()
+  assert.equal(h1.status().goal.pending, 'manager')
+
+  // 2. High-risk project still pauses in L4 Continuous mode
+  const h2 = fixture(t, 4)
+  const snap = h2.options.registry.getSnapshot()
+  h2.options.registry.apply({
+    projects: [{ ...snap.projects[0], riskTier: 'high' }],
+    profiles: snap.profiles,
+    bindings: snap.bindings,
+    expectedRevision: snap.revision,
+    idempotencyKey: 'set-high-risk',
+  })
+  h2.cmd('apply', { policy: { ...defaults, mode: 'Continuous', autoAdvance: true } })
+  h2.cmd('start', { title: 'Simple docs tweak' })
+  h2.tick()
+  assert.equal(h2.status().goal.pending, 'manager')
+
+  // 3. Unresolved veto in planning room blocks auto-acceptance
+  const h3 = fixture(t, 4)
+  addL4DeliveryTeam(h3)
+  const roomsStore = createRoomsStore({ db: h3.store.db, transaction: h3.store.transaction, clock: h3.options.clock })
+  const roomsService = createRoomsService({ store: roomsStore, registryStore: h3.store, clock: h3.options.clock })
+  h3.options.planning.rooms = roomsService
+  h3.options.research = { getSnapshot: () => ({ pitches: [] }) }
+  h3.options.answer = () =>
+    JSON.stringify({
+      rationale: 'Draft spec',
+      steps: [
+        {
+          id: 'spec-step',
+          action: 'spec',
+          binding: 'binding-architect',
+          instruction: 'Write spec',
+          check: 'Valid',
+          depends: [],
+        },
+      ],
+    })
+  h3.restart()
+  h3.cmd('start', { title: 'Contested change' })
+  h3.tick()
+  await h3.run() // manager
+  h3.tick() // auto-starts planning room
+  const g = h3.status().goal
+  for (const runId of g.meetingRuns) {
+    const claimed = await h3.supervisor.claimAndExecuteNext('test')
+    await h3.supervisor.executeRunCommand(claimed.run.runId, {
+      command: 'reconcile',
+      reason: 'done',
+      idempotencyKey: randomUUID(),
+    })
+    const role = claimed.run.bindingId === 'binding-0' ? 'manager' : 'research'
+    roomsService.submitPosition(
+      g.room,
+      {
+        round: 1,
+        participantId: claimed.run.bindingId,
+        role,
+        stance: role === 'research' ? 'veto' : 'accept',
+        severity: role === 'research' ? 'blocker' : 'info',
+        summary: role === 'research' ? 'Blocking risk found.' : 'Looks fine.',
+        evidence: [],
+        idempotencyKey: randomUUID(),
+      },
+      'local-owner',
+    )
+  }
+  h3.tick()
+  const roomView = roomsService.getSnapshot({ projectId: h3.project.id, ownerId: 'local-owner' }).rooms[0]
+  assert.equal(roomView.decision, null)
+  assert.match(h3.status().goal.reason, /owner review/i)
+})
+
+test('goal queue supports start-while-active, enqueue, reorder, remove, clear, cap 50, auto-dequeue, and recentGoals cap/dedupe', async (t) => {
+  const h = fixture(t, 4)
+  h.options.research = {
+    getSnapshot: () => ({
+      pitches: [{ pitchId: 'pitch-1', title: 'Auto pitch', status: 'shortlisted', projectId: h.project.id }],
+    }),
+  }
+  h.restart()
+  h.cmd('apply', { policy: { ...defaults, mode: 'Continuous', autoAdvance: true } })
+
+  // Enqueue when idle immediately starts
+  const first = h.cmd('enqueue', { title: 'Goal One', source: 'owner' })
+  assert.equal(first.goal.title, 'Goal One')
+  assert.equal(first.queue.length, 0)
+
+  // Start while active enqueues instead of throwing
+  const second = h.cmd('start', { title: 'Goal Two' })
+  assert.equal(second.goal.title, 'Goal One')
+  assert.equal(second.queue.length, 1)
+  assert.equal(second.queue[0].title, 'Goal Two')
+
+  h.cmd('enqueue', { title: 'Goal Three', source: 'scheduled' })
+  h.cmd('enqueue', { title: 'Goal Four', source: 'continuous' })
+  let q = h.status().queue
+  assert.deepEqual(
+    q.map((x) => x.title),
+    ['Goal Two', 'Goal Three', 'Goal Four'],
+  )
+
+  // Reorder up / down / index
+  h.cmd('reorder_queue', { goalId: q[2].id, direction: 'up' })
+  assert.deepEqual(
+    h.status().queue.map((x) => x.title),
+    ['Goal Two', 'Goal Four', 'Goal Three'],
+  )
+  h.cmd('reorder_queue', { goalId: q[0].id, direction: 'down' })
+  assert.deepEqual(
+    h.status().queue.map((x) => x.title),
+    ['Goal Four', 'Goal Two', 'Goal Three'],
+  )
+  h.cmd('reorder_queue', { goalId: q[1].id, index: 0 })
+  assert.deepEqual(
+    h.status().queue.map((x) => x.title),
+    ['Goal Three', 'Goal Four', 'Goal Two'],
+  )
+  assert.throws(() => h.cmd('reorder_queue', { goalId: q[1].id, index: 99 }))
+
+  // Remove queued
+  h.cmd('remove_queued', { goalId: q[2].id }) // removes Goal Four
+  assert.deepEqual(
+    h.status().queue.map((x) => x.title),
+    ['Goal Three', 'Goal Two'],
+  )
+  assert.throws(() => h.cmd('remove_queued', { goalId: 'missing-id' }))
+
+  // Complete Goal One -> next tick auto-dequeues Goal Three ahead of pitch-1
+  h.tick()
+  await h.run() // manager
+  h.tick()
+  await h.run() // sources
+  h.tick()
+  assert.equal(h.status().goal.status, 'completed')
+  assert.equal(h.status().recentGoals.length, 1)
+  assert.equal(h.status().recentGoals[0].title, 'Goal One')
+
+  // Repeated ticks while terminal shouldn't duplicate recentGoals, and queue dequeues Goal Three
+  h.tick()
+  assert.equal(h.status().goal.title, 'Goal Three')
+  assert.equal(h.status().goal.status, 'active')
+  assert.deepEqual(
+    h.status().queue.map((x) => x.title),
+    ['Goal Two'],
+  )
+  assert.equal(h.status().recentGoals.length, 1)
+
+  // Clear queue
+  h.cmd('clear_queue')
+  assert.equal(h.status().queue.length, 0)
+
+  // Queue cap 50
+  for (let i = 0; i < 50; i++) {
+    h.cmd('enqueue', { title: `Queued item ${i}` })
+  }
+  assert.equal(h.status().queue.length, 50)
+  assert.throws(() => h.cmd('enqueue', { title: 'Overflow item' }), /full/i)
+
+  // Recent goals cap 20 & dedupe
+  h.cmd('clear_queue')
+  const row = h.store.db.prepare('SELECT state FROM manager_projects WHERE project=?').get(h.project.id)
+  const rawState = JSON.parse(String(row.state))
+  rawState.goal.status = 'cancelled'
+  rawState.goal.reason = 'Cancelled test'
+  rawState.recentGoals = Array.from({ length: 20 }, (_, i) => ({
+    id: 'old-' + i,
+    title: 'Old ' + i,
+    status: 'completed',
+    reason: 'Done',
+    created: 1,
+    finished: 2,
+  }))
+  h.store.db
+    .prepare('UPDATE manager_projects SET state=? WHERE project=?')
+    .run(JSON.stringify(rawState), h.project.id)
+  h.tick()
+  h.tick()
+  const recents = h.status().recentGoals
+  assert.equal(recents.length, 20)
+  assert.equal(recents[0].title, 'Goal Three')
+  assert.equal(recents.filter((r) => r.id === recents[0].id).length, 1)
+})
+
+test('legacy SQLite manager_projects rows without queue, recentGoals, or autoAdvance load cleanly', (t) => {
+  const h = fixture(t, 4)
+  const legacyState = {
+    policy: {
+      mode: 'Goal-driven',
+      rules: [],
+      maxCycles: 1,
+      cooldownMinutes: 60,
+      dailyAt: '09:00',
+      timezone: 'UTC',
+      spend: 1,
+      tokens: 2000,
+    },
+    revision: 3,
+    cycles: 0,
+    used: [],
+    next: 0,
+    events: ['2026-05-01T00:00:00.000Z · legacy'],
+  }
+  h.store.db
+    .prepare('INSERT INTO manager_projects(project,state) VALUES(?,?) ON CONFLICT(project) DO UPDATE SET state=excluded.state')
+    .run(h.project.id, JSON.stringify(legacyState))
+  h.restart()
+  const view = h.status()
+  assert.deepEqual(view.queue, [])
+  assert.deepEqual(view.recentGoals, [])
+  assert.equal(view.policy.autoAdvance, undefined)
+  assert.equal(view.revision, 3)
+  h.tick()
+  assert.deepEqual(h.status().queue, [])
+})
+
+test('L4 auto-run with GitHub repo holds dispatch until workspace is ready and dedupes in-flight ensureReady', async (t) => {
+  const h = fixture(t, 4)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry, allowDisposableAdapter: true })
+  h.store.db
+    .prepare('UPDATE project_intake SET review_json=? WHERE project_id=?')
+    .run(JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }), h.project.id)
+  const github = {
+    issue: async () => 1,
+    publish: async () => ({ number: 2, head: 'a'.repeat(40), base: 'b'.repeat(40) }),
+    merged: async () => 'c'.repeat(40),
+    archive: async () => 'd'.repeat(40),
+  }
+  let ready = false
+  let resolveEnsure
+  const calls = []
+  const workspace = {
+    isReady: () => ready,
+    ensureReady: (projectId, repoFullName) => {
+      calls.push({ projectId, repoFullName })
+      return new Promise((resolve) => {
+        resolveEnsure = () => {
+          ready = true
+          resolve()
+        }
+      })
+    },
+  }
+  Object.assign(h.options, {
+    deliveryStore: ds,
+    delivery,
+    github,
+    workspace,
+  })
+  h.options.research = { getSnapshot: () => ({ pitches: [] }) }
+  const m = h.restart()
+
+  h.cmd('start', { title: 'Autonomous workspace bootstrap test' })
+  h.tick()
+  assert.equal(h.status().goal.status, 'active')
+  assert.equal(h.status().goal.reason, 'Cloning & bootstrapping project workspace…')
+  assert.equal(h.status().goal.steps[0].run, undefined)
+  assert.deepEqual(calls, [{ projectId: h.project.id, repoFullName: 'test/project' }])
+
+  // Repeated tick while in-flight keeps holding dispatch and does not invoke ensureReady again
+  h.tick()
+  assert.equal(h.status().goal.reason, 'Cloning & bootstrapping project workspace…')
+  assert.equal(h.status().goal.steps[0].run, undefined)
+  assert.equal(calls.length, 1)
+
+  // Once ensureReady finishes and isReady flips to true, next tick dispatches the step
+  resolveEnsure()
+  await m.flushAutoWorkspace()
+  h.tick()
+  assert.ok(h.status().goal.steps[0].run, 'expected manager step to dispatch once workspace is ready')
+  await h.run()
+  assert.equal(calls.length, 1)
+})
+
+test('L4 auto-run surfaces ensureReady error in goal reason and respects 60s cooldown', async (t) => {
+  const h = fixture(t, 4)
+  let now = Date.UTC(2026, 4, 1, 11)
+  h.options.clock = () => now
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry, allowDisposableAdapter: true })
+  h.store.db
+    .prepare('UPDATE project_intake SET review_json=? WHERE project_id=?')
+    .run(JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }), h.project.id)
+  const github = {
+    issue: async () => 1,
+    publish: async () => ({ number: 2, head: 'a'.repeat(40), base: 'b'.repeat(40) }),
+    merged: async () => 'c'.repeat(40),
+    archive: async () => 'd'.repeat(40),
+  }
+  let ready = false
+  let attempts = 0
+  const workspace = {
+    isReady: () => ready,
+    ensureReady: async () => {
+      attempts += 1
+      if (attempts === 1) throw new Error('git clone failed: network timeout')
+      ready = true
+    },
+  }
+  Object.assign(h.options, {
+    deliveryStore: ds,
+    delivery,
+    github,
+    workspace,
+  })
+  h.options.research = { getSnapshot: () => ({ pitches: [] }) }
+  const m = h.restart()
+
+  h.cmd('start', { title: 'Failing workspace setup test' })
+  h.tick()
+  await m.flushAutoWorkspace()
+  assert.equal(attempts, 1)
+  assert.equal(h.status().goal.steps[0].run, undefined)
+  assert.match(h.status().goal.reason, /git clone failed: network timeout/)
+
+  // Within 60s cooldown: error remains visible and ensureReady is not retried
+  now += 30_000
+  h.tick()
+  await m.flushAutoPublish()
+  assert.equal(attempts, 1)
+  assert.match(h.status().goal.reason, /git clone failed: network timeout/)
+  assert.equal(h.status().goal.steps[0].run, undefined)
+
+  // After 60s cooldown: retries ensureReady, succeeds, and dispatches step
+  now += 31_000
+  h.tick()
+  assert.equal(h.status().goal.reason, 'Cloning & bootstrapping project workspace…')
+  await m.flushAutoWorkspace()
+  assert.equal(attempts, 2)
+  assert.equal(ready, true)
+  h.tick()
+  assert.ok(h.status().goal.steps[0].run)
+})
+
+test('workspace auto-setup ignores non-GitHub projects and L0-L3 projects', async (t) => {
+  // 1. L4 auto-run without a GitHub repo does not check or trigger workspace setup
+  const hNoRepo = fixture(t, 4)
+  let noRepoCalls = 0
+  hNoRepo.options.workspace = {
+    isReady: () => {
+      noRepoCalls += 1
+      return false
+    },
+    ensureReady: async () => {
+      noRepoCalls += 1
+    },
+  }
+  hNoRepo.options.research = { getSnapshot: () => ({ pitches: [] }) }
+  const mNoRepo = hNoRepo.restart()
+  hNoRepo.cmd('start', { title: 'Local only goal' })
+  hNoRepo.tick()
+  await mNoRepo.flushAutoWorkspace()
+  assert.equal(noRepoCalls, 0)
+  assert.ok(hNoRepo.status().goal.steps[0].run)
+
+  // 2. L0-L3 projects with GitHub repo are unaffected by workspace readiness
+  for (const level of [0, 1, 2, 3]) {
+    const h = fixture(t, level)
+    const ds = createDeliveryStore(h.store)
+    const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry, allowDisposableAdapter: true })
+    h.store.db
+      .prepare('UPDATE project_intake SET review_json=? WHERE project_id=?')
+      .run(JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }), h.project.id)
+    const github = {
+      issue: async () => 1,
+      publish: async () => ({ number: 2, head: 'a'.repeat(40), base: 'b'.repeat(40) }),
+      merged: async () => 'c'.repeat(40),
+      archive: async () => 'd'.repeat(40),
+    }
+    let wsCalls = 0
+    Object.assign(h.options, {
+      deliveryStore: ds,
+      delivery,
+      github,
+      workspace: {
+        isReady: () => {
+          wsCalls += 1
+          return false
+        },
+        ensureReady: async () => {
+          wsCalls += 1
+        },
+      },
+    })
+    const m = h.restart()
+    if (level === 0) {
+      assert.throws(() => h.cmd('start', { title: 'L0 goal' }), /plan access/i)
+      h.tick()
+      await m.flushAutoWorkspace()
+      assert.equal(wsCalls, 0, 'expected no workspace calls for L0')
+      continue
+    }
+    if (level === 1) {
+      h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+    }
+    h.cmd('start', { title: `L${level} goal` })
+    h.tick()
+    await m.flushAutoWorkspace()
+    assert.equal(wsCalls, 0, `expected no workspace calls for L${level}`)
+    assert.ok(h.status().goal.steps[0].run, `expected step dispatch for L${level}`)
+  }
+})
+
+test('parseFileProposalJson strips Bob length-limit continuation markers cleanly', () => {
+  const raw =
+    '{"files":[{"path":"src/index.ts","content":"export const a = 1;\\n' +
+    '\n\n_[Continuing response due to length limit...]_\n\n' +
+    'export const b = 2;\\n"}]}'
+  const parsed = parseFileProposalJson(raw)
+  assert.equal(parsed.files.length, 1)
+  assert.equal(parsed.files[0].path, 'src/index.ts')
+  assert.equal(parsed.files[0].content, 'export const a = 1;\nexport const b = 2;\n')
+})
+
+test('parseFileProposalJson recovers from literal newlines inside JSON string values', () => {
+  const raw =
+    '{"files":[{"path":"tests/a.test.ts","content":"const a = 1;\nconst b = 2;\n"}]}'
+  const parsed = parseFileProposalJson(raw)
+  assert.equal(parsed.files.length, 1)
+  assert.equal(parsed.files[0].path, 'tests/a.test.ts')
+  assert.equal(parsed.files[0].content, 'const a = 1;\nconst b = 2;\n')
+})
+

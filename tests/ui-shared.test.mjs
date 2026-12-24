@@ -20,6 +20,11 @@ import {
   sanitizeNoteHtmlToMarkdown,
 } from '../src/ui/format.ts'
 import {
+  describeGoalActivity,
+  evaluateAutoRunStatus,
+  isGoalTerminal,
+} from '../src/onboarding/client.ts'
+import {
   DEV_FIXTURES_STORAGE_KEY,
   fixturesEnabled,
   formatAuthError,
@@ -523,5 +528,144 @@ describe('nav attention counts and formatting', () => {
       governance: 4,
     })
     assert.deepEqual(res.inboxByProject, { p1: 1, p2: 1 })
+  })
+})
+
+describe('onboarding/client manager auto-run and status helpers', () => {
+  const basePolicy = {
+    mode: 'Continuous',
+    rules: [],
+    maxCycles: 3,
+    cooldownMinutes: 15,
+    dailyAt: '09:00',
+    timezone: 'UTC',
+    spend: 5,
+    tokens: 4000,
+    autoAdvance: true,
+  }
+
+  it('marks L4 auto-run active when autonomy=4, Goal-driven/Continuous, autoAdvance!=false, non-high risk, positive budget', () => {
+    for (const mode of ['Goal-driven', 'Continuous']) {
+      const res = evaluateAutoRunStatus({
+        autonomyLevel: 4,
+        riskTier: 'low',
+        policy: { ...basePolicy, mode },
+        frozen: false,
+        githubConfigured: true,
+      })
+      assert.equal(res.active, true)
+      assert.equal(res.tone, 'active')
+      assert.match(res.pill, /L4 auto-run active/)
+    }
+
+    const noGh = evaluateAutoRunStatus({
+      autonomyLevel: 4,
+      riskTier: 'medium',
+      policy: { ...basePolicy, autoAdvance: undefined },
+      frozen: false,
+      githubConfigured: false,
+    })
+    assert.equal(noGh.active, true)
+    assert.match(noGh.detail, /No GitHub token/)
+  })
+
+  it('reports the single blocking setting holding back L4 auto-run', () => {
+    assert.equal(
+      evaluateAutoRunStatus({
+        autonomyLevel: 4,
+        riskTier: 'low',
+        policy: basePolicy,
+        frozen: true,
+      }).blocker,
+      'frozen',
+    )
+    assert.equal(
+      evaluateAutoRunStatus({
+        autonomyLevel: 2,
+        riskTier: 'low',
+        policy: basePolicy,
+      }).blocker,
+      'autonomy',
+    )
+    assert.equal(
+      evaluateAutoRunStatus({
+        autonomyLevel: 4,
+        riskTier: 'low',
+        policy: { ...basePolicy, mode: 'Manual' },
+      }).blocker,
+      'mode',
+    )
+    assert.equal(
+      evaluateAutoRunStatus({
+        autonomyLevel: 4,
+        riskTier: 'low',
+        policy: { ...basePolicy, autoAdvance: false },
+      }).blocker,
+      'autoAdvance',
+    )
+    assert.equal(
+      evaluateAutoRunStatus({
+        autonomyLevel: 4,
+        riskTier: 'high',
+        policy: basePolicy,
+      }).blocker,
+      'riskTier',
+    )
+    assert.equal(
+      evaluateAutoRunStatus({
+        autonomyLevel: 4,
+        riskTier: 'low',
+        policy: { ...basePolicy, spend: 0 },
+      }).blocker,
+      'budget',
+    )
+    assert.equal(
+      evaluateAutoRunStatus({
+        autonomyLevel: 4,
+        riskTier: 'low',
+        policy: { ...basePolicy, tokens: 0 },
+      }).blocker,
+      'budget',
+    )
+  })
+
+  it('describes plain-English goal status and terminal checks accurately', () => {
+    assert.equal(isGoalTerminal(undefined), true)
+    assert.equal(isGoalTerminal('completed'), true)
+    assert.equal(isGoalTerminal('failed'), true)
+    assert.equal(isGoalTerminal('cancelled'), true)
+    assert.equal(isGoalTerminal('active'), false)
+    assert.equal(isGoalTerminal('paused'), false)
+
+    assert.equal(
+      describeGoalActivity({
+        goal: undefined,
+        frozen: false,
+        isRetrying: false,
+        retryingStep: '',
+        queueLength: 0,
+      }).title,
+      'Idle and ready',
+    )
+    assert.match(
+      describeGoalActivity({
+        goal: undefined,
+        frozen: false,
+        isRetrying: false,
+        retryingStep: '',
+        queueLength: 2,
+      }).title,
+      /2 goals waiting in queue/,
+    )
+    assert.equal(
+      describeGoalActivity({
+        goal: undefined,
+        frozen: true,
+        isRetrying: false,
+        retryingStep: '',
+        queueLength: 2,
+      }).tone,
+      'paused',
+    )
   })
 })

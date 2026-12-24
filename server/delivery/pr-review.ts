@@ -40,6 +40,128 @@ export type RequestAgentPrReviewsResult = {
 
 const VALID_VERDICTS = new Set<ReviewVerdict['verdict']>(['approve', 'request_changes', 'veto'])
 
+export const PR_REVIEW_EVIDENCE_BUDGET_CHARS = 32_000
+
+type EvidenceItem =
+  | { kind: 'text'; text: string }
+  | { kind: 'file'; path: string; content: string }
+
+function parseProposedFilesJson(
+  entry: string,
+): Array<{ path: string; content: string }> | null {
+  const cleaned = entry
+    .trim()
+    .replace(/^```(?:json)?\s*\n/i, '')
+    .replace(/\n```$/, '')
+    .trim()
+  if (!cleaned.startsWith('{') || !cleaned.includes('"files"')) return null
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(cleaned)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const filesRaw = (parsed as Record<string, unknown>).files
+  if (!Array.isArray(filesRaw) || filesRaw.length === 0) return null
+
+  const files: Array<{ path: string; content: string }> = []
+  for (const item of filesRaw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+    const rec = item as Record<string, unknown>
+    if (
+      typeof rec.path !== 'string' ||
+      !rec.path.trim() ||
+      typeof rec.content !== 'string'
+    ) {
+      return null
+    }
+    files.push({ path: rec.path, content: rec.content })
+  }
+  return files
+}
+
+function formatTruncatedBody(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  if (maxChars <= 0) return ''
+  const worstMarkerLen = `\n... [truncated ${text.length} chars]`.length
+  if (maxChars <= worstMarkerLen + 16) {
+    const omitted = Math.max(1, text.length)
+    return `[truncated ${omitted} chars]`
+  }
+
+  let cut = text.slice(0, maxChars - worstMarkerLen)
+  const lastNewline = cut.lastIndexOf('\n')
+  if (lastNewline > cut.length * 0.7) {
+    cut = cut.slice(0, lastNewline)
+  }
+  let marker = `\n... [truncated ${text.length - cut.length} chars]`
+  while (cut.length + marker.length > maxChars && cut.length > 0) {
+    cut = cut.slice(0, Math.max(0, maxChars - marker.length))
+    marker = `\n... [truncated ${text.length - cut.length} chars]`
+  }
+  return `${cut}${marker}`
+}
+
+/**
+ * Expands any `{"files":[{"path","content"}]}` JSON evidence entries into
+ * per-file entries and allocates the total character budget with water-filling
+ * fairness so small files stay complete and later files are never silently dropped.
+ */
+export function budgetPrReviewEvidence(
+  entries: readonly string[],
+  budgetChars: number = PR_REVIEW_EVIDENCE_BUDGET_CHARS,
+): string[] {
+  const items: EvidenceItem[] = []
+  for (const entry of entries) {
+    if (typeof entry !== 'string' || entry.length === 0) continue
+    const files = parseProposedFilesJson(entry)
+    if (files) {
+      for (const file of files) {
+        items.push({ kind: 'file', path: file.path, content: file.content })
+      }
+    } else {
+      items.push({ kind: 'text', text: entry })
+    }
+  }
+  if (items.length === 0) return []
+
+  const renderedFull = items.map((item) =>
+    item.kind === 'file'
+      ? `File: ${item.path} (${item.content.length} chars)\n${item.content}`
+      : item.text,
+  )
+  const fullLengths = renderedFull.map((s) => s.length)
+  const totalFull = fullLengths.reduce((sum, n) => sum + n, 0)
+  if (totalFull <= budgetChars) {
+    return renderedFull
+  }
+
+  const allocated = new Array<number>(items.length).fill(0)
+  let remainingBudget = Math.max(0, budgetChars)
+  let remainingCount = items.length
+  const order = items.map((_, idx) => idx).sort((a, b) => fullLengths[a] - fullLengths[b])
+  for (const idx of order) {
+    const fairShare = Math.floor(remainingBudget / remainingCount)
+    const share = Math.min(fullLengths[idx], fairShare)
+    allocated[idx] = share
+    remainingBudget -= share
+    remainingCount -= 1
+  }
+
+  return items.map((item, idx) => {
+    const budget = allocated[idx]
+    if (budget >= fullLengths[idx]) return renderedFull[idx]
+    if (item.kind === 'file') {
+      const header = `File: ${item.path} (${item.content.length} chars)\n`
+      const bodyBudget = Math.max(0, budget - header.length)
+      return `${header}${formatTruncatedBody(item.content, bodyBudget)}`
+    }
+    return formatTruncatedBody(item.text, budget)
+  })
+}
+
 export function mapRegistryRoleToReviewRole(role: string): ReviewVerdict['role'] {
   switch (role) {
     case 'qa':
@@ -255,7 +377,7 @@ export function requestAgentPrReviews(input: {
     `Base SHA: ${pr.baseSha}`,
     `Spec digest: ${pr.specDigest}`,
     `Policy version: ${pr.policyVersion}`,
-    ...(extraEvidence ?? []),
+    ...budgetPrReviewEvidence(extraEvidence ?? []),
   ]
 
   const dispatched: DispatchedPrReviewer[] = []

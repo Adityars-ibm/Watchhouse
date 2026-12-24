@@ -907,37 +907,82 @@ export function Observer({
                   </aside>
                 </div>
               </section>
-              <div className="office-panels-grid">
-                <section className="office-panel">
-                  <h2>
-                    <Users />
-                    Live roster <small>{profiles.length}</small>
-                  </h2>
-                  <Roster list={onFloor} inspect={inspect} />
-                  {!!unlocated.length && (
-                    <h3>
+              {home ? (
+                <details className="office-secondary-details">
+                  <summary className="office-secondary-summary">
+                    <span>
+                      <Users size={14} aria-hidden="true" /> Roster &amp; project
+                      status
+                    </span>
+                    <span className="office-floor-chip">
+                      {profiles.length} {profiles.length === 1 ? 'agent' : 'agents'}
+                    </span>
+                  </summary>
+                  <div className="office-panels-grid office-secondary-body">
+                    <section className="office-panel">
+                      <h2>
+                        <Users />
+                        Live roster <small>{profiles.length}</small>
+                      </h2>
+                      <Roster list={onFloor} inspect={inspect} />
+                      {!!unlocated.length && (
+                        <h3>
+                          <Clock3 />
+                          Lounging · {unlocated.length}
+                        </h3>
+                      )}
+                      <Roster list={unlocated} inspect={inspect} />
+                      {!profiles.length && (
+                        <p className="empty">No visible agents.</p>
+                      )}
+                    </section>
+                    <section className="office-panel">
+                      <h2>
+                        <Clock3 />
+                        Project status
+                      </h2>
+                      {view.projects.map((p) => (
+                        <div className="observation" key={p.id}>
+                          <b>{p.name}</b>
+                          <Freshness project={p} />
+                        </div>
+                      ))}
+                    </section>
+                  </div>
+                </details>
+              ) : (
+                <div className="office-panels-grid">
+                  <section className="office-panel">
+                    <h2>
+                      <Users />
+                      Live roster <small>{profiles.length}</small>
+                    </h2>
+                    <Roster list={onFloor} inspect={inspect} />
+                    {!!unlocated.length && (
+                      <h3>
+                        <Clock3 />
+                        Lounging · {unlocated.length}
+                      </h3>
+                    )}
+                    <Roster list={unlocated} inspect={inspect} />
+                    {!profiles.length && (
+                      <p className="empty">No visible agents.</p>
+                    )}
+                  </section>
+                  <section className="office-panel">
+                    <h2>
                       <Clock3 />
-                      Lounging · {unlocated.length}
-                    </h3>
-                  )}
-                  <Roster list={unlocated} inspect={inspect} />
-                  {!profiles.length && (
-                    <p className="empty">No visible agents.</p>
-                  )}
-                </section>
-                <section className="office-panel">
-                  <h2>
-                    <Clock3 />
-                    Project status
-                  </h2>
-                  {view.projects.map((p) => (
-                    <div className="observation" key={p.id}>
-                      <b>{p.name}</b>
-                      <Freshness project={p} />
-                    </div>
-                  ))}
-                </section>
-              </div>
+                      Project status
+                    </h2>
+                    {view.projects.map((p) => (
+                      <div className="observation" key={p.id}>
+                        <b>{p.name}</b>
+                        <Freshness project={p} />
+                      </div>
+                    ))}
+                  </section>
+                </div>
+              )}
             </div>
           ))}
         {inspected && (
