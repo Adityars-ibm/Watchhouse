@@ -963,7 +963,7 @@ export function createManager(o: Options) {
       if (t.action === 'spec') {
         evidence.push(
           room()!.decision!.rationale,
-          'OpenSpec requirement rule: keep each requirement description concise (under 400 characters) and place examples, schemas, tables, and edge cases inside #### Scenario: blocks (or design.md) so openspec validate --strict passes with zero >500-char requirement warnings.',
+          'OpenSpec requirement rule: every ### Requirement: statement MUST contain uppercase SHALL or MUST (RFC 2119) and at least one #### Scenario: block, and keep each requirement description concise (under 400 characters) with examples, schemas, tables, and edge cases inside #### Scenario: blocks (or design.md) so openspec validate --strict passes with zero errors or warnings.',
         )
         if (g.amendment)
           evidence.push(
@@ -974,6 +974,10 @@ export function createManager(o: Options) {
       }
       if (t.action === 'spec' || t.action === 'implement')
         evidence.push('OpenSpec change ID: goal-' + g.id)
+      if (t.action === 'implement')
+        evidence.push(
+          'File scope rule: every file path in your JSON proposal MUST start with src/, tests/, or docs/ (never root package.json or README.md), with unique paths across steps and valid JSON {"files":[{"path":"...","content":"..."}]}.',
+        )
       if (t.action === 'implement' && g.implFeedback?.length)
         evidence.push(
           'Revise the implementation using owner PR redo feedback:',
@@ -1165,7 +1169,7 @@ export function createManager(o: Options) {
     c: Context,
     s: State,
   ): {
-    stage: 'issue' | 'spec'
+    stage: 'issue' | 'spec' | 'implementation'
     projectId: string
     goal: string
     provider: Goal['provider']
@@ -1231,21 +1235,59 @@ export function createManager(o: Options) {
         p.kind === 'spec' &&
         p.mergeQueueStatus !== 'rejected',
     )
-    if (candidates.length > 0) return null
+    if (candidates.length === 0) {
+      if (
+        permission(c.project, s.policy, 'publish', clock(), binding, 'spec', false).rule !==
+        'automatic'
+      ) {
+        return null
+      }
+      return {
+        stage: 'spec',
+        projectId: c.id,
+        goal: g.id,
+        provider: g.provider,
+        registry: g.registry,
+        revision: s.revision,
+      }
+    }
+    const mergedSpec = candidates.find((p) => p.mergeQueueStatus === 'merged')
+    const work = g.steps.filter((t) => t.action === 'implement')
+    const implCandidates = snap.candidates.filter(
+      (p) =>
+        p.changeId === change &&
+        p.policyVersion === version(g) &&
+        p.kind === 'implementation' &&
+        p.mergeQueueStatus !== 'rejected',
+    )
     if (
-      permission(c.project, s.policy, 'publish', clock(), binding, 'spec', false).rule !==
-      'automatic'
+      trace.specApproved &&
+      mergedSpec?.mergedCommitSha &&
+      trace.approvedSpecDigest === 'sha256:' + hash(specStep.output) &&
+      work.length > 0 &&
+      g.steps.every((t) => t.output) &&
+      implCandidates.length === 0 &&
+      verified(
+        snap,
+        c.id,
+        roomView,
+        rooms.getSnapshot({ projectId: c.id, ownerId }).rooms,
+        change,
+        g,
+      ).spec &&
+      permission(c.project, s.policy, 'publish', clock(), binding, 'implementation', false).rule ===
+        'automatic'
     ) {
-      return null
+      return {
+        stage: 'implementation',
+        projectId: c.id,
+        goal: g.id,
+        provider: g.provider,
+        registry: g.registry,
+        revision: s.revision,
+      }
     }
-    return {
-      stage: 'spec',
-      projectId: c.id,
-      goal: g.id,
-      provider: g.provider,
-      registry: g.registry,
-      revision: s.revision,
-    }
+    return null
   }
   function scheduleAutoPublish(
     candidate: NonNullable<ReturnType<typeof findAutoPublishCandidate>>,
@@ -1260,12 +1302,32 @@ export function createManager(o: Options) {
       })
       .catch((error) => {
         autoPublishCooldown.set(key, clock() + 60_000)
+        const detail = error instanceof Error ? error.message : String(error)
+        const reason = sanitizeSummary(
+          `Auto-publish ${candidate.stage} failed: ${detail}`,
+          220,
+        )
         logError('manager_auto_publish_error', {
           projectId: candidate.projectId,
           goalId: candidate.goal,
           stage: candidate.stage,
           error: formatLogError(error),
         })
+        try {
+          store.transaction(() => {
+            const s = load(candidate.projectId)
+            if (
+              s.goal?.id === candidate.goal &&
+              s.goal.status === 'active' &&
+              s.goal.reason !== reason
+            ) {
+              s.goal.reason = reason
+              save(candidate.projectId, s, reason)
+            }
+          })
+        } catch {
+          // Never mask auto-publish error handling.
+        }
       })
       .finally(() => {
         inFlightAutoPublish.delete(key)
