@@ -27,6 +27,7 @@ import {
   formatIssueBody,
   formatPrBody,
   formatPrTitle,
+  parseFileProposalJson,
 } from '../server/manager/github.ts'
 import { verified } from '../server/manager/delivery.ts'
 import { validateDeliverySnapshot } from '../src/delivery/validation.ts'
@@ -3647,3 +3648,15 @@ test('workspace auto-setup ignores non-GitHub projects and L0-L3 projects', asyn
     assert.ok(h.status().goal.steps[0].run, `expected step dispatch for L${level}`)
   }
 })
+
+test('parseFileProposalJson strips Bob length-limit continuation markers cleanly', () => {
+  const raw =
+    '{"files":[{"path":"src/index.ts","content":"export const a = 1;\\n' +
+    '\n\n_[Continuing response due to length limit...]_\n\n' +
+    'export const b = 2;\\n"}]}'
+  const parsed = parseFileProposalJson(raw)
+  assert.equal(parsed.files.length, 1)
+  assert.equal(parsed.files[0].path, 'src/index.ts')
+  assert.equal(parsed.files[0].content, 'export const a = 1;\nexport const b = 2;\n')
+})
+

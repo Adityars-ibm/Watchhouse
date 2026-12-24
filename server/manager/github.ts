@@ -7,6 +7,7 @@ export function parseFileProposalJson(
   raw: string,
 ): { files: Array<{ path: string; content: string }> } {
   const cleaned = raw
+    .replace(/\r?\n\r?\n_\[Continuing response due to length limit\.\.\.\]_[\t ]*\r?\n\r?\n/g, '')
     .trim()
     .replace(/^```(?:json)?\s*\n/i, '')
     .replace(/\n```$/, '')

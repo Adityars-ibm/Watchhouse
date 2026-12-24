@@ -344,6 +344,7 @@ export function createManager(o: Options) {
     )
       return
     const value = text
+      .replace(/\r?\n\r?\n_\[Continuing response due to length limit\.\.\.\]_[\t ]*\r?\n\r?\n/g, '')
       .trim()
       .replace(/^\x60{3}(?:json|markdown|diff)?\s*/i, '')
       .replace(/\x60{3}$/, '')
@@ -997,7 +998,7 @@ export function createManager(o: Options) {
         evidence.push('OpenSpec change ID: goal-' + g.id)
       if (t.action === 'implement')
         evidence.push(
-          'File scope rule: every file path in your JSON proposal MUST start with src/, tests/, or docs/ (never root package.json or README.md), with unique paths across steps and valid JSON {"files":[{"path":"...","content":"..."}]}.',
+          'File scope rule: every file path in your JSON proposal MUST start with src/, tests/, or docs/ (never root package.json or README.md), with unique paths across steps and valid JSON {"files":[{"path":"...","content":"..."}]}. Keep code concise and complete (under 25,000 characters total) and return the JSON directly without spending turns on redundant workspace exploration.',
         )
       if (t.action === 'implement' && g.implFeedback?.length)
         evidence.push(
@@ -2673,7 +2674,20 @@ export function createManager(o: Options) {
         const raw =
           stage === 'spec'
             ? spec.output
-            : JSON.stringify({ files: work.flatMap((t) => parseFileProposalJson(t.output!).files) })
+            : JSON.stringify({
+                files: [
+                  ...work
+                    .flatMap((t) => parseFileProposalJson(t.output!).files)
+                    .reduce(
+                      (map, file) => {
+                        map.set(file.path.toLowerCase(), file)
+                        return map
+                      },
+                      new Map<string, { path: string; content: string }>(),
+                    )
+                    .values(),
+                ],
+              })
         const prTarget =
           stage === 'implementation' && g.implRevision
             ? { ...target, implRevision: g.implRevision }
