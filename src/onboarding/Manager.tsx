@@ -1060,34 +1060,37 @@ export function Manager({
                 <>
                   {g.status === 'paused' ? (
                     retryableStep ? (
-                      <button
-                        type="button"
-                        className="btn primary"
-                        onClick={() =>
-                          requestConfirm({
-                            title: `Retry ${retryableStep.id}`,
-                            message:
-                              'Retry this finished run with a new reservation?',
-                            details: [
-                              { label: 'Step', value: retryableStep.id },
-                              {
-                                label: 'Agent',
-                                value: formatAgent(retryableStep.binding),
-                              },
-                            ],
-                            confirmLabel: `Retry ${retryableStep.id}`,
-                            onConfirm: () =>
-                              void send(
-                                'retry',
-                                false,
-                                undefined,
-                                retryableStep.id,
-                              ),
-                          })
-                        }
-                      >
-                        Retry {retryableStep.id}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={() =>
+                            requestConfirm({
+                              title: `Retry ${retryableStep.id}`,
+                              message:
+                                'Retry this finished run with a new reservation?',
+                              details: [
+                                { label: 'Step', value: retryableStep.id },
+                                {
+                                  label: 'Agent',
+                                  value: formatAgent(retryableStep.binding),
+                                },
+                              ],
+                              confirmLabel: `Retry ${retryableStep.id}`,
+                              onConfirm: () =>
+                                void send(
+                                  'retry',
+                                  false,
+                                  undefined,
+                                  retryableStep.id,
+                                ),
+                            })
+                          }
+                        >
+                          Retry {retryableStep.id}
+                        </button>
+                        {button('Resume', 'resume', false, 'btn')}
+                      </>
                     ) : finishedWithoutOutputStep ? (
                       <span className="wh-pending-note">
                         Max retries reached for {finishedWithoutOutputStep.id} —
