@@ -3459,3 +3459,191 @@ test('legacy SQLite manager_projects rows without queue, recentGoals, or autoAdv
   h.tick()
   assert.deepEqual(h.status().queue, [])
 })
+
+test('L4 auto-run with GitHub repo holds dispatch until workspace is ready and dedupes in-flight ensureReady', async (t) => {
+  const h = fixture(t, 4)
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry, allowDisposableAdapter: true })
+  h.store.db
+    .prepare('UPDATE project_intake SET review_json=? WHERE project_id=?')
+    .run(JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }), h.project.id)
+  const github = {
+    issue: async () => 1,
+    publish: async () => ({ number: 2, head: 'a'.repeat(40), base: 'b'.repeat(40) }),
+    merged: async () => 'c'.repeat(40),
+    archive: async () => 'd'.repeat(40),
+  }
+  let ready = false
+  let resolveEnsure
+  const calls = []
+  const workspace = {
+    isReady: () => ready,
+    ensureReady: (projectId, repoFullName) => {
+      calls.push({ projectId, repoFullName })
+      return new Promise((resolve) => {
+        resolveEnsure = () => {
+          ready = true
+          resolve()
+        }
+      })
+    },
+  }
+  Object.assign(h.options, {
+    deliveryStore: ds,
+    delivery,
+    github,
+    workspace,
+  })
+  h.options.research = { getSnapshot: () => ({ pitches: [] }) }
+  const m = h.restart()
+
+  h.cmd('start', { title: 'Autonomous workspace bootstrap test' })
+  h.tick()
+  assert.equal(h.status().goal.status, 'active')
+  assert.equal(h.status().goal.reason, 'Cloning & bootstrapping project workspace…')
+  assert.equal(h.status().goal.steps[0].run, undefined)
+  assert.deepEqual(calls, [{ projectId: h.project.id, repoFullName: 'test/project' }])
+
+  // Repeated tick while in-flight keeps holding dispatch and does not invoke ensureReady again
+  h.tick()
+  assert.equal(h.status().goal.reason, 'Cloning & bootstrapping project workspace…')
+  assert.equal(h.status().goal.steps[0].run, undefined)
+  assert.equal(calls.length, 1)
+
+  // Once ensureReady finishes and isReady flips to true, next tick dispatches the step
+  resolveEnsure()
+  await m.flushAutoWorkspace()
+  h.tick()
+  assert.ok(h.status().goal.steps[0].run, 'expected manager step to dispatch once workspace is ready')
+  await h.run()
+  assert.equal(calls.length, 1)
+})
+
+test('L4 auto-run surfaces ensureReady error in goal reason and respects 60s cooldown', async (t) => {
+  const h = fixture(t, 4)
+  let now = Date.UTC(2026, 4, 1, 11)
+  h.options.clock = () => now
+  const ds = createDeliveryStore(h.store)
+  const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry, allowDisposableAdapter: true })
+  h.store.db
+    .prepare('UPDATE project_intake SET review_json=? WHERE project_id=?')
+    .run(JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }), h.project.id)
+  const github = {
+    issue: async () => 1,
+    publish: async () => ({ number: 2, head: 'a'.repeat(40), base: 'b'.repeat(40) }),
+    merged: async () => 'c'.repeat(40),
+    archive: async () => 'd'.repeat(40),
+  }
+  let ready = false
+  let attempts = 0
+  const workspace = {
+    isReady: () => ready,
+    ensureReady: async () => {
+      attempts += 1
+      if (attempts === 1) throw new Error('git clone failed: network timeout')
+      ready = true
+    },
+  }
+  Object.assign(h.options, {
+    deliveryStore: ds,
+    delivery,
+    github,
+    workspace,
+  })
+  h.options.research = { getSnapshot: () => ({ pitches: [] }) }
+  const m = h.restart()
+
+  h.cmd('start', { title: 'Failing workspace setup test' })
+  h.tick()
+  await m.flushAutoWorkspace()
+  assert.equal(attempts, 1)
+  assert.equal(h.status().goal.steps[0].run, undefined)
+  assert.match(h.status().goal.reason, /git clone failed: network timeout/)
+
+  // Within 60s cooldown: error remains visible and ensureReady is not retried
+  now += 30_000
+  h.tick()
+  await m.flushAutoPublish()
+  assert.equal(attempts, 1)
+  assert.match(h.status().goal.reason, /git clone failed: network timeout/)
+  assert.equal(h.status().goal.steps[0].run, undefined)
+
+  // After 60s cooldown: retries ensureReady, succeeds, and dispatches step
+  now += 31_000
+  h.tick()
+  assert.equal(h.status().goal.reason, 'Cloning & bootstrapping project workspace…')
+  await m.flushAutoWorkspace()
+  assert.equal(attempts, 2)
+  assert.equal(ready, true)
+  h.tick()
+  assert.ok(h.status().goal.steps[0].run)
+})
+
+test('workspace auto-setup ignores non-GitHub projects and L0-L3 projects', async (t) => {
+  // 1. L4 auto-run without a GitHub repo does not check or trigger workspace setup
+  const hNoRepo = fixture(t, 4)
+  let noRepoCalls = 0
+  hNoRepo.options.workspace = {
+    isReady: () => {
+      noRepoCalls += 1
+      return false
+    },
+    ensureReady: async () => {
+      noRepoCalls += 1
+    },
+  }
+  hNoRepo.options.research = { getSnapshot: () => ({ pitches: [] }) }
+  const mNoRepo = hNoRepo.restart()
+  hNoRepo.cmd('start', { title: 'Local only goal' })
+  hNoRepo.tick()
+  await mNoRepo.flushAutoWorkspace()
+  assert.equal(noRepoCalls, 0)
+  assert.ok(hNoRepo.status().goal.steps[0].run)
+
+  // 2. L0-L3 projects with GitHub repo are unaffected by workspace readiness
+  for (const level of [0, 1, 2, 3]) {
+    const h = fixture(t, level)
+    const ds = createDeliveryStore(h.store)
+    const delivery = createDeliveryService({ store: ds, registryStore: h.options.registry, allowDisposableAdapter: true })
+    h.store.db
+      .prepare('UPDATE project_intake SET review_json=? WHERE project_id=?')
+      .run(JSON.stringify({ report: { repository: { name: 'test/project', id: '8' } } }), h.project.id)
+    const github = {
+      issue: async () => 1,
+      publish: async () => ({ number: 2, head: 'a'.repeat(40), base: 'b'.repeat(40) }),
+      merged: async () => 'c'.repeat(40),
+      archive: async () => 'd'.repeat(40),
+    }
+    let wsCalls = 0
+    Object.assign(h.options, {
+      deliveryStore: ds,
+      delivery,
+      github,
+      workspace: {
+        isReady: () => {
+          wsCalls += 1
+          return false
+        },
+        ensureReady: async () => {
+          wsCalls += 1
+        },
+      },
+    })
+    const m = h.restart()
+    if (level === 0) {
+      assert.throws(() => h.cmd('start', { title: 'L0 goal' }), /plan access/i)
+      h.tick()
+      await m.flushAutoWorkspace()
+      assert.equal(wsCalls, 0, 'expected no workspace calls for L0')
+      continue
+    }
+    if (level === 1) {
+      h.cmd('apply', { policy: { ...defaults, mode: 'Goal-driven' } })
+    }
+    h.cmd('start', { title: `L${level} goal` })
+    h.tick()
+    await m.flushAutoWorkspace()
+    assert.equal(wsCalls, 0, `expected no workspace calls for L${level}`)
+    assert.ok(h.status().goal.steps[0].run, `expected step dispatch for L${level}`)
+  }
+})
