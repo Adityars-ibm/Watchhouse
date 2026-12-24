@@ -3660,3 +3660,12 @@ test('parseFileProposalJson strips Bob length-limit continuation markers cleanly
   assert.equal(parsed.files[0].content, 'export const a = 1;\nexport const b = 2;\n')
 })
 
+test('parseFileProposalJson recovers from literal newlines inside JSON string values', () => {
+  const raw =
+    '{"files":[{"path":"tests/a.test.ts","content":"const a = 1;\nconst b = 2;\n"}]}'
+  const parsed = parseFileProposalJson(raw)
+  assert.equal(parsed.files.length, 1)
+  assert.equal(parsed.files[0].path, 'tests/a.test.ts')
+  assert.equal(parsed.files[0].content, 'const a = 1;\nconst b = 2;\n')
+})
+

@@ -2675,18 +2675,34 @@ export function createManager(o: Options) {
           stage === 'spec'
             ? spec.output
             : JSON.stringify({
-                files: [
-                  ...work
-                    .flatMap((t) => parseFileProposalJson(t.output!).files)
-                    .reduce(
-                      (map, file) => {
-                        map.set(file.path.toLowerCase(), file)
-                        return map
-                      },
-                      new Map<string, { path: string; content: string }>(),
-                    )
-                    .values(),
-                ],
+                files: (() => {
+                  const map = new Map<string, { path: string; content: string }>()
+                  const baseSrc = new Set<string>()
+                  for (let idx = 0; idx < work.length; idx++) {
+                    const stepFiles = parseFileProposalJson(work[idx].output!).files
+                    if (idx === 0) {
+                      for (const f of stepFiles) {
+                        const key = f.path.toLowerCase()
+                        if (!map.has(key)) map.set(key, f)
+                        if (key.startsWith('src/')) baseSrc.add(key)
+                      }
+                      continue
+                    }
+                    const stepSrc = stepFiles
+                      .map((f) => f.path.toLowerCase())
+                      .filter((k) => k.startsWith('src/'))
+                    const overlappingSrc = stepSrc.filter((k) => baseSrc.has(k)).length
+                    const isCompetingRewrite =
+                      baseSrc.size > 0 && overlappingSrc * 2 >= baseSrc.size
+                    for (const f of stepFiles) {
+                      const key = f.path.toLowerCase()
+                      if (map.has(key)) continue
+                      if (isCompetingRewrite && !key.startsWith('docs/')) continue
+                      map.set(key, f)
+                    }
+                  }
+                  return [...map.values()]
+                })(),
               })
         const prTarget =
           stage === 'implementation' && g.implRevision

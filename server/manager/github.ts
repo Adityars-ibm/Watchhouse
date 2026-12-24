@@ -3,6 +3,40 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { check, shortenTitle } from './plan.ts'
 
+function escapeJsonStringNewlines(raw: string): string {
+  let out = ''
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (esc) {
+      out += ch
+      esc = false
+      continue
+    }
+    if (ch === '\\') {
+      out += ch
+      esc = true
+      continue
+    }
+    if (ch === '"') {
+      inStr = !inStr
+      out += ch
+      continue
+    }
+    if (inStr && ch === '\n') {
+      out += '\\n'
+      continue
+    }
+    if (inStr && ch === '\r') {
+      out += '\\r'
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
 export function parseFileProposalJson(
   raw: string,
 ): { files: Array<{ path: string; content: string }> } {
@@ -16,10 +50,14 @@ export function parseFileProposalJson(
   try {
     data = JSON.parse(cleaned)
   } catch {
-    check(
-      false,
-      'Output is not valid JSON (expected {"files":[{"path":"...","content":"..."}]}).',
-    )
+    try {
+      data = JSON.parse(escapeJsonStringNewlines(cleaned))
+    } catch {
+      check(
+        false,
+        'Output is not valid JSON (expected {"files":[{"path":"...","content":"..."}]}).',
+      )
+    }
   }
   const filesRaw = (data as { files?: unknown } | null)?.files
   check(
